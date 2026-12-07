@@ -1,8 +1,26 @@
 # Netsight
 
-Homelab network monitoring: per-device DNS and traffic (each way), by VLAN, searchable, with 45 days of raw history and 13 months of rollups. Plus an investigation app for pulling up a device and seeing what it has been doing, and Grafana dashboards.
+Self-hosted network monitoring for a home or small-office network: which device looked up what, and
+which device sent how much to where (each way), per VLAN. It keeps 45 days of raw history and 13 months
+of rollups in ClickHouse, and comes with an investigation web app (pull up a device, an address or a
+domain and see what it has been doing), Grafana dashboards, optional threat-intel matching and RITA
+beacon hunting.
 
-It runs on Kubernetes (built on k3s) as a Kustomize **base**: this repo. Each install is an **overlay** in its own repo that adds its `site.toml` and any storage or network specifics (see [Installing](#installing)).
+It runs on Kubernetes (developed on k3s) as a Kustomize **base**: this repo. Each install is an
+**overlay** in a repo of your own that adds its `site.toml` and any storage or network specifics (see
+[Installing](#installing)).
+
+**You need:**
+- a Kubernetes cluster with a default StorageClass (about 100 GiB for ClickHouse) and a CNI that
+  enforces NetworkPolicy;
+- a router or firewall that exports flow records (NetFlow v5/v9, IPFIX or sFlow), so Netsight sees
+  traffic;
+- a DNS source: Pi-hole, AdGuard Home or dnsmasq logs/APIs, or Zeek DNS logs in Loki, plus DHCP leases
+  if you want lookups tied to devices;
+- an auth proxy in front of the web app (authentik, oauth2-proxy, …): it has no login of its own.
+
+Netsight is a personal project shared as-is: it runs on one home network, and the reference setup below
+is that network's. Issues and pull requests are welcome.
 
 ## What it looks like
 
@@ -30,20 +48,20 @@ looked up and connected to a host on a threat list.
 
 ## How the data flows
 
-The reference setup (pfSense with Zeek; any router that exports NetFlow/IPFIX/sFlow and any of the
-supported DNS sources works):
-
 ```
-pfSense (fw)                                    k3s (namespace netsight)
-├─ DNS-only Zeek per VLAN subinterface ─┐
-│                                       ├─ log forwarder → Loki ───→ ingest.py ──┐
-├─ net-hostmap snapshots (IP/MAC/name) ─┘                                      ├─→ ClickHouse netsight.*
-└─ pflow IPFIX → :2055 goflow2 ───────────────────────────────→ flow2ch.py ───┘     │
-                                                                                    ├─ Investigator (investigator/)
-                                                                                    ├─ Grafana dashboards (dashboards/build.py)
-   cytr.io or blocklists ← intel_sync.py (every 15 min) → netsight.intel ──────────┤
+router / firewall ── NetFlow / IPFIX / sFlow → :2055 goflow2 → flow2ch.py ──┐
+DNS: Pi-hole / AdGuard (log or API) / dnsmasq / Zeek via Loki → ingest.py ─┼─→ ClickHouse netsight.*
+DHCP leases / IP-MAC snapshots ────────────────────────────────→ ingest.py ─┘     │
+                                                       Investigator (investigator/) ┤
+                                    Grafana dashboards (dashboards/build.py) ───────┤
+   threat lists or cytr.io ← intel_sync.py (every 15 min) → netsight.intel ─────────┤
    RITA (rita/) ← rita_feed.py writes Zeek-format conn/dns logs hourly ─────────────┘
 ```
+
+The reference setup it was built on: pfSense exporting pflow (IPFIX), a DNS-only Zeek sensor per VLAN,
+and a small script snapshotting DHCP/ARP/NDP tables (the `net_hostmap` format: one JSON object per line,
+`{"ts", "ip", "mac", "host"}`), shipped to Loki by a log forwarder. Those firewall-side pieces aren't
+part of this repo; any flow exporter and any of the DNS sources above work instead.
 
 ## What's here
 
@@ -61,7 +79,10 @@ pfSense (fw)                                    k3s (namespace netsight)
 | `rita/` | RITA v5 config, plus `rita_feed.py`, which turns Netsight data into Zeek logs for RITA. |
 | `dashboards/build.py` | Generates the Grafana dashboard ConfigMaps for Grafana's sidecar: `python3 dashboards/build.py <overlay>/site.toml <out dir>`. |
 
-The reference setup's firewall pieces (Zeek sensors, boot hook, pflow, DNS enforcement) live in a separate pfSense installer.
+The Investigator's **Alerts** tab reads firewall alerts from Loki, from streams labelled
+`source="network"` with `logtype` one of `snort`, `pfb_ip`, `pfb_dnsbl`, `zeek_intel` or `zeek_notice`
+(the reference setup's Snort, pfBlockerNG and Zeek logs). Without such streams it stays empty;
+everything else works without Loki.
 
 ## Installing
 
@@ -89,9 +110,9 @@ Grafana's ClickHouse datasource then needs user `grafana` and the `grafana` key 
 ClickHouse reads the passwords at start: after changing the Secret, restart ClickHouse and the pods
 that use it.
 
-Instead of vendoring, the overlay's `resources` can name a tagged release directly
-(`https://github.com/<owner>/netsight?ref=<tag>`), if your GitOps tool can reach GitHub. To upgrade,
-re-run `vendor-base.sh` (or bump the tag) and re-run `render_site.py`, since new settings may appear.
+Instead of vendoring, the overlay's `resources` can point at this repo directly, pinned to a commit
+(`https://github.com/kfiducia/netsight?ref=<commit>`), if your GitOps tool can reach GitHub. There are no
+tagged releases yet; `main` is kept deployable.
 
 What an overlay usually adds, as Kustomize patches (`example/kustomization.yaml` has the generators):
 - **Storage:** the base's PVCs (`clickhouse-data` 90Gi, `investigator-data`, `rita-clickhouse-data`) use the
@@ -101,10 +122,6 @@ What an overlay usually adds, as Kustomize patches (`example/kustomization.yaml`
   namespace if your proxy lives elsewhere. Never expose it without one.
 - **File DNS sources** (Pi-hole/AdGuard logs): mount them into the `ingest` Deployment.
 - **Flows:** `flows` listens on UDP 2055 as a hostPort; point the router's flow export at that node.
-
-Development: `python3 -m unittest discover -s tests`. `tests/test_site.py` checks the example overlay
-renders and builds; set `NETSIGHT_SITE=<overlay>/site.toml` to also check that none of a real site's
-values have been written into the base.
 
 **DNS sources** are `[[ingest]]` tables in `site.toml` (see `example/site.toml`): Zeek via Loki, the
 query log of AdGuard Home or Pi-hole/dnsmasq tailed from a file or polled from their HTTP API, plus a DHCP leases file so lookups
@@ -242,10 +259,20 @@ Read this before exposing the Investigator to anyone.
   against other pods: the node's own IP (kubelet, API server) is outside those ranges and stays
   reachable, so the in-app LLM URL check is what keeps a user away from it.
 
-## Deploying a change
+## Upgrading
 
-Merge here, then in each overlay: `vendor-base.sh <overlay>` (and `render_site.py` if site settings
-changed), review `kubectl kustomize` output, and commit. The overlay's GitOps tool deploys it.
+Pull a newer `main`, then in your overlay re-run `vendor-base.sh` (or move the pinned commit) and
+`render_site.py`, since new settings may appear in `example/site.toml`. Review the `kubectl kustomize`
+output before committing: a change to `netsight-code` restarts the flow and DNS workers (the flow worker
+holds about 2.5 minutes of records in memory), while Investigator-only changes restart just the
+Investigator.
+
+## Development
+
+`python3 -m unittest discover -s tests` (stdlib only, no ClickHouse needed). `tests/test_site.py` checks
+the example overlay renders and builds; set `NETSIGHT_SITE=<overlay>/site.toml` to also check that none
+of a real site's values have been written into the base. `scripts/demo_data.py` (above) gives the
+Investigator something to show.
 
 ## License
 
