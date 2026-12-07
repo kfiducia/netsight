@@ -30,7 +30,7 @@ mkdir "$tmp"
 # Only what the cluster needs (and the dashboards generator). Not tests, scripts, docs or examples.
 # The list comes from HEAD itself, so staged or deleted-but-uncommitted files can't skew it.
 git ls-tree -r --name-only HEAD |
-	grep -v -E '^(README\.md|AGENTS\.md|CLAUDE\.md|\.gitignore|scripts/|tests/|example/)' |
+	grep -v -E '^(README\.md|AGENTS\.md|CLAUDE\.md|\.gitignore|scripts/|tests/|example/|docs/)' |
 	while IFS= read -r f; do
 		mkdir -p "$tmp/$(dirname "$f")"
 		git show "HEAD:$f" > "$tmp/$f"
