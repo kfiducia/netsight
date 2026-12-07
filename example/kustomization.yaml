@@ -2,8 +2,8 @@
 #   <netsight>/scripts/vendor-base.sh .                     # copies the netsight base into ./base
 #   python3 <netsight>/scripts/render_site.py site.toml     # writes site.sql + site.env from site.toml
 #   kubectl kustomize .                                     # or let Argo CD / Flux apply it
-# Instead of vendoring, `resources` can point straight at a tagged release:
-#   - https://github.com/<owner>/netsight?ref=<tag>
+# Instead of vendoring, `resources` can point straight at this repo, pinned to a commit:
+#   - https://github.com/kfiducia/netsight?ref=<commit>
 # Before the first deploy, create the Secret netsight-clickhouse-auth (README: "ClickHouse passwords").
 # Storage uses the cluster's default StorageClass; patch the PVCs here to bind specific volumes.
 # site.toml's example sources read /logs/pihole/*: mount your Pi-hole's log directory into the ingest

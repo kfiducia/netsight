@@ -11,16 +11,21 @@ It runs on Kubernetes (developed on k3s) as a Kustomize **base**: this repo. Eac
 [Installing](#installing)).
 
 **You need:**
-- a Kubernetes cluster with a default StorageClass (about 100 GiB for ClickHouse) and a CNI that
-  enforces NetworkPolicy;
-- a router or firewall that exports flow records (NetFlow v5/v9, IPFIX or sFlow), so Netsight sees
-  traffic;
+- a Kubernetes cluster on x86-64 nodes (the flow collector downloads a pinned amd64 goflow2 build from
+  GitHub when its pod starts) with a default StorageClass (the base claims 121 GiB: 90 for ClickHouse,
+  30 for RITA's ClickHouse, 1 for the Investigator) and a CNI that enforces NetworkPolicy;
+- a router or firewall that exports flow records (NetFlow v5/v9 or IPFIX), so Netsight sees traffic;
 - a DNS source: Pi-hole, AdGuard Home or dnsmasq logs/APIs, or Zeek DNS logs in Loki, plus DHCP leases
   if you want lookups tied to devices;
-- an auth proxy in front of the web app (authentik, oauth2-proxy, …): it has no login of its own.
+- an auth proxy in front of the web app (authentik, oauth2-proxy, …): it has no login of its own;
+- Python 3.11+ and kubectl where you run the install steps.
+
+Not ready to install? Try the web app on your laptop first: [Trying it with demo data](#trying-it-with-demo-data).
 
 Netsight is a personal project shared as-is: it runs on one home network, and the reference setup below
-is that network's. Issues and pull requests are welcome.
+is that network's. Maintenance is best-effort. Questions, bugs and pull requests:
+[open an issue](https://github.com/kfiducia/netsight/issues). Please don't post the details of a
+security problem in a public issue; open one asking for a private contact instead.
 
 ## What it looks like
 
@@ -49,7 +54,7 @@ looked up and connected to a host on a threat list.
 ## How the data flows
 
 ```
-router / firewall ── NetFlow / IPFIX / sFlow → :2055 goflow2 → flow2ch.py ──┐
+router / firewall ── NetFlow / IPFIX → :2055 goflow2 → flow2ch.py ─────────┐
 DNS: Pi-hole / AdGuard (log or API) / dnsmasq / Zeek via Loki → ingest.py ─┼─→ ClickHouse netsight.*
 DHCP leases / IP-MAC snapshots ────────────────────────────────→ ingest.py ─┘     │
                                                        Investigator (investigator/) ┤
@@ -59,8 +64,9 @@ DHCP leases / IP-MAC snapshots ────────────────�
 ```
 
 The reference setup it was built on: pfSense exporting pflow (IPFIX), a DNS-only Zeek sensor per VLAN,
-and a small script snapshotting DHCP/ARP/NDP tables (the `net_hostmap` format: one JSON object per line,
-`{"ts", "ip", "mac", "host"}`), shipped to Loki by a log forwarder. Those firewall-side pieces aren't
+and a small script snapshotting DHCP/ARP/NDP tables (the `net_hostmap` parser's format: one JSON object
+per line, `{"ts": <unix seconds>, "ip", "mac", "host"}`, with `ip` and `mac` required), shipped to Loki by
+a log forwarder. Those firewall-side pieces aren't
 part of this repo; any flow exporter and any of the DNS sources above work instead.
 
 ## What's here
@@ -71,7 +77,7 @@ part of this repo; any flow exporter and any of the DNS sources above work inste
 | `example/` | A complete overlay to copy: `site.toml` (**everything specific to one network**: subnets/VLANs, IPv6 prefix IDs, DNS sinkhole answers, local domains, router name, device names, URLs, ingest sources, threat intel, LLM presets) and the `site.sql` + `site.env` that `scripts/render_site.py` generates from it. |
 | `scripts/` | `render_site.py` (site.toml → site.sql + site.env), `vendor-base.sh` (copy this base into an overlay). |
 | `schema.sql` | ClickHouse database (generic; runs after `site.sql`): raw tables, materialized views, rollups (`flows_1h`, `dns_1d`, `device_1d`), dictionaries (VLAN, ASN, device names, DNS answers, threat intel), and the `conn` view. |
-| `ingest.py`, `dns_parsers.py` | The ingest worker: each `[[ingest]]` source in `site.toml` (Loki stream, tailed log file, re-read snapshot file, or AdGuard Home / Pi-hole v6 HTTP API) through a parser (Zeek DNS, net-hostmap, AdGuard Home, Pi-hole/dnsmasq, dnsmasq DHCP leases) into `dns_raw` / `hostmap_raw`. DNS rows without a MAC get one from the leases/hostmap data. |
+| `ingest.py`, `dns_parsers.py` | The ingest worker: each `[[ingest]]` source in `site.toml` (Loki stream, tailed log file, re-read snapshot file, or AdGuard Home / Pi-hole v6 HTTP API) through a parser (Zeek DNS, net_hostmap, AdGuard Home, Pi-hole/dnsmasq, dnsmasq DHCP leases) into `dns_raw` / `hostmap_raw`. DNS rows without a MAC get one from the leases/hostmap data. |
 | `flow2ch.py` | goflow2 → ClickHouse. It drops pflow's WAN NAT duplicate records. |
 | `asn_load.py` | Loads the IP→ASN table. |
 | `intel_sync.py` | Checks new remote IPs and DNS names against threat intel (`[intel]` in `site.toml`: blocklists you choose, the cytr.io API, or off) and caches the verdicts. |
@@ -79,10 +85,11 @@ part of this repo; any flow exporter and any of the DNS sources above work inste
 | `rita/` | RITA v5 config, plus `rita_feed.py`, which turns Netsight data into Zeek logs for RITA. |
 | `dashboards/build.py` | Generates the Grafana dashboard ConfigMaps for Grafana's sidecar: `python3 dashboards/build.py <overlay>/site.toml <out dir>`. |
 
-The Investigator's **Alerts** tab reads firewall alerts from Loki, from streams labelled
-`source="network"` with `logtype` one of `snort`, `pfb_ip`, `pfb_dnsbl`, `zeek_intel` or `zeek_notice`
-(the reference setup's Snort, pfBlockerNG and Zeek logs). Without such streams it stays empty;
-everything else works without Loki.
+The Investigator's **Alerts** tab reads firewall alerts from Loki (`LOKI_URL`, default
+`http://loki-gateway.monitoring.svc.cluster.local`; set it with an overlay patch on the Investigator), from
+streams labelled `source="network"` with `logtype` one of `snort`, `pfb_ip`, `pfb_dnsbl`, `zeek_intel` or
+`zeek_notice` (the reference setup's Snort, pfBlockerNG and Zeek logs). With no Loki the tab shows an
+error, and with no such streams it stays empty; everything else works without Loki.
 
 ## Installing
 
@@ -120,6 +127,9 @@ What an overlay usually adds, as Kustomize patches (`example/kustomization.yaml`
 - **Access:** the Investigator trusts the `X-authentik-username` header from an auth proxy, and its
   NetworkPolicy admits only the `authentik` namespace. Put it behind your proxy's Ingress, and patch the
   namespace if your proxy lives elsewhere. Never expose it without one.
+- **Grafana** isn't part of this repo (`dashboards/build.py` only writes its dashboards). ClickHouse's
+  NetworkPolicy admits Grafana only as a pod labelled `app.kubernetes.io/name: grafana` in the
+  `monitoring` namespace; patch `clickhouse-ingress` if yours lives elsewhere.
 - **File DNS sources** (Pi-hole/AdGuard logs): mount them into the `ingest` Deployment.
 - **Flows:** `flows` listens on UDP 2055 as a hostPort; point the router's flow export at that node.
 
@@ -181,7 +191,8 @@ and a wrong one future-dates rows, which moves the resume cursor ahead of real t
 one reply); everything else, including a device's paired A/AAAA lookups, is matched.
 
 A new log format is one parser class in `dns_parsers.py` (`feed(line)` returns rows) plus an entry in
-`PARSERS`. **Flows** come from goflow2 (NetFlow v5/v9, IPFIX, sFlow from any router); note that
+`PARSERS`. **Flows** come from goflow2 (NetFlow v5/v9 and IPFIX from any router; the base doesn't
+enable goflow2's sFlow listener); note that
 `flows_mv_v3` drops records with both interface indexes 0, which is pfSense pflow's NAT duplicate.
 
 **Threat intel** is `[intel]` in `site.toml`, and is off unless you set it:
@@ -216,7 +227,7 @@ CH_USER=default STATIC_DIR=investigator REQUIRE_USER=0 LISTEN_HOST=127.0.0.1 SET
 Both listen on this machine only (`127.0.0.1`), which matters: the container's `default` user has no
 password, and `REQUIRE_USER=0` turns off the Investigator's sign-in check. Never run it that way where
 anyone else can reach it. `NETSIGHT_INTEL` turns on the `intel` hunt; with `lists` nothing is looked
-up outside your machine. The Alerts tab stays empty (it reads Loki).
+up outside your machine. The Alerts tab shows a "loki query failed" error here (it reads Loki): ignore it.
 
 ## Security
 
@@ -265,7 +276,13 @@ Pull a newer `main`, then in your overlay re-run `vendor-base.sh` (or move the p
 `render_site.py`, since new settings may appear in `example/site.toml`. Review the `kubectl kustomize`
 output before committing: a change to `netsight-code` restarts the flow and DNS workers (the flow worker
 holds about 2.5 minutes of records in memory), while Investigator-only changes restart just the
-Investigator.
+Investigator. Changing `site.toml` also restarts ingest and the Investigator; changing the ClickHouse
+config or users restarts ClickHouse. The flow worker listens on a hostPort, so it drops flow exports
+while it restarts.
+
+The schema is applied by a Job (`netsight-schema`) that Argo CD recreates on every sync. With Flux or
+`kubectl apply -k`, delete that Job before applying a change to `schema.sql` or `site.sql` (Flux: set
+`force: true` on the Kustomization), or the apply fails on the Job's immutable template.
 
 ## Development
 
