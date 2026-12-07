@@ -474,7 +474,7 @@ async function openEntity(t, v) {
 // ── traffic labels ─────────────────────────────────────────────────────────────────────────
 // Entity type -> the label-rule field it pre-fills. Devices aren't labelled (they have names).
 const LABEL_FROM = { ip: "ip", domain: "domain", host: "host", asn: "asn" };
-const MATCH_FIELDS = [["host", "Hostname contains", "speedtest"], ["domain", "Domain is", "ookla.com"], ["ip", "Remote IP is", ""], ["asn", "Network (ASN) is", "46844"], ["port", "Remote port is", "8080"]];
+const MATCH_FIELDS = [["host", "Hostname contains", "speedtest"], ["domain", "Domain (incl. subdomains)", "ookla.com"], ["ip", "Remote IP is", ""], ["asn", "Network (ASN) is", "46844"], ["port", "Remote port is", "8080"]];
 function matchText(m) {
   return MATCH_FIELDS.filter(([k]) => m[k] !== undefined && m[k] !== "").map(([k, h]) => `${h.toLowerCase()} <b>${esc(k === "asn" ? "AS" + m[k] : m[k])}</b>`).join(" and ");
 }
@@ -494,10 +494,19 @@ function labelForm(el, rule, done, ports = []) {
   f.label.focus();
   f.onsubmit = async (e) => {
     e.preventDefault();
+    const btn = f.querySelector('[type="submit"]');
+    if (btn.disabled) return; // a second Enter/click while saving would create the rule twice
+    btn.disabled = true;
     const match = {};
     MATCH_FIELDS.forEach(([k]) => { if (f[k].value.trim()) match[k] = f[k].value.trim(); });
-    try { await apiPost("labels", { id: rule.id, label: f.label.value, match }); toast(`Labelled as “${f.label.value.trim()}”`); done(); render(); }
-    catch (x) { status.innerHTML = err(x); }
+    try {
+      const r = await apiPost("labels", { id: rule.id, label: f.label.value, match });
+      toast(r.matches_24h === 0
+        ? `Saved “${f.label.value.trim()}”, but it matches no traffic in the last 24 hours. Every filled-in field has to match: clear the ones you don't need.`
+        : `Labelled as “${f.label.value.trim()}”`, r.matches_24h === 0 ? 9000 : undefined);
+      done(); render();
+    }
+    catch (x) { status.innerHTML = err(x); btn.disabled = false; }
   };
   el.querySelector("[data-cancel]").onclick = () => { if (el.id === "label-box") el.hidden = true; else done(); };
   const del = el.querySelector("[data-del]");
@@ -616,7 +625,7 @@ async function openSettings() {
 }
 
 // ── shell ──────────────────────────────────────────────────────────────────────────────────
-function toast(msg) { const t = document.getElementById("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), 3500); }
+function toast(msg, ms = 3500) { const t = document.getElementById("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), ms); }
 const VIEWS = { overview: viewOverview, connections: viewConnections, remotes: (m) => viewRemotes(m), devices: (m) => viewRemotes(m, "device"), dns: viewDNS, alerts: viewAlerts, hunt: viewHunt };
 let renderSeq = 0;
 async function render() {

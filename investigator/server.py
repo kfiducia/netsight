@@ -121,8 +121,9 @@ if INTEL_PROVIDER not in ("none", "cytr", "lists"):
 INTEL_LABEL = {"cytr": "cytr.io", "lists": "your blocklists", "none": ""}[INTEL_PROVIDER]
 # Traffic label rules (shared by all users), on the same volume as SETTINGS_FILE.
 LABELS_FILE = os.environ.get("LABELS_FILE", "/data/labels.json")
-# Each rule is inlined (as parameter placeholders) a few times per query; 100 keeps the worst case
-# (group by service + a service filter) well under ClickHouse's 256 KiB max_query_size.
+# Each rule is inlined (as parameter placeholders) a few times per query. With every match field filled
+# in, 100 rules in a group-by-service query with a service filter come to roughly 180 KB of SQL: under
+# ClickHouse's 256 KiB max_query_size, but not by much, so don't raise this without measuring.
 MAX_LABEL_RULES = 100
 
 # key -> (column expression in netsight.conn, ClickHouse param type, match kind)
@@ -184,14 +185,15 @@ class Busy(BadRequest):
 
 # ── ClickHouse ──────────────────────────────────────────────────────────────────────────────
 
-def ch(sql, params=None, timeout=45):
-    # Settings and typed parameters go in the URL; the POST body is only the SQL text.
-    q = {"max_execution_time": "40", "output_format_json_quote_64bit_integers": "0"}
+def ch(sql, params=None, timeout=45, max_time=40, wait=BUSY_WAIT_S):
+    # Settings and typed parameters go in the URL; the POST body is only the SQL text. max_time stops the
+    # query in ClickHouse too (not just our socket), so a caller that gives up doesn't leave it running.
+    q = {"max_execution_time": str(max_time), "output_format_json_quote_64bit_integers": "0"}
     for k, v in (params or {}).items():
         q[f"param_{k}"] = str(v)
     req = urllib.request.Request(CH + "/?" + urllib.parse.urlencode(q), data=(sql + " FORMAT JSON").encode(),
                                  method="POST", headers=CH_AUTH)
-    if not CH_SLOTS.acquire(timeout=BUSY_WAIT_S):
+    if not CH_SLOTS.acquire(timeout=wait):
         raise Busy("busy: too many queries running, try again in a moment")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -813,7 +815,10 @@ def rule_sql(q, m):
     if m.get("host"):
         parts.append(f"positionCaseInsensitive(rname, {q.p(m['host'])}) > 0")
     if m.get("domain"):
-        parts.append(f"domain = {q.p(m['domain'])}")
+        # The domain itself or anything under it, so a full hostname typed here (0.pool.ntp.org) still
+        # matches: netsight.conn's `domain` is only the registrable part (ntp.org).
+        d = q.p(m["domain"])
+        parts.append(f"(domain = {d} OR lower(rname) = {d} OR endsWith(lower(rname), concat('.', {d})))")
     if m.get("ip"):
         parts.append(f"rip = {q.p(m['ip'])}")
     if m.get("asn"):
@@ -838,6 +843,9 @@ def clean_match(raw):
             v = v.lower().rstrip(".")
             if not _NAME_RE.match(v):
                 raise BadRequest(f"{k} must be a hostname or part of one")
+            if k == "domain" and "." not in v.strip("."):
+                # It matches everything under it now: "com" would label a large share of all traffic.
+                raise BadRequest("domain needs at least two parts, like example.com")
         elif k == "ip":
             try:
                 a = ipaddress.ip_address(v)
@@ -894,7 +902,21 @@ def api_labels_save(user, body):
         _write_labels(rules)
     _explain_cache.clear()
     log(user, "label rule saved:", rule["id"], json.dumps(m), "->", label)
-    return {"rule": rule, "rules": rules}
+    return {"rule": rule, "rules": rules, "matches_24h": rule_matches(m)}
+
+
+def rule_matches(m):
+    """Connection records in the last 24 h a rule's match covers (None if ClickHouse can't say), so the UI
+    can warn about a rule that matches nothing (every filled-in field has to match)."""
+    now = int(time.time())
+    q = Q({"from": [now - 86400], "to": [now + 60]})
+    try:
+        # Advice only, so it never queues behind other work and gives up quickly (None = don't know).
+        return ch(f"SELECT count() AS n__ FROM netsight.conn WHERE {q.time_sql()} AND {rule_sql(q, m)}",
+                  q.params, timeout=8, max_time=5, wait=0)[0]["n"]
+    except Exception as e:  # the rule is saved either way; the count is only advice
+        log("label match count failed:", repr(e))
+        return None
 
 
 def api_labels_delete(user, body):
