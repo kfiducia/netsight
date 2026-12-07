@@ -24,8 +24,8 @@ Not ready to install? Try the web app on your laptop first: [Trying it with demo
 
 Netsight is a personal project shared as-is: it runs on one home network, and the reference setup below
 is that network's. Maintenance is best-effort. Questions, bugs and pull requests:
-[open an issue](https://github.com/kfiducia/netsight/issues). Please don't post the details of a
-security problem in a public issue; open one asking for a private contact instead.
+[open an issue](https://github.com/kfiducia/netsight/issues). Report security problems privately,
+not in an issue: [Report a vulnerability](https://github.com/kfiducia/netsight/security/advisories/new).
 
 ## What it looks like
 
