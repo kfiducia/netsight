@@ -18,7 +18,7 @@ server = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(server)
 # Saving a rule asks ClickHouse how much traffic it matches; answer from here instead (no network).
 CH_ANSWER = {"n": 7}
-server.ch = lambda sql, params=None, timeout=45: [dict(CH_ANSWER)]
+server.ch = lambda sql, params=None, **kw: [dict(CH_ANSWER)]
 
 
 def reset():
@@ -57,7 +57,13 @@ class TestSql(unittest.TestCase):
         q = server.Q({})
         sql = server.rule_sql(q, {"domain": "0.ubnt.pool.ntp.org"})
         self.assertEqual(list(q.params.values()), ["0.ubnt.pool.ntp.org"])
-        self.assertIn("domain = {p0:String} OR rname = {p0:String} OR endsWith(rname, concat('.', {p0:String}))", sql)
+        self.assertIn("domain = {p0:String} OR lower(rname) = {p0:String} OR endsWith(lower(rname), concat('.', {p0:String}))", sql)
+
+    def test_domain_needs_two_parts(self):
+        for bad in ("com", "com.", ".net"):
+            with self.subTest(bad=bad), self.assertRaises(server.BadRequest):
+                server.clean_match({"domain": bad})
+        self.assertEqual(server.clean_match({"domain": "Pool.NTP.org."}), {"domain": "pool.ntp.org"})
 
     def test_save_reports_matches_and_survives_clickhouse_errors(self):
         r = server.api_labels_save("alice", {"label": "NTP", "match": {"host": "ntp.org"}})

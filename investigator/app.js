@@ -464,7 +464,7 @@ async function openEntity(t, v) {
 // ── traffic labels ─────────────────────────────────────────────────────────────────────────
 // Entity type -> the label-rule field it pre-fills. Devices aren't labelled (they have names).
 const LABEL_FROM = { ip: "ip", domain: "domain", host: "host", asn: "asn" };
-const MATCH_FIELDS = [["host", "Hostname contains", "speedtest"], ["domain", "Domain (or under it)", "ookla.com"], ["ip", "Remote IP is", ""], ["asn", "Network (ASN) is", "46844"], ["port", "Remote port is", "8080"]];
+const MATCH_FIELDS = [["host", "Hostname contains", "speedtest"], ["domain", "Domain (incl. subdomains)", "ookla.com"], ["ip", "Remote IP is", ""], ["asn", "Network (ASN) is", "46844"], ["port", "Remote port is", "8080"]];
 function matchText(m) {
   return MATCH_FIELDS.filter(([k]) => m[k] !== undefined && m[k] !== "").map(([k, h]) => `${h.toLowerCase()} <b>${esc(k === "asn" ? "AS" + m[k] : m[k])}</b>`).join(" and ");
 }
@@ -484,6 +484,9 @@ function labelForm(el, rule, done, ports = []) {
   f.label.focus();
   f.onsubmit = async (e) => {
     e.preventDefault();
+    const btn = f.querySelector('[type="submit"]');
+    if (btn.disabled) return; // a second Enter/click while saving would create the rule twice
+    btn.disabled = true;
     const match = {};
     MATCH_FIELDS.forEach(([k]) => { if (f[k].value.trim()) match[k] = f[k].value.trim(); });
     try {
@@ -493,7 +496,7 @@ function labelForm(el, rule, done, ports = []) {
         : `Labelled as “${f.label.value.trim()}”`, r.matches_24h === 0 ? 9000 : undefined);
       done(); render();
     }
-    catch (x) { status.innerHTML = err(x); }
+    catch (x) { status.innerHTML = err(x); btn.disabled = false; }
   };
   el.querySelector("[data-cancel]").onclick = () => { if (el.id === "label-box") el.hidden = true; else done(); };
   const del = el.querySelector("[data-del]");
