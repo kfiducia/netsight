@@ -223,16 +223,17 @@ async function viewOverview(m) {
   const [sum, ser, sk] = await Promise.allSettled([api("summary"), api("series"), api("sankey", { levels: S.levels, top: S.top })]);
   if (sum.status === "fulfilled") {
     const s = sum.value;
-    // Each tile opens the view behind its number (same time range and filters): [label, value, class, go].
-    const kpis = [["Downloaded", bytes(s.down), "down", { tab: "remotes", by: "ip" }], ["Uploaded", bytes(s.up), "up", { tab: "hunt", hunt: "uploads" }],
+    // Each tile opens the view behind its number (same time range, scope and filters): [label, value, class, go].
+    // The hunts only look at internet traffic, so the Intel tile links only when that's what it counts.
+    const kpis = [["Downloaded", bytes(s.down), "down", { tab: "remotes", by: "ip" }], ["Uploaded", bytes(s.up), "up", { tab: "devices" }],
       ["Devices", num(s.devices), "", { tab: "devices" }], ["Remote IPs", num(s.remotes), "", { tab: "remotes", by: "ip" }],
       ["Networks", num(s.asns), "", { tab: "remotes", by: "org" }], ["Countries", num(s.countries), "", { tab: "remotes", by: "cc" }],
       ["Hostnames", num(s.names), "", { tab: "remotes", by: "host" }],
-      ["Intel hits", num(s.intel_hits), s.intel_hits ? "bad" : "", intelOn() ? { tab: "hunt", hunt: "intel" } : null],
+      ["Intel hits", num(s.intel_hits), s.intel_hits ? "bad" : "", S.scope !== "internal" ? { tab: "hunt", hunt: "intel" } : null],
       ["Flow records", num(s.records), "", { tab: "connections" }]];
     const kEl = document.getElementById("kpis");
     kEl.innerHTML = kpis.map(([l, v, c, go], i) => go
-      ? `<button class="kpi go" data-i="${i}" title="Show these"><div class="l">${l}</div><div class="v ${c || ""}">${v}</div></button>`
+      ? `<button class="kpi go" data-i="${i}" title="Show ${l.toLowerCase()}"><span class="l">${l}</span><span class="v ${c || ""}">${v}</span></button>`
       : `<div class="kpi"><div class="l">${l}</div><div class="v ${c || ""}">${v}</div></div>`).join("");
     kEl.querySelectorAll(".kpi.go").forEach((b) => (b.onclick = () => { Object.assign(S, kpis[+b.dataset.i][3]); writeState(); render(); }));
   } else document.getElementById("kpis").innerHTML = err(sum.reason);

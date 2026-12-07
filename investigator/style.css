@@ -75,6 +75,7 @@ main { padding: 16px 18px 60px; }
 .kpi .v { font: 600 22px var(--f-display); font-stretch: 85%; font-variant-numeric: tabular-nums; }
 .kpi .v.down { color: var(--down); } .kpi .v.up { color: var(--up); }
 button.kpi { font: inherit; color: inherit; text-align: left; cursor: pointer; }
+button.kpi .l, button.kpi .v { display: block; }
 button.kpi:hover, button.kpi:focus-visible { border-color: var(--accent); }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; min-width: 0; }
 .panel h3 { margin: 0 0 8px; font: 600 13px var(--f-ui); color: var(--muted); letter-spacing: .04em; text-transform: uppercase;
