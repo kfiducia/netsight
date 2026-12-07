@@ -7,8 +7,15 @@ const LABELS = { device: "device", name: "name~", vlan: "vlan", ip: "ip", lip: "
   domain: "domain", host: "host~", port: "port", lport: "local port", cc: "country", proto: "proto", dir: "dir", rdevice: "to device", service: "service" };
 // "service" = your traffic label if one matches, else the domain, else the network.
 const DEFAULT_LEVELS = "vlan,device,service";
+// "Between devices" defaults to who talks to whom: the internet-side columns are all "home network" there.
+const INTERNAL_LEVELS = "vlan,device,rdevice";
+const levels = () => S.levels || (S.scope === "internal" ? INTERNAL_LEVELS : DEFAULT_LEVELS);
+// Diagrams that end in the receiving home device: nothing to show for internet-only traffic.
+const RDEVICE_ONLY = (k) => k.split(",").includes("rdevice");
 const SANKEYS = {
   "vlan,device,service": "VLAN → device → service",
+  "vlan,device,rdevice": "VLAN → device → device it talks to",
+  "device,port,rdevice": "device → port → device it talks to",
   "service,device": "service → device",
   "vlan,device,org": "VLAN → device → network",
   "vlan,device,domain": "VLAN → device → domain",
@@ -29,7 +36,7 @@ function readState() {
     from: +u.get("from") || 0, to: +u.get("to") || 0,
     scope: u.get("scope") || "internet",
     f: u.getAll("f"),
-    levels: u.get("levels") || DEFAULT_LEVELS,
+    levels: u.get("levels") || "", // "" = the scope's default (levels())
     top: +u.get("top") || 15,
     by: u.get("by") || "ip",
     hunt: u.get("hunt") || "",
@@ -41,7 +48,7 @@ function writeState(push = true) {
   if (S.r) u.set("r", S.r); else { u.set("from", S.from); u.set("to", S.to); }
   if (S.scope !== "internet") u.set("scope", S.scope);
   S.f.forEach((f) => u.append("f", f));
-  if (S.levels !== DEFAULT_LEVELS) u.set("levels", S.levels);
+  if (S.levels) u.set("levels", S.levels);
   if (S.top !== 15) u.set("top", S.top);
   if (S.by !== "ip") u.set("by", S.by);
   if (S.hunt) u.set("hunt", S.hunt);
@@ -122,7 +129,7 @@ function removeFilter(f) { S.f = S.f.filter((x) => x !== f); writeState(); rende
 function renderChips() {
   document.getElementById("chips").innerHTML = S.f.length ? S.f.map((f) => {
     const [k, op, ...rest] = f.split(":"); const v = rest.join(":");
-    return `<span class="chip ${op === "!=" ? "neg" : ""}"><b>${esc(LABELS[k] || k)} ${op === "!=" ? "≠" : "="}</b>${esc(v)}<button data-rm="${esc(f)}" aria-label="Remove filter">×</button></span>`;
+    return `<span class="chip ${op === "!=" ? "neg" : ""}"><b>${esc(LABELS[k] || k)} ${op === "!=" ? "≠" : "="}</b>${k === "rdevice" && v === "" ? "(internet)" : esc(v)}<button data-rm="${esc(f)}" aria-label="Remove filter">×</button></span>`;
   }).join("") : '<span class="dim">No filters — everything in range</span>';
 }
 
@@ -214,13 +221,13 @@ async function viewOverview(m) {
   m.innerHTML = `<div class="kpis" id="kpis"><div class="loading sm">Loading totals…</div></div>
     <div class="panel"><h3>Traffic over time <span class="ctl dim">click a bar to zoom</span></h3><div class="chart" id="tl">${LOADING}</div></div>
     <div class="panel"><h3>Who talks to what <span class="ctl">
-      <select id="lv">${Object.entries(SANKEYS).map(([k, v]) => `<option value="${k}" ${k === S.levels ? "selected" : ""}>${v}</option>`).join("")}</select>
+      <select id="lv">${Object.entries(SANKEYS).filter(([k]) => S.scope !== "internet" || !RDEVICE_ONLY(k) || k === levels()).map(([k, v]) => `<option value="${k}" ${k === levels() ? "selected" : ""}>${v}</option>`).join("")}</select>
       <select id="top">${[10, 15, 25, 50, 100].map((n) => `<option ${n === S.top ? "selected" : ""}>${n}</option>`).join("")}</select></span></h3>
       <div class="chart tall" id="sk">${LOADING}</div></div>
     <div class="grid4" id="tops">${TOPS.map(([by, t]) => `<div class="panel"><h3>${t}</h3><ul class="toplist" id="top-${by}"><li class="loading sm">Loading…</li></ul></div>`).join("")}</div>`;
   document.getElementById("lv").onchange = (e) => { S.levels = e.target.value; writeState(); render(); };
   document.getElementById("top").onchange = (e) => { S.top = +e.target.value; writeState(); render(); };
-  const [sum, ser, sk] = await Promise.allSettled([api("summary"), api("series"), api("sankey", { levels: S.levels, top: S.top })]);
+  const [sum, ser, sk] = await Promise.allSettled([api("summary"), api("series"), api("sankey", { levels: levels(), top: S.top })]);
   if (sum.status === "fulfilled") {
     const s = sum.value;
     // Each tile opens the view behind its number (same time range, scope and filters): [label, value, class, go].
@@ -653,7 +660,8 @@ document.addEventListener("click", (e) => {
   const r = e.target.closest("#range button");
   if (r) { S.r = r.dataset.r; writeState(); return render(); }
   const sc = e.target.closest("#scope button");
-  if (sc) { S.scope = sc.dataset.s; writeState(); return render(); }
+  // A new scope gets its own default diagram (a pick made for the old scope may show nothing here).
+  if (sc) { S.scope = sc.dataset.s; S.levels = ""; writeState(); return render(); }
   const tb = e.target.closest("#tabs button");
   if (tb) { S.tab = tb.dataset.t; writeState(); return render(); }
 });

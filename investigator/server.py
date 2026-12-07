@@ -159,6 +159,8 @@ DIMS = {
     "port":   ("concat(proto, '/', toString(rport))", "concat(proto, '/', toString(rport))", "port"),
     "dir":    ("direction", "direction", "dir"),
     "service": ("{service}", "{service}", "service"),
+    # The home device on the other end of internal traffic; internet traffic has none.
+    "rdevice": ("rdevice", "if(any(rdevice) != '', any(rname), 'internet')", "rdevice"),
 }
 
 
