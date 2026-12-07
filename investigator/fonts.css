@@ -1,0 +1,9 @@
+/* Fonts served by the Investigator itself (vendor/, from the @fontsource npm packages; SIL OFL 1.1,
+   licenses in vendor/OFL-*.txt), so the page makes no request to Google Fonts. Latin subset. */
+@font-face { font-family: "IBM Plex Sans"; font-style: normal; font-weight: 400; font-display: swap; src: url(vendor/ibm-plex-sans-5.3.1-400.woff2) format("woff2"); }
+@font-face { font-family: "IBM Plex Sans"; font-style: normal; font-weight: 500; font-display: swap; src: url(vendor/ibm-plex-sans-5.3.1-500.woff2) format("woff2"); }
+@font-face { font-family: "IBM Plex Sans"; font-style: normal; font-weight: 600; font-display: swap; src: url(vendor/ibm-plex-sans-5.3.1-600.woff2) format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-style: normal; font-weight: 400; font-display: swap; src: url(vendor/ibm-plex-mono-5.3.2-400.woff2) format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-style: normal; font-weight: 500; font-display: swap; src: url(vendor/ibm-plex-mono-5.3.2-500.woff2) format("woff2"); }
+/* Archivo variable: weight 100-900 and width 62-125% (the brand and KPI numbers use 80-85%). */
+@font-face { font-family: "Archivo"; font-style: normal; font-weight: 100 900; font-stretch: 62% 125%; font-display: swap; src: url(vendor/archivo-5.3.1-wdth.woff2) format("woff2"); }

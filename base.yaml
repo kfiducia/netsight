@@ -1,0 +1,31 @@
+# Netsight storage + network policy.
+#
+# ClickHouse keeps everything on this claim. The base asks the cluster's default StorageClass for it;
+# an overlay can bind it to a specific volume instead (e.g. a local disk with reclaimPolicy Retain, so
+# deleting the app never deletes the data). See example/ and the README.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: clickhouse-data
+  namespace: netsight
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 90Gi}}
+---
+# Only netsight's own pods and Grafana may talk to ClickHouse (on top of its passwords; see users.xml).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: clickhouse-ingress
+  namespace: netsight
+spec:
+  podSelector: {matchLabels: {app: clickhouse}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: grafana}}
+      ports:
+        - {port: 8123, protocol: TCP}
+        - {port: 9000, protocol: TCP}

@@ -1,0 +1,131 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: clickhouse
+  namespace: netsight
+spec:
+  selector: {app: clickhouse}
+  ports:
+    - {name: http, port: 8123, targetPort: 8123}
+    - {name: native, port: 9000, targetPort: 9000}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: clickhouse
+  namespace: netsight
+  annotations: {argocd.argoproj.io/sync-wave: "1"}
+spec:
+  serviceName: clickhouse
+  replicas: 1
+  selector: {matchLabels: {app: clickhouse}}
+  template:
+    metadata:
+      labels: {app: clickhouse}
+    spec:
+      automountServiceAccountToken: false   # never talks to the k8s API
+      # Run directly as the image's clickhouse user (101). The data directory must be 101:101
+      # (fsGroup or a one-off chown for a local PV), so the entrypoint's root-only chown/su step is
+      # simply skipped. Without SYS_NICE/IPC_LOCK ClickHouse only logs warnings.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: clickhouse
+          image: clickhouse/clickhouse-server:26.8.36.3   # 26.8 LTS
+          # An empty password in the Secret would make that user passwordless (users.xml from_env), so
+          # refuse to start instead; then the image's own entrypoint.
+          command:
+            - sh
+            - -c
+            - |
+              for v in NETSIGHT_CH_WRITER_PASSWORD NETSIGHT_CH_GRAFANA_PASSWORD NETSIGHT_CH_INVESTIGATOR_PASSWORD; do
+                eval "val=\${$v:-}"; [ -n "$val" ] || { echo "$v is empty in Secret netsight-clickhouse-auth: refusing to start"; exit 1; }
+              done
+              exec /entrypoint.sh
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: CLICKHOUSE_SKIP_USER_SETUP, value: "1"}   # users come from users.xml
+            - {name: TZ, value: UTC}
+            # users.xml reads these with from_env. The Secret is the overlay's (see README "Installing").
+            - {name: NETSIGHT_CH_WRITER_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-clickhouse-auth, key: writer}}}
+            - {name: NETSIGHT_CH_GRAFANA_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-clickhouse-auth, key: grafana}}}
+            - {name: NETSIGHT_CH_INVESTIGATOR_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-clickhouse-auth, key: investigator}}}
+          ports:
+            - {containerPort: 8123, name: http}
+            - {containerPort: 9000, name: native}
+          resources:
+            requests: {cpu: 250m, memory: 1Gi}
+            limits: {memory: 3Gi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/clickhouse}
+            - {name: config, mountPath: /etc/clickhouse-server/config.d/netsight.xml, subPath: clickhouse.xml}
+            - {name: users, mountPath: /etc/clickhouse-server/users.d/netsight.xml, subPath: users.xml}
+          readinessProbe:
+            exec: {command: [clickhouse-client, --query, "SELECT 1"]}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            exec: {command: [clickhouse-client, --query, "SELECT 1"]}
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 5
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: clickhouse-data}
+        - name: config
+          configMap: {name: netsight-clickhouse-config}
+        - name: users
+          configMap: {name: netsight-clickhouse-users}
+---
+# Applies schema.sql (idempotent) on every sync, once ClickHouse answers.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: netsight-schema
+  namespace: netsight
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  backoffLimit: 6
+  template:
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false   # never talks to the k8s API
+      securityContext:                      # client only: runs as the image's clickhouse user
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: schema
+          image: clickhouse/clickhouse-server:26.8.36.3
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          resources:                        # bounds a runaway client (IaC: memory limits)
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 256Mi}
+          env:                              # clickhouse-client reads these (never on the command line)
+            - {name: CLICKHOUSE_USER, value: writer}
+            - {name: CLICKHOUSE_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-clickhouse-auth, key: writer}}}
+          command:
+            - sh
+            - -c
+            - |
+              # Print why it's waiting: a wrong writer password must not look like "still starting".
+              until out=$(clickhouse-client --host clickhouse --query "SELECT 1" 2>&1); do echo "waiting: $out" | head -c 300; echo; sleep 5; done
+              # site.sql first: it defines the netsight_* functions that schema.sql's views call.
+              clickhouse-client --host clickhouse --multiquery --queries-file /sql/site.sql &&
+              clickhouse-client --host clickhouse --multiquery --queries-file /sql/schema.sql && echo schema applied
+          volumeMounts:
+            - {name: sql, mountPath: /sql}
+      volumes:
+        - name: sql
+          configMap: {name: netsight-schema}

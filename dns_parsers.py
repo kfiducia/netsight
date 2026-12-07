@@ -1,0 +1,449 @@
+"""Parsers: turn one source's lines into Netsight rows (dns_raw or hostmap_raw).
+
+Each parser is a class with:
+    table      "dns" (-> netsight.dns_raw) or "hostmap" (-> netsight.hostmap_raw)
+    feed(line) -> list of rows (may be empty: stateful parsers wait for the reply); the HTTP API parsers
+                  (adguard_api, pihole_api) take one decoded JSON item (a dict) instead of a line
+    flush()    -> rows still pending (called when a source goes quiet, and before exit)
+Rows are dicts in ClickHouse JSONEachRow shape. A DNS row with client_mac '' gets its MAC filled in
+by the worker from netsight.ip_device (hostmap / DHCP leases) before insert.
+
+Blocked lookups: blockers that log "blocked" without an address answer (AdGuard, Pi-hole in NXDOMAIN
+or NODATA mode) are recorded with the answer 0.0.0.0, so put "0.0.0.0" in site.toml
+dns.sinkhole_answers (pfBlockerNG users list their DNSBL VIP instead).
+
+stdlib only.
+"""
+import base64
+import hashlib
+import ipaddress
+import json
+import re
+import struct
+import time
+from datetime import datetime, timedelta, timezone
+
+MDNS_PORTS = {5353, 5355}  # mDNS / LLMNR: local multicast chatter, not resolver lookups
+BLOCKED_ANSWER = "0.0.0.0"
+RCODES = {0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED"}
+QTYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV",
+          64: "SVCB", 65: "HTTPS"}
+
+
+def as_v6(ip):
+    if not ip:
+        return "::"
+    return ip if ":" in ip else "::ffff:" + ip
+
+
+def ts_str(epoch):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(epoch)) + f".{int((epoch % 1) * 1000):03d}"
+
+
+def synth_uid(*parts):
+    """Stable id for sources without one, so a re-read line collapses in dns_raw (ReplacingMergeTree)."""
+    return "N" + hashlib.blake2b("\x1f".join(map(str, parts)).encode(), digest_size=9).hexdigest()
+
+
+def dns_row(ts, client_ip, query, qtype, rcode, answers, sensor, *, uid=None, trans_id=0, client_mac="",
+            client_host="", server_ip="", proto="udp", rejected=False, rtt=0.0):
+    query = (query or "").lower().rstrip(".")
+    return {
+        "ts": ts_str(ts), "uid": uid or synth_uid(sensor, f"{ts:.3f}", client_ip, query, qtype),
+        "trans_id": int(trans_id), "client_ip": as_v6(client_ip), "client_mac": (client_mac or "").lower(),
+        "client_host": client_host or "", "server_ip": as_v6(server_ip), "proto": proto, "query": query,
+        "qtype": qtype, "rcode": rcode, "answers": [str(a) for a in answers], "rejected": bool(rejected),
+        "rtt": float(rtt), "sensor": sensor,
+    }
+
+
+class Parser:
+    table = "dns"
+    # True for IP-only sources: the worker fills client_mac from netsight.ip_device. Zeek rows carry
+    # their own MAC and are inserted as-is (a filled guess would also feed back into ip_seen).
+    fill_mac = False
+
+    def __init__(self, sensor, **opts):
+        self.sensor = sensor
+        self.opts = opts
+
+    def feed(self, line):
+        raise NotImplementedError
+
+    def flush(self):
+        return []
+
+    def expire(self, now):
+        """Rows for queries that have waited long enough by wall-clock `now` (a tailed log that's caught up)."""
+        return []
+
+
+# ── Zeek ──────────────────────────────────────────────────────────────────────────────────────
+
+class ZeekDNS(Parser):
+    """Zeek dns.log as JSON (one object per line), optionally enriched by the log forwarder with
+    id.orig_h_mac / id.orig_h_host, and by netsight-dns.zeek with orig_l2_addr."""
+
+    def feed(self, line):
+        d = json.loads(line)
+        if int(d.get("id.resp_p") or 53) in MDNS_PORTS:
+            return []
+        # orig_l2_addr = the frame's source MAC as Zeek saw it on the trunk (netsight-dns.zeek). It is
+        # exact even for rotating IPv6 privacy addresses; the forwarder's hostmap MAC is the fallback.
+        mac = d.get("orig_l2_addr") or d.get("id.orig_h_mac") or ""
+        return [{
+            "ts": ts_str(float(d.get("ts", 0))),
+            "uid": d.get("uid", ""),
+            "trans_id": int(d.get("trans_id") or 0),
+            "client_ip": as_v6(d.get("id.orig_h", "")),
+            "client_mac": mac.lower(),
+            "client_host": d.get("id.orig_h_host") or "",
+            "server_ip": as_v6(d.get("id.resp_h", "")),
+            "proto": d.get("proto", ""),
+            "query": (d.get("query") or "").lower().rstrip("."),
+            "qtype": d.get("qtype_name") or str(d.get("qtype", "")),
+            "rcode": d.get("rcode_name") or "",
+            "answers": [str(a) for a in (d.get("answers") or [])],
+            "rejected": bool(d.get("rejected", False)),
+            "rtt": float(d.get("rtt") or 0.0),
+            "sensor": self.sensor,
+        }]
+
+
+class NetHostmap(Parser):
+    """net-hostmap snapshot lines from pfSense: {"ts", "ip", "mac", "host"}."""
+    table = "hostmap"
+
+    def feed(self, line):
+        d = json.loads(line)
+        if not d.get("ip") or not d.get("mac"):
+            return []
+        return [{"ts": ts_str(float(d.get("ts", 0)))[:19], "ip": as_v6(d["ip"]), "mac": d["mac"].lower(),
+                 "host": d.get("host") or ""}]
+
+
+# ── AdGuard Home ──────────────────────────────────────────────────────────────────────────────
+
+def _read_name(msg, off, depth=0):
+    """DNS wire-format name at off -> (name, offset after it). Follows compression pointers."""
+    labels = []
+    while True:
+        if off >= len(msg) or depth > 20:
+            raise ValueError("bad name")
+        n = msg[off]
+        if n == 0:
+            return ".".join(labels), off + 1
+        if n & 0xC0 == 0xC0:
+            ptr = struct.unpack_from("!H", msg, off)[0] & 0x3FFF
+            name, _ = _read_name(msg, ptr, depth + 1)
+            return ".".join(labels + ([name] if name else [])), off + 2
+        labels.append(msg[off + 1:off + 1 + n].decode("ascii", "replace"))
+        off += 1 + n
+
+
+def parse_dns_message(msg):
+    """Wire-format DNS response -> (rcode name, answers). Answers like Zeek's: A/AAAA as addresses,
+    CNAME targets as names."""
+    if len(msg) < 12:
+        raise ValueError("short DNS message")
+    _, flags, qd, an = struct.unpack_from("!HHHH", msg, 0)
+    off = 12
+    for _ in range(qd):
+        _, off = _read_name(msg, off)
+        off += 4
+    answers = []
+    for _ in range(an):
+        _, off = _read_name(msg, off)
+        rtype, _, _, rdlen = struct.unpack_from("!HHIH", msg, off)
+        off += 10
+        rdata = msg[off:off + rdlen]
+        if rtype == 1 and rdlen == 4:
+            answers.append(str(ipaddress.IPv4Address(rdata)))
+        elif rtype == 28 and rdlen == 16:
+            answers.append(str(ipaddress.IPv6Address(rdata)))
+        elif rtype == 5:
+            answers.append(_read_name(msg, off)[0])
+        off += rdlen
+    return RCODES.get(flags & 0xF, str(flags & 0xF)), answers
+
+
+def parse_rfc3339(s):
+    """AdGuard's timestamps carry nanoseconds; datetime.fromisoformat takes at most microseconds."""
+    m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$", s)
+    if not m:
+        raise ValueError(f"bad timestamp {s!r}")
+    tz = "+00:00" if m.group(3) == "Z" else m.group(3)
+    frac = (m.group(2) or "0")[:6].ljust(6, "0")
+    return datetime.fromisoformat(f"{m.group(1)}.{frac}{tz}").timestamp()
+
+
+class AdGuardQueryLog(Parser):
+    """AdGuard Home querylog.json: one JSON object per line (T, QH, QT, IP, CP, Answer, Result, Elapsed)."""
+    fill_mac = True
+
+    PROTOS = {"": "udp", "doh": "tcp", "dot": "tcp", "doq": "udp", "dnscrypt": "udp"}
+
+    def feed(self, line):
+        d = json.loads(line)
+        rcode, answers = "", []
+        if d.get("Answer"):
+            try:
+                rcode, answers = parse_dns_message(base64.b64decode(d["Answer"]))
+            except (ValueError, struct.error):
+                pass
+        if (d.get("Result") or {}).get("IsFiltered") and not any(_is_ip(a) for a in answers):
+            answers.append(BLOCKED_ANSWER)
+        return [dns_row(parse_rfc3339(d["T"]), d.get("IP", ""), d.get("QH", ""), d.get("QT", ""), rcode,
+                        answers, self.sensor, proto=self.PROTOS.get(d.get("CP", ""), "udp"),
+                        rtt=float(d.get("Elapsed") or 0) / 1e9)]
+
+
+def rfc3339_ns(s):
+    """RFC 3339 timestamp -> integer epoch nanoseconds (exact, for paging the AdGuard API)."""
+    m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$", s)
+    if not m:
+        raise ValueError(f"bad timestamp {s!r}")
+    tz = "+00:00" if m.group(3) == "Z" else m.group(3)
+    whole = int(datetime.fromisoformat(m.group(1) + tz).timestamp())
+    return whole * 10**9 + int((m.group(2) or "0")[:9].ljust(9, "0"))
+
+
+def ns_rfc3339(ns):
+    """Integer epoch nanoseconds -> RFC 3339 in UTC with all nine digits (Go's time.RFC3339Nano parses it)."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ns // 10**9)) + f".{ns % 10**9:09d}Z"
+
+
+class AdGuardApi(Parser):
+    """One entry of AdGuard Home's GET /control/querylog (openapi.yaml QueryLogItem). Unlike querylog.json,
+    the API has already decoded the answer: answer = [{type, value, ttl}], question = {name, type},
+    status = rcode name (absent without an answer), reason = FilteringReason, elapsedMs = string."""
+    fill_mac = True
+
+    def feed(self, line):
+        d = json.loads(line) if isinstance(line, str) else line
+        answers = []
+        for a in d.get("answer") or []:
+            t, v = a.get("type"), str(a.get("value") or "").strip()
+            if t in ("A", "AAAA") and _is_ip(v):
+                answers.append(v)
+            elif t == "CNAME" and v:
+                answers.append(v.lower().rstrip("."))
+        if str(d.get("reason") or "").startswith("Filtered") and not any(_is_ip(a) for a in answers):
+            answers.append(BLOCKED_ANSWER)
+        q = d.get("question") or {}
+        try:
+            rtt = float(d.get("elapsedMs") or 0) / 1000
+        except ValueError:
+            rtt = 0.0
+        return [dns_row(parse_rfc3339(d["time"]), d.get("client") or "", q.get("name", ""), q.get("type", ""),
+                        d.get("status") or "", answers, self.sensor,
+                        proto=AdGuardQueryLog.PROTOS.get(d.get("client_proto") or "", "udp"), rtt=rtt)]
+
+
+# Pi-hole v6 FTL query statuses that mean "blocked" (FTL src/datastructure.c is_blocked()).
+PIHOLE_BLOCKED = {"GRAVITY", "REGEX", "DENYLIST", "EXTERNAL_BLOCKED_IP", "EXTERNAL_BLOCKED_NULL",
+                  "EXTERNAL_BLOCKED_NXRA", "EXTERNAL_BLOCKED_EDE15", "GRAVITY_CNAME", "REGEX_CNAME",
+                  "DENYLIST_CNAME", "DBBUSY", "SPECIAL_DOMAIN"}
+# FTL reply types that are DNS rcodes; the rest (IP, CNAME, NODATA, DOMAIN, ...) answered NOERROR.
+PIHOLE_RCODES = {"NXDOMAIN": "NXDOMAIN", "SERVFAIL": "SERVFAIL", "REFUSED": "REFUSED", "NOTIMP": "NOTIMP"}
+
+
+class PiholeApi(Parser):
+    """One entry of Pi-hole v6's GET /api/queries (FTL specs/queries.yaml). The API reports what happened
+    (status, reply type) but not the answer records, so allowed lookups have no answers; blocked ones get
+    0.0.0.0, preceded by the blocked CNAME target (`cname`, set for *_CNAME statuses)."""
+    fill_mac = True
+
+    def feed(self, line):
+        d = json.loads(line) if isinstance(line, str) else line
+        status = d.get("status") or ""
+        reply = d.get("reply") or {}
+        rtype = reply.get("type") or ""
+        answers = []
+        if status in PIHOLE_BLOCKED:
+            if d.get("cname"):
+                answers.append(str(d["cname"]).lower().rstrip("."))
+            answers.append(BLOCKED_ANSWER)
+        rcode = PIHOLE_RCODES.get(rtype, "" if rtype in ("", "UNKNOWN", "NONE") else "NOERROR")
+        return [dns_row(float(d["time"]), (d.get("client") or {}).get("ip") or "", d.get("domain", ""),
+                        d.get("type") or "", rcode, answers, self.sensor, rtt=float(reply.get("time") or 0))]
+
+
+def _is_ip(s):
+    try:
+        ipaddress.ip_address(s)
+        return True
+    except ValueError:
+        return False
+
+
+# ── dnsmasq / Pi-hole ─────────────────────────────────────────────────────────────────────────
+
+# "Dec  6 19:30:01 [host ]dnsmasq[123]: [1234 192.168.1.5/53211 ]query[A] example.com from 192.168.1.5"
+# Pi-hole's pihole.log uses the same format (its FTL is a dnsmasq fork); v6 may drop the program tag.
+DNSMASQ_RE = re.compile(r"^(?P<ts>[A-Z][a-z]{2}\s+\d{1,2} \d\d:\d\d:\d\d)(?:\s+[^\s:]+){0,2}:\s+"
+                        r"(?:(?P<serial>\d+) (?P<src>\S+) )?(?P<msg>.+)$")
+QUERY_RE = re.compile(r"^query\[(?P<qtype>[A-Z0-9]+)\] (?P<name>\S+) from (?P<client>\S+)$")
+# reply/cached/blocked/config/hosts lines: "<what> <name> is <value>"
+RESULT_RE = re.compile(r"^(?P<what>.+?) (?P<name>\S+) is (?P<value>\S+)$")
+BLOCK_WORDS = ("blocked", "blacklisted", "denied", "special domain")
+
+
+def _family(value):
+    try:
+        return "A" if ipaddress.ip_address(value).version == 4 else "AAAA"
+    except ValueError:
+        return None
+
+
+class Dnsmasq(Parser):
+    """dnsmasq / Pi-hole query log (log-queries; log-queries=extra adds a serial for exact matching).
+
+    Without serials, replies carry only the name, so they're matched to pending queries by name and address
+    family: a device's back-to-back A and AAAA lookups each get their own answers. Two clients asking for the
+    same name at once can't be told apart (dnsmasq logs one reply); use log-queries=extra for exact matching.
+    A query is finished when log time moves `hold` seconds past it (or wall time, for a caught-up tail), or
+    on flush(). Options: tz (IANA zone of the log's timestamps; default UTC), hold (seconds, default 5).
+    """
+    fill_mac = True
+
+    def __init__(self, sensor, tz="UTC", hold=5, **opts):
+        super().__init__(sensor, **opts)
+        if tz == "UTC":
+            self.tz = timezone.utc
+        else:
+            from zoneinfo import ZoneInfo  # needs tzdata on the box
+            self.tz = ZoneInfo(tz)
+        self.hold = float(hold)
+        self.pending = []    # query states, oldest first
+        self.by_serial = {}
+        self.last = None     # the query the last result line went to (multi-line replies, CNAME chains)
+        self.now = 0.0
+        self.seq = 0         # line counter: orders queries against reply blocks
+
+    def _ts(self, text, now=None):
+        now = now or datetime.now(self.tz)
+        t = datetime.strptime(f"{now.year} {' '.join(text.split())}", "%Y %b %d %H:%M:%S").replace(tzinfo=self.tz)
+        if t > now + timedelta(days=1):  # syslog has no year: December lines read in January
+            t = t.replace(year=t.year - 1)
+        return t.astimezone(timezone.utc).timestamp()
+
+    def _finish(self, st):
+        self.pending = [p for p in self.pending if p is not st]  # identity: two queries can look equal
+        if st.get("serial") is not None:
+            self.by_serial.pop(st["serial"], None)
+        if self.last is st:
+            self.last = None
+        answers = st["cnames"] + st["answers"]
+        if st["blocked"] and not any(_is_ip(a) for a in answers):
+            answers = answers + [BLOCKED_ANSWER]
+        return dns_row(st["ts"], st["client"], st["name"], st["qtype"], st["rcode"] or "NOERROR", answers,
+                       self.sensor)
+
+    def _expire(self, now=None):
+        now = self.now if now is None else now
+        return [self._finish(st) for st in list(self.pending) if now - st["ts"] > self.hold]
+
+    def expire(self, now):
+        return self._expire(now)
+
+    @staticmethod
+    def _fits(st, fam):
+        return fam is None or st["qtype"] not in ("A", "AAAA") or st["qtype"] == fam
+
+    def _match(self, name, value):
+        fam, last = _family(value), self.last
+        fresh = [st for st in self.pending if st["name"] == name and not st["results"] and self._fits(st, fam)]
+        if last is not None:
+            # A query asked after the last reply block began owns this line (a repeat or cached lookup),
+            # not that earlier block.
+            newer = [st for st in fresh if st["seq"] > last["first_result"]]
+            if newer:
+                return newer[0]
+            # The CNAME target line, under its own name (unless that name is itself an unanswered query).
+            if last["cname_open"] and self._fits(last, fam) and not fresh:
+                return last
+            # Same reply block: more records for a name this query already resolved. A fresh <CNAME>/rcode
+            # line for the query name itself starts the next query's block instead.
+            restart = name == last["name"] and last["results"] and fam is None
+            if name in last["names"] and self._fits(last, fam) and not restart:
+                return last
+        if fresh:
+            return fresh[0]
+        for st in self.pending:
+            if name in st["names"] and self._fits(st, fam):
+                return st
+        return None
+
+    def feed(self, line):
+        m = DNSMASQ_RE.match(line.rstrip("\n"))
+        if not m:
+            return []
+        self.now = max(self.now, self._ts(m.group("ts")))
+        self.seq += 1
+        out = self._expire()
+        msg, serial = m.group("msg"), m.group("serial")
+        q = QUERY_RE.match(msg)
+        if q:
+            if serial is not None and serial in self.by_serial:   # serial reused: the old one is over
+                out.append(self._finish(self.by_serial[serial]))
+            name = q.group("name").lower()
+            st = {"ts": self.now, "client": q.group("client"), "name": name, "qtype": q.group("qtype"),
+                  "rcode": "", "answers": [], "cnames": [], "blocked": False, "names": {name},
+                  "cname_open": False, "results": False, "serial": serial, "seq": self.seq, "first_result": 0}
+            self.pending.append(st)
+            if serial is not None:
+                self.by_serial[serial] = st
+            return out
+        r = RESULT_RE.match(msg)
+        if not r or r.group("what").startswith(("forwarded", "validation")):
+            return out
+        name, value, what = r.group("name").lower(), r.group("value"), r.group("what")
+        st = self.by_serial.get(serial) if serial is not None else self._match(name, value)
+        if st is None:
+            return out
+        self.last = st
+        if not st["results"]:
+            st["results"], st["first_result"] = True, self.seq
+        if name not in st["names"]:
+            st["names"].add(name)
+            st["cnames"].append(name)   # Zeek-style: CNAME targets are listed as answers too
+        st["cname_open"] = value == "<CNAME>"
+        if any(w in what for w in BLOCK_WORDS):
+            st["blocked"] = True
+        if value in ("NXDOMAIN", "SERVFAIL", "REFUSED"):
+            st["rcode"] = value
+        elif _is_ip(value):
+            st["answers"].append(value)
+        return out
+
+    def flush(self):
+        return [self._finish(st) for st in list(self.pending)]
+
+
+class DnsmasqLeases(Parser):
+    """dnsmasq / Pi-hole DHCP leases file (a snapshot): '<expiry> <mac> <ip> <hostname|*> <client-id>'."""
+    table = "hostmap"
+
+    def feed(self, line):
+        parts = line.split()
+        if len(parts) < 4 or not re.match(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$", parts[1]):
+            return []
+        try:
+            ipaddress.ip_address(parts[2])
+        except ValueError:
+            return []
+        return [{"ts": ts_str(time.time())[:19], "ip": as_v6(parts[2]), "mac": parts[1].lower(),
+                 "host": "" if parts[3] == "*" else parts[3]}]
+
+
+PARSERS = {
+    "zeek_dns": ZeekDNS,
+    "net_hostmap": NetHostmap,
+    "adguard": AdGuardQueryLog,
+    "adguard_api": AdGuardApi,
+    "pihole_api": PiholeApi,
+    "dnsmasq": Dnsmasq,
+    "pihole": Dnsmasq,
+    "dnsmasq_leases": DnsmasqLeases,
+}

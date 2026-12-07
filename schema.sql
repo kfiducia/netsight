@@ -1,0 +1,513 @@
+-- Netsight schema. Idempotent: re-applied by the netsight-schema Job on every Argo sync.
+-- Changing an existing table/MV needs an explicit ALTER (CREATE ... IF NOT EXISTS won't touch it).
+--
+-- Generic: nothing here is specific to one network. site.sql (rendered from site.toml by
+-- scripts/render_site.py) runs first: it seeds vlan_subnets, vlan_v6_ids and device_names_manual and
+-- defines the netsight_* functions used below (netsight_short_host, netsight_dns_blocked,
+-- netsight_is_router, netsight_device_label).
+
+CREATE DATABASE IF NOT EXISTS netsight;
+
+-- ── Reference data ────────────────────────────────────────────────────────────────────────
+
+-- Subnet -> VLAN: netsight.vlan_subnets (IPv4) and netsight.vlan_v6_ids, both seeded by site.sql.
+-- IPv6: each VLAN's /64 is the ISP's DHCPv6-PD /56 plus the router's per-interface prefix ID
+-- (pfSense "IPv6 Prefix ID", track6). The /56 changes without notice (it moved twice in November 2026;
+-- the first change hid every IPv6 flow as 'external' for 9 days), so only the prefix IDs are
+-- configured; vlan_dict (below) learns the /56.
+
+-- IP prefix -> ASN / country, loaded daily from iptoasn.com by the netsight-asn CronJob
+-- (writes asn_prefix_stage, then EXCHANGEs it in, so lookups never see an empty table).
+CREATE TABLE IF NOT EXISTS netsight.asn_prefix
+(
+    prefix  String,
+    asn     UInt32,
+    country LowCardinality(String),
+    as_name String
+)
+ENGINE = MergeTree ORDER BY prefix;
+
+CREATE TABLE IF NOT EXISTS netsight.asn_prefix_stage AS netsight.asn_prefix;
+
+CREATE DICTIONARY IF NOT EXISTS netsight.asn_dict
+(
+    prefix  String,
+    asn     UInt32,
+    country String,
+    as_name String
+)
+PRIMARY KEY prefix
+SOURCE(CLICKHOUSE(DB 'netsight' TABLE 'asn_prefix'))
+LAYOUT(IP_TRIE)
+LIFETIME(MIN 3600 MAX 7200);
+
+-- Defined before dns_raw: its `vlan` DEFAULT calls vlan_dict, and ClickHouse checks that the
+-- dictionary exists when the table is created (a fresh install failed here before 2026-12).
+-- net-hostmap snapshots from pfSense (DHCP leases, static mappings, Unbound overrides, ARP, NDP),
+-- every 5 min via the forwarder (logtype netsight_hostmap -> ingest). The authoritative IP -> MAC map,
+-- including rotating IPv6 privacy addresses, and the DHCP hostname when the device sent one.
+CREATE TABLE IF NOT EXISTS netsight.hostmap_raw
+(
+    ts   DateTime('UTC'),
+    ip   IPv6,
+    mac  String,
+    host String
+)
+ENGINE = ReplacingMergeTree(ts)
+ORDER BY (ip, mac)
+TTL ts + INTERVAL 30 DAY DELETE;
+
+-- IP -> VLAN for dns_raw.vlan and flows_mv: the IPv4 subnets, plus every /56 that net-hostmap has seen
+-- on the LAN (global unicast) with each vlan_v6_ids prefix ID. A /56 counts only once hosts show up
+-- under at least two of our prefix IDs, so a stray outside neighbour can't claim one. After a PD change
+-- the new /56 appears within one hostmap snapshot + LIFETIME; the old one ages out with hostmap's TTL.
+CREATE OR REPLACE DICTIONARY netsight.vlan_dict
+(
+    prefix    String,
+    vlan_id   UInt16,
+    vlan_name String
+)
+PRIMARY KEY prefix
+SOURCE(CLICKHOUSE(QUERY '
+    SELECT prefix, vlan_id, vlan_name FROM netsight.vlan_subnets
+    UNION ALL
+    SELECT concat(substring(pd.p56, 1, 4), \':\', substring(pd.p56, 5, 4), \':\', substring(pd.p56, 9, 4), \':\',
+                  substring(pd.p56, 13, 2), i.prefix_id, \'::/64\'),
+           i.vlan_id, i.vlan_name
+    FROM (
+        SELECT p56 FROM (
+            SELECT DISTINCT lower(substring(hex(ip), 1, 14)) AS p56, lower(substring(hex(ip), 15, 2)) AS pid
+            FROM netsight.hostmap_raw WHERE substring(hex(ip), 1, 1) IN (\'2\', \'3\')
+        ) AS seen INNER JOIN netsight.vlan_v6_ids AS v ON seen.pid = v.prefix_id
+        GROUP BY p56 HAVING uniqExact(pid) >= 2
+    ) AS pd CROSS JOIN netsight.vlan_v6_ids AS i'))
+LAYOUT(IP_TRIE)
+LIFETIME(300);
+
+-- ── DNS ───────────────────────────────────────────────────────────────────────────────────
+
+-- One row per DNS transaction seen by Zeek on pfSense. client_mac/client_host are stamped by the
+-- log forwarder at the moment of the query (net-hostmap: DHCP + ARP + NDP), so history stays
+-- attributed to the right device after an IP moves.
+CREATE TABLE IF NOT EXISTS netsight.dns_raw
+(
+    ts          DateTime64(3, 'UTC') CODEC(Delta, ZSTD(3)),
+    uid         String CODEC(ZSTD(3)),
+    trans_id    UInt16,
+    client_ip   IPv6,
+    client_mac  LowCardinality(String),
+    client_host LowCardinality(String),
+    vlan        LowCardinality(String) DEFAULT dictGetOrDefault('netsight.vlan_dict', 'vlan_name', tuple(client_ip), ''),
+    server_ip   IPv6,
+    proto       LowCardinality(String),
+    query       String CODEC(ZSTD(3)),
+    qtype       LowCardinality(String),
+    rcode       LowCardinality(String),
+    answers     Array(String) CODEC(ZSTD(3)),
+    rejected    Bool,
+    rtt         Float32,
+    sensor      LowCardinality(String)
+)
+ENGINE = ReplacingMergeTree
+PARTITION BY toDate(ts)
+ORDER BY (client_mac, ts, uid, trans_id, qtype)
+TTL toDateTime(ts) + INTERVAL 45 DAY DELETE
+SETTINGS ttl_only_drop_parts = 1;
+
+-- MAC -> hostname, learned from rows where the forwarder knew the name (typically the IPv4 lease).
+-- Lets an IPv6 privacy-address lookup from the same MAC carry the device's name too.
+CREATE TABLE IF NOT EXISTS netsight.mac_names
+(
+    mac       String,
+    host      String,
+    last_seen DateTime('UTC')
+)
+ENGINE = ReplacingMergeTree(last_seen)
+ORDER BY mac;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.mac_names_mv TO netsight.mac_names AS
+SELECT client_mac AS mac, client_host AS host, toDateTime(ts) AS last_seen
+FROM netsight.dns_raw
+WHERE client_mac != '' AND client_host != '';
+
+-- Hand-set names for devices that never announce one: netsight.device_names_manual, seeded by site.sql
+-- from site.toml [devices].
+
+-- MAC -> friendly name. Precedence: hand-set > DHCP/static/Unbound (hostmap) > learned from DNS rows.
+-- CREATE OR REPLACE so source changes apply on the next sync.
+CREATE OR REPLACE DICTIONARY netsight.mac_name
+(
+    mac  String,
+    host String
+)
+PRIMARY KEY mac
+SOURCE(CLICKHOUSE(QUERY '
+    SELECT mac, multiIf(manual != \'\', manual, hm != \'\', hm, dn != \'\', dn, \'\') AS host
+    FROM (
+        SELECT mac, max(manual) AS manual, max(hm) AS hm, max(dn) AS dn FROM (
+            SELECT mac, name AS manual, \'\' AS hm, \'\' AS dn FROM netsight.device_names_manual
+            UNION ALL
+            SELECT mac, \'\', argMax(host, ts), \'\' FROM netsight.hostmap_raw WHERE host != \'\' GROUP BY mac
+            UNION ALL
+            SELECT mac, \'\', \'\', argMax(host, last_seen) FROM netsight.mac_names GROUP BY mac
+        ) GROUP BY mac
+    ) WHERE host != \'\''))
+LAYOUT(COMPLEX_KEY_HASHED())
+LIFETIME(MIN 60 MAX 120);
+
+-- Last-seen IP -> device, learned from DNS rows. Used to stamp flows with a device at insert time.
+CREATE TABLE IF NOT EXISTS netsight.ip_seen
+(
+    ip        IPv6,
+    mac       String,
+    host      String,
+    vlan      LowCardinality(String),
+    last_seen DateTime('UTC')
+)
+ENGINE = ReplacingMergeTree(last_seen)
+ORDER BY ip
+TTL last_seen + INTERVAL 30 DAY DELETE;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.ip_seen_mv TO netsight.ip_seen AS
+SELECT client_ip AS ip, client_mac AS mac,
+       if(client_host != '', client_host, dictGetOrDefault('netsight.mac_name', 'host', tuple(client_mac), '')) AS host,
+       vlan, toDateTime(ts) AS last_seen
+FROM netsight.dns_raw
+-- Not rows from IP-only sources (AdGuard, Pi-hole; synthetic uid 'N…'): their MAC was itself looked up
+-- from ip_device at insert, and feeding it back would keep a stale IP -> MAC mapping alive after DHCP
+-- moves the address. (Installs older than 2026-12 have the view without this line; they have no such rows.)
+WHERE client_mac != '' AND NOT startsWith(uid, 'N');
+
+-- IP -> device (MAC + friendly name), from the hostmap (last day) plus IPs seen in DNS. Stamps flows
+-- at insert time.
+CREATE OR REPLACE DICTIONARY netsight.ip_device
+(
+    ip   IPv6,
+    mac  String,
+    host String
+)
+PRIMARY KEY ip
+SOURCE(CLICKHOUSE(QUERY '
+    SELECT ip, argMax(m, ts) AS mac,
+           dictGetOrDefault(\'netsight.mac_name\', \'host\', tuple(argMax(m, ts)), \'\') AS host
+    FROM (
+        SELECT ip, mac AS m, ts FROM netsight.hostmap_raw WHERE ts > now() - INTERVAL 1 DAY AND mac != \'\'
+        UNION ALL
+        SELECT ip, mac AS m, last_seen AS ts FROM netsight.ip_seen WHERE mac != \'\'
+    ) GROUP BY ip'))
+LAYOUT(COMPLEX_KEY_HASHED())
+LIFETIME(MIN 60 MAX 120);
+
+-- Daily per-device per-domain rollup (kept ~13 months). `domain` is the registrable domain.
+CREATE TABLE IF NOT EXISTS netsight.dns_1d
+(
+    day      Date,
+    mac      String,
+    host     SimpleAggregateFunction(anyLast, String),
+    vlan     LowCardinality(String),
+    domain   String,
+    queries  UInt64,
+    blocked  UInt64,
+    nxdomain UInt64
+)
+ENGINE = SummingMergeTree
+PARTITION BY toYYYYMM(day)
+ORDER BY (mac, day, vlan, domain)
+TTL day + INTERVAL 400 DAY DELETE;
+
+-- An install whose dns_1d_mv predates site.toml (2026-12) still has its sinkhole address written into
+-- the view, so changing dns.sinkhole_answers there also needs this view recreated (ask first: live data).
+CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.dns_1d_mv TO netsight.dns_1d AS
+SELECT
+    toDate(ts) AS day,
+    client_mac AS mac,
+    if(client_host != '', client_host, dictGetOrDefault('netsight.mac_name', 'host', tuple(client_mac), '')) AS host,
+    vlan,
+    if(cutToFirstSignificantSubdomain(query) = '', query, cutToFirstSignificantSubdomain(query)) AS domain,
+    count() AS queries,
+    countIf(netsight_dns_blocked(answers)) AS blocked,
+    countIf(rcode = 'NXDOMAIN') AS nxdomain
+FROM netsight.dns_raw
+GROUP BY day, mac, host, vlan, domain;
+
+-- ── Flows ─────────────────────────────────────────────────────────────────────────────────
+
+-- Landing table for goflow2 (pfSense pflow/IPFIX). Null engine: rows only feed flows_mv.
+CREATE TABLE IF NOT EXISTS netsight.flows_in
+(
+    ts            DateTime64(3, 'UTC'),
+    ts_end        DateTime64(3, 'UTC'),
+    src_ip        IPv6,
+    dst_ip        IPv6,
+    src_port      UInt16,
+    dst_port      UInt16,
+    proto         LowCardinality(String),
+    bytes         UInt64,
+    packets       UInt64,
+    in_if         UInt32,
+    out_if        UInt32,
+    sampler       IPv6
+)
+ENGINE = Null;
+
+-- One row per pf state per direction. pflow exports each state twice (A->B and B->A), so for a
+-- device: bytes where it is src = upload, bytes where it is dst = download.
+CREATE TABLE IF NOT EXISTS netsight.flows_raw
+(
+    ts             DateTime64(3, 'UTC') CODEC(Delta, ZSTD(3)),
+    ts_end         DateTime64(3, 'UTC') CODEC(Delta, ZSTD(3)),
+    src_ip         IPv6,
+    dst_ip         IPv6,
+    src_port       UInt16,
+    dst_port       UInt16,
+    proto          LowCardinality(String),
+    bytes          UInt64,
+    packets        UInt64,
+    in_if          UInt32,
+    out_if         UInt32,
+    sampler        IPv6,
+    src_vlan       LowCardinality(String),
+    dst_vlan       LowCardinality(String),
+    src_mac        LowCardinality(String),
+    src_host       LowCardinality(String),
+    dst_mac        LowCardinality(String),
+    dst_host       LowCardinality(String),
+    direction      LowCardinality(String),  -- out | in | internal | external
+    remote_ip      IPv6,
+    remote_asn     UInt32,
+    remote_as_name LowCardinality(String),
+    remote_country LowCardinality(String),
+    remote_name    String CODEC(ZSTD(3))      -- hostname the device looked up for remote_ip ('' = unknown)
+)
+ENGINE = MergeTree
+PARTITION BY toDate(ts)
+ORDER BY (direction, ts)
+TTL toDateTime(ts) + INTERVAL 45 DAY DELETE
+SETTINGS ttl_only_drop_parts = 1;
+
+ALTER TABLE netsight.flows_raw ADD INDEX IF NOT EXISTS idx_src_mac src_mac TYPE set(0) GRANULARITY 4;
+ALTER TABLE netsight.flows_raw ADD INDEX IF NOT EXISTS idx_dst_mac dst_mac TYPE set(0) GRANULARITY 4;
+ALTER TABLE netsight.flows_raw ADD INDEX IF NOT EXISTS idx_remote remote_ip TYPE bloom_filter GRANULARITY 4;
+-- v2 (flow map): name the remote side. Added in place on existing installs.
+ALTER TABLE netsight.flows_raw ADD COLUMN IF NOT EXISTS remote_name String CODEC(ZSTD(3));
+
+-- DNS answer IP -> the hostname that resolved to it, so a flow can say "drive.google.com" instead of
+-- "AS15169". Per device first (the name *this* device looked up — CDN IPs serve many names), then any
+-- device. 24h window; flow2ch delays inserts ~150s so the matching lookup has landed by then.
+CREATE DICTIONARY IF NOT EXISTS netsight.answer_by_client
+(
+    mac  String,
+    ip   IPv6,
+    name String
+)
+PRIMARY KEY mac, ip
+SOURCE(CLICKHOUSE(QUERY '
+    SELECT client_mac AS mac, toIPv6(a) AS ip, argMax(query, ts) AS name
+    FROM netsight.dns_raw ARRAY JOIN answers AS a
+    WHERE ts > now() - INTERVAL 24 HOUR AND client_mac != \'\' AND (isIPv4String(a) OR isIPv6String(a))
+    GROUP BY mac, ip'))
+LAYOUT(COMPLEX_KEY_HASHED())
+LIFETIME(MIN 30 MAX 60);
+
+CREATE DICTIONARY IF NOT EXISTS netsight.answer_by_ip
+(
+    ip   IPv6,
+    name String
+)
+PRIMARY KEY ip
+SOURCE(CLICKHOUSE(QUERY '
+    SELECT toIPv6(a) AS ip, argMax(query, ts) AS name
+    FROM netsight.dns_raw ARRAY JOIN answers AS a
+    WHERE ts > now() - INTERVAL 24 HOUR AND (isIPv4String(a) OR isIPv6String(a))
+    GROUP BY ip'))
+LAYOUT(COMPLEX_KEY_HASHED())
+LIFETIME(MIN 30 MAX 60);
+
+-- v3 = v2 (remote_name) + drop pflow's interface-0 records. pfSense exports each internet connection
+-- twice: from the LAN/VLAN-side state (in_if/out_if = that interface) and from the WAN-side NAT state
+-- (in_if = out_if = 0, but with the same pre-NAT internal addresses and identical byte counts). Keeping
+-- both doubled every device's internet totals (verified 2026-11-11: 16,747 of 23,663 connections in
+-- an hour appeared in both, 665 MiB each side). Create the new view before dropping the old ones: a
+-- batch landing in between is counted twice rather than lost.
+CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.flows_mv_v3 TO netsight.flows_raw AS
+SELECT
+    ts, ts_end, src_ip, dst_ip, src_port, dst_port, proto, bytes, packets, in_if, out_if, sampler,
+    dictGetOrDefault('netsight.vlan_dict', 'vlan_name', tuple(src_ip), '') AS src_vlan,
+    dictGetOrDefault('netsight.vlan_dict', 'vlan_name', tuple(dst_ip), '') AS dst_vlan,
+    -- Local side with no DNS-learned MAC (e.g. a NAS that never queries): identify it by IP as
+    -- 'ip:<addr>' so it still gets its own device row instead of pooling into ''.
+    if(src_vlan = '', '', if(dictGetOrDefault('netsight.ip_device', 'mac', tuple(src_ip), '') = '',
+        concat('ip:', replaceOne(toString(src_ip), '::ffff:', '')),
+        dictGetOrDefault('netsight.ip_device', 'mac', tuple(src_ip), ''))) AS src_mac,
+    dictGetOrDefault('netsight.ip_device', 'host', tuple(src_ip), '') AS src_host,
+    if(dst_vlan = '', '', if(dictGetOrDefault('netsight.ip_device', 'mac', tuple(dst_ip), '') = '',
+        concat('ip:', replaceOne(toString(dst_ip), '::ffff:', '')),
+        dictGetOrDefault('netsight.ip_device', 'mac', tuple(dst_ip), ''))) AS dst_mac,
+    dictGetOrDefault('netsight.ip_device', 'host', tuple(dst_ip), '') AS dst_host,
+    multiIf(src_vlan != '' AND dst_vlan != '', 'internal',
+            src_vlan != '', 'out',
+            dst_vlan != '', 'in',
+            'external') AS direction,
+    if(direction = 'in', src_ip, dst_ip) AS remote_ip,
+    dictGetOrDefault('netsight.asn_dict', 'asn',     tuple(remote_ip), toUInt32(0)) AS remote_asn,
+    dictGetOrDefault('netsight.asn_dict', 'as_name', tuple(remote_ip), '') AS remote_as_name,
+    dictGetOrDefault('netsight.asn_dict', 'country', tuple(remote_ip), '') AS remote_country,
+    if(direction IN ('in', 'out'),
+       dictGetOrDefault('netsight.answer_by_client', 'name', (if(direction = 'in', dst_mac, src_mac), remote_ip),
+           dictGetOrDefault('netsight.answer_by_ip', 'name', tuple(remote_ip), '')),
+       '') AS remote_name
+FROM netsight.flows_in
+WHERE NOT (in_if = 0 AND out_if = 0);
+
+DROP VIEW IF EXISTS netsight.flows_mv;
+DROP VIEW IF EXISTS netsight.flows_mv_v2;
+
+-- Hourly per-device rollup (kept ~13 months). Each flow is counted once for each local side.
+CREATE TABLE IF NOT EXISTS netsight.flows_1h
+(
+    hour           DateTime('UTC'),
+    vlan           LowCardinality(String),
+    mac            String,
+    host           SimpleAggregateFunction(anyLast, String),
+    remote_asn     UInt32,
+    remote_as_name SimpleAggregateFunction(anyLast, String),
+    remote_country LowCardinality(String),
+    bytes_up       UInt64,
+    bytes_down     UInt64,
+    pkts_up        UInt64,
+    pkts_down      UInt64,
+    flows          UInt64
+)
+ENGINE = SummingMergeTree
+PARTITION BY toYYYYMM(hour)
+ORDER BY (hour, vlan, mac, remote_asn, remote_country)
+TTL hour + INTERVAL 400 DAY DELETE;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.flows_1h_mv TO netsight.flows_1h AS
+SELECT
+    toStartOfHour(ts) AS hour,
+    side.3 AS vlan,
+    side.1 AS mac,
+    side.2 AS host,
+    remote_asn,
+    remote_as_name,
+    remote_country,
+    if(side.4, bytes, 0)   AS bytes_up,
+    if(side.4, 0, bytes)   AS bytes_down,
+    if(side.4, packets, 0) AS pkts_up,
+    if(side.4, 0, packets) AS pkts_down,
+    1 AS flows
+FROM netsight.flows_raw
+ARRAY JOIN [(src_mac, src_host, src_vlan, true), (dst_mac, dst_host, dst_vlan, false)] AS side
+WHERE side.3 != '' AND direction != 'external';
+
+-- Daily per-device totals, kept forever (tiny).
+CREATE TABLE IF NOT EXISTS netsight.device_1d
+(
+    day        Date,
+    vlan       LowCardinality(String),
+    mac        String,
+    host       SimpleAggregateFunction(anyLast, String),
+    bytes_up   UInt64,
+    bytes_down UInt64,
+    flows      UInt64
+)
+ENGINE = SummingMergeTree
+ORDER BY (day, vlan, mac);
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.device_1d_mv TO netsight.device_1d AS
+SELECT toDate(hour) AS day, vlan, mac, host, bytes_up, bytes_down, flows
+FROM netsight.flows_1h;
+
+-- ── Investigator (manifests/netsight/investigator) ───────────────────────────────────────────
+-- One row per flow record, normalised to "local device <-> remote" so every investigation query
+-- sees the same columns. Internet records (in/out) put the home device on the local side; internal
+-- (inter-VLAN) records put the sender on the local side and the receiving device as the remote
+-- (rdevice = its MAC, rname = its friendly name). Names come from the live dictionaries.
+CREATE OR REPLACE VIEW netsight.conn AS
+SELECT
+    ts, ts_end, direction,
+    if(direction = 'in', dst_mac, src_mac) AS mac,
+    netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(if(direction = 'in', dst_mac, src_mac)),
+        if(if(direction = 'in', dst_host, src_host) != '', if(direction = 'in', dst_host, src_host), if(direction = 'in', dst_mac, src_mac)))) AS device,
+    if(direction = 'in', dst_vlan, src_vlan) AS vlan,
+    replaceOne(toString(if(direction = 'in', dst_ip, src_ip)), '::ffff:', '') AS local_ip,
+    if(direction = 'in', dst_port, src_port) AS local_port,
+    replaceOne(toString(remote_ip), '::ffff:', '') AS rip,
+    if(direction = 'in', src_port, dst_port) AS rport,
+    if(remote_name != '', remote_name, dictGetOrDefault('netsight.answer_by_ip', 'name', tuple(remote_ip), '')) AS rname,
+    if(rname = '', '', if(cutToFirstSignificantSubdomain(rname) != '', cutToFirstSignificantSubdomain(rname), rname)) AS domain,
+    remote_asn AS asn,
+    remote_as_name AS org,
+    remote_country AS cc,
+    proto,
+    if(direction = 'in', bytes, 0) AS down,
+    if(direction = 'out', bytes, 0) AS up,
+    packets,
+    '' AS rdevice
+FROM netsight.flows_raw
+WHERE direction IN ('in', 'out')
+UNION ALL
+SELECT
+    ts, ts_end, direction,
+    src_mac AS mac,
+    netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(src_mac), if(src_host != '', src_host, src_mac))) AS device,
+    src_vlan AS vlan,
+    replaceOne(toString(src_ip), '::ffff:', '') AS local_ip,
+    src_port AS local_port,
+    replaceOne(toString(dst_ip), '::ffff:', '') AS rip,
+    dst_port AS rport,
+    netsight_device_label(dst_mac, dst_host) AS rname,
+    concat('home/', dst_vlan) AS domain,
+    toUInt32(0) AS asn,
+    'home network' AS org,
+    '' AS cc,
+    proto,
+    toUInt64(0) AS down,
+    bytes AS up,
+    packets,
+    dst_mac AS rdevice
+FROM netsight.flows_raw
+WHERE direction = 'internal';
+
+-- ── Threat intel (cytr.io) ───────────────────────────────────────────────────────────────────
+-- intel-sync (CronJob) checks every remote IPv4 and DNS name Netsight sees against the public cytr.io
+-- API (POST /v1/bulk, then /v1/{ip,domain}/X for detail on listed ones) and caches the verdicts here.
+-- Each indicator is re-checked after 24h, i.e. against each new daily cytr snapshot.
+CREATE TABLE IF NOT EXISTS netsight.intel
+(
+    indicator      String,
+    kind           LowCardinality(String),   -- ip | domain
+    listed         Bool,
+    verdict        LowCardinality(String),   -- clean | suspicious | malicious | ... (cytr's scoring)
+    reputation     UInt8,                    -- 0-100
+    feed_count     UInt8,
+    categories     Array(String),
+    feeds          Array(String),            -- feed slugs
+    max_confidence UInt8,
+    snapshot       String,
+    checked        DateTime('UTC')
+)
+ENGINE = ReplacingMergeTree(checked)
+ORDER BY (kind, indicator)
+TTL checked + INTERVAL 30 DAY DELETE;
+
+-- Flagged indicators only: listed, cytr's verdict isn't clean (FireHOL L1 lists bogons, which cytr scores
+-- clean), and malicious or reputation >= 50 (drops ad/tracker hosts lists). For badges, hunts, RITA feed.
+CREATE OR REPLACE DICTIONARY netsight.intel_dict
+(
+    indicator  String,
+    verdict    String,
+    reputation UInt8,
+    feed_count UInt8
+)
+PRIMARY KEY indicator
+SOURCE(CLICKHOUSE(QUERY '
+    SELECT indicator, argMax(v, checked) AS verdict, argMax(r, checked) AS reputation, argMax(fc, checked) AS feed_count
+    FROM (SELECT indicator, verdict AS v, reputation AS r, feed_count AS fc, listed AS l, checked FROM netsight.intel)
+    GROUP BY indicator
+    HAVING argMax(l, checked) AND argMax(v, checked) NOT IN (\'clean\', \'\')
+       -- badge threshold: malicious, or reputation >= 50 (StevenBlack ad/tracker domains score 40)
+       AND (argMax(v, checked) = \'malicious\' OR argMax(r, checked) >= 50)'))
+LAYOUT(COMPLEX_KEY_HASHED())
+LIFETIME(MIN 120 MAX 300);

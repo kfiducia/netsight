@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+"""Generate the Netsight Grafana dashboards as sidecar-loaded ConfigMaps.
+
+    python3 dashboards/build.py OVERLAY/site.toml OUT_DIR   # writes OUT_DIR/dashboard-netsight-*.yaml
+
+Edit the panels here, not the generated YAML. The output is ConfigMaps for Grafana's dashboard sidecar
+(label grafana_dashboard=1, namespace monitoring). Datasource: a ClickHouse datasource with uid
+`netsight-ch`, pointed at clickhouse.netsight:8123 as user `grafana`.
+"""
+import json
+import os
+import re
+import sys
+import tomllib
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        raise SystemExit(__doc__)
+    SITE_TOML, OUT_DIR = sys.argv[1], sys.argv[2]
+else:  # imported by the tests: build against the example site
+    SITE_TOML, OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "example", "site.toml"), None
+# Site values (URLs, router name) come from the overlay's site.toml; site-specific SQL is behind the
+# netsight_* functions that site.sql defines in ClickHouse.
+with open(SITE_TOML, "rb") as _fh:
+    _RAW = tomllib.load(_fh)
+SITE = _RAW.get("site", {})
+# Flow-map colours per VLAN name: site.toml [dashboards] vlan_colors, else a fixed cycle over the networks.
+_AUTO = ["#4c8dff", "#e0b33a", "#3fbf7f", "#e5604f", "#9d6bdf", "#3cb8c6", "#8aa4c8", "#c99a2e"]
+_COLORS = _RAW.get("dashboards", {}).get("vlan_colors") or {
+    n["name"]: _AUTO[i % len(_AUTO)] for i, n in enumerate(_RAW.get("networks", []))}
+for _k, _v in _COLORS.items():
+    if not re.match(r"^#[0-9a-fA-F]{6}$", str(_v)) or not re.match(r"^[A-Za-z0-9 ._-]+$", _k):
+        raise SystemExit(f"site.toml dashboards.vlan_colors: {_k!r} = {_v!r} (want a network name = \"#rrggbb\")")
+PALETTE_JS = "{ " + ", ".join(f"{k if re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', k) else json.dumps(k)}: '{v}'"
+                               for k, v in _COLORS.items()) + " }"
+ROUTER = SITE.get("router_name", "router")
+INV_BASE = SITE.get("investigator_url", "").rstrip("/")
+if not INV_BASE:
+    raise SystemExit("site.toml: [site] investigator_url is required for the dashboards' Investigator links")
+DS = {"type": "grafana-clickhouse-datasource", "uid": "netsight-ch"}
+TS, TABLE = 0, 1  # sqlds format codes
+DEV = "'${device}'"
+DEVICE_LINK = "/d/netsight-device/netsight-device?var-device=${__value.raw}&${__url_time_range}"
+# Investigator (custom UI): ports, protocols and single connections. Times are Unix seconds; filters are
+# f=<key>:<op>:<value>, repeatable.
+INV = INV_BASE + "/?from=${__from:date:seconds}&to=${__to:date:seconds}"
+INV_DEVICE_LINK = INV + "&f=device:=:${__value.raw}&levels=device,domain,port"
+BYTES_COLS = "/^(down|up|bytes|sent|received|download|upload)$/"
+DOMAIN = "if(cutToFirstSignificantSubdomain(query) = '', query, cutToFirstSignificantSubdomain(query))"
+PLAIN_IP = "replaceOne(toString({}), '::ffff:', '')"
+
+
+def q(sql, fmt=TABLE):
+    return [{
+        "refId": "A", "datasource": DS, "editorType": "sql", "format": fmt,
+        "queryType": "timeseries" if fmt == TS else "table",
+        "rawSql": " ".join(sql.split()), "pluginVersion": "4.23.0",
+    }]
+
+
+def grid(x, y, w, h):
+    return {"x": x, "y": y, "w": w, "h": h}
+
+
+def stat(title, sql, pos, unit="short", desc=""):
+    return {
+        "type": "stat", "title": title, "description": desc, "datasource": DS, "gridPos": pos,
+        "targets": q(sql),
+        "fieldConfig": {"defaults": {"unit": unit, "color": {"mode": "fixed", "fixedColor": "text"}}, "overrides": []},
+        "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
+                    "colorMode": "none", "graphMode": "none", "textMode": "value"},
+    }
+
+
+def series(title, sql, pos, unit="decbytes", negative=None, stack=False, desc=""):
+    overrides = []
+    if negative:
+        overrides.append({"matcher": {"id": "byName", "options": negative},
+                          "properties": [{"id": "custom.transform", "value": "negative-Y"}]})
+    return {
+        "type": "timeseries", "title": title, "description": desc, "datasource": DS, "gridPos": pos,
+        "targets": q(sql, TS),
+        "fieldConfig": {
+            "defaults": {"unit": unit, "custom": {
+                "drawStyle": "line", "lineWidth": 1, "fillOpacity": 18, "gradientMode": "opacity",
+                "showPoints": "never", "stacking": {"mode": "normal" if stack else "none"}}},
+            "overrides": overrides,
+        },
+        "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+    }
+
+
+def table(title, sql, pos, link_col=None, desc="", sort=None):
+    overrides = [{"matcher": {"id": "byRegexp", "options": BYTES_COLS},
+                  "properties": [{"id": "unit", "value": "decbytes"}]}]
+    if link_col:
+        overrides.append({"matcher": {"id": "byName", "options": link_col},
+                          "properties": [{"id": "links", "value": [
+                              {"title": "Open device", "url": DEVICE_LINK},
+                              {"title": "Ports & connections (Investigator)", "url": INV_DEVICE_LINK, "targetBlank": True}]}]})
+    p = {
+        "type": "table", "title": title, "description": desc, "datasource": DS, "gridPos": pos,
+        "targets": q(sql),
+        "fieldConfig": {"defaults": {"custom": {"align": "auto", "cellOptions": {"type": "auto"}}}, "overrides": overrides},
+        "options": {"showHeader": True, "cellHeight": "sm", "footer": {"show": False}},
+    }
+    if sort:
+        p["options"]["sortBy"] = [{"displayName": sort, "desc": True}]
+    return p
+
+
+def text(content, pos):
+    return {"type": "text", "title": "", "gridPos": pos, "options": {"mode": "markdown", "content": content}}
+
+
+def dashboard(uid, title, panels, templating, time_from="now-24h", desc="", links=()):
+    for i, p in enumerate(panels, 1):
+        p["id"] = i
+    return {
+        "uid": uid, "title": title, "description": desc, "tags": ["netsight", "network", "clickhouse"],
+        "timezone": "browser", "schemaVersion": 39, "version": 1, "editable": True, "refresh": "5m",
+        "time": {"from": time_from, "to": "now"}, "templating": {"list": templating},
+        "links": [{"title": "Netsight", "type": "dashboards", "tags": ["netsight"], "asDropdown": False}, *links],
+        "panels": panels,
+    }
+
+
+# ── Device ──────────────────────────────────────────────────────────────────────────────────
+DEVICE_VAR = {
+    "type": "query", "name": "device", "label": "Device", "datasource": DS, "refresh": 2, "sort": 0,
+    "description": "Devices seen in the last 30 days. Value is the MAC (or ip:<addr> for a device with no DNS-learned MAC).",
+    "query": " ".join("""
+        SELECT mac, concat(netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(mac), if(host = '', mac, host))), '  ·  ', vlan, '  ·  ', mac) FROM (
+          SELECT mac, argMax(host, seen) AS host, argMax(vlan, seen) AS vlan FROM (
+            SELECT mac, host, vlan, last_seen AS seen FROM netsight.ip_seen
+            UNION ALL
+            SELECT mac, host, vlan, toDateTime(day) AS seen FROM netsight.device_1d WHERE day >= today() - 30
+          ) WHERE mac != '' GROUP BY mac
+        ) ORDER BY 2""".split()),
+}
+
+device_panels = [
+    table("Identity", f"""
+        SELECT {DEV} AS mac,
+               dictGetOrDefault('netsight.mac_name', 'host', tuple({DEV}), '') AS name,
+               argMax(vlan, last_seen) AS vlan,
+               if(substring({DEV}, 2, 1) IN ('2', '6', 'a', 'e'), 'randomized (private Wi-Fi address)', 'hardware') AS mac_type,
+               arrayStringConcat(groupUniqArray(8)({PLAIN_IP.format('ip')}), ', ') AS recent_addresses,
+               max(last_seen) AS last_active
+        FROM netsight.ip_seen WHERE mac = {DEV}""", grid(0, 0, 24, 3)),
+    stat("Downloaded", f"SELECT sum(bytes) FROM netsight.flows_raw WHERE dst_mac = {DEV} AND $__timeFilter(ts)",
+         grid(0, 3, 6, 4), "decbytes"),
+    stat("Uploaded", f"SELECT sum(bytes) FROM netsight.flows_raw WHERE src_mac = {DEV} AND $__timeFilter(ts)",
+         grid(6, 3, 6, 4), "decbytes"),
+    stat("DNS lookups", f"SELECT count() FROM netsight.dns_raw WHERE client_mac = {DEV} AND $__timeFilter(ts)",
+         grid(12, 3, 6, 4)),
+    stat("Blocked lookups", f"SELECT countIf(netsight_dns_blocked(answers)) FROM netsight.dns_raw WHERE client_mac = {DEV} AND $__timeFilter(ts)",
+         grid(18, 3, 6, 4), desc="Lookups the DNS blocker answered with a sinkhole address (site.toml dns.sinkhole_answers)."),
+    series("Traffic", f"""
+        SELECT $__timeInterval(ts) AS time, sumIf(bytes, dst_mac = {DEV}) AS download, sumIf(bytes, src_mac = {DEV}) AS upload
+        FROM netsight.flows_raw WHERE (src_mac = {DEV} OR dst_mac = {DEV}) AND $__timeFilter(ts)
+        GROUP BY time ORDER BY time""", grid(0, 7, 24, 8), negative="upload",
+           desc="Download above the line, upload below. Bytes per interval."),
+    table("Top domains", f"""
+        SELECT {DOMAIN} AS domain, count() AS lookups, countIf(netsight_dns_blocked(answers)) AS blocked, max(ts) AS last_seen
+        FROM netsight.dns_raw WHERE client_mac = {DEV} AND $__timeFilter(ts)
+        GROUP BY domain ORDER BY lookups DESC LIMIT 100""", grid(0, 15, 8, 11)),
+    table("Where the bytes went (network)", f"""
+        SELECT remote_asn AS asn, any(remote_as_name) AS network, any(remote_country) AS cc,
+               sumIf(bytes, dst_mac = {DEV}) AS down, sumIf(bytes, src_mac = {DEV}) AS up
+        FROM netsight.flows_raw WHERE (src_mac = {DEV} OR dst_mac = {DEV}) AND direction IN ('in', 'out') AND $__timeFilter(ts)
+        GROUP BY asn ORDER BY down + up DESC LIMIT 100""", grid(8, 15, 10, 11)),
+    table("Countries", f"""
+        SELECT remote_country AS cc, sumIf(bytes, dst_mac = {DEV}) AS down, sumIf(bytes, src_mac = {DEV}) AS up, count() AS flows
+        FROM netsight.flows_raw WHERE (src_mac = {DEV} OR dst_mac = {DEV}) AND direction IN ('in', 'out') AND $__timeFilter(ts)
+        GROUP BY cc ORDER BY down + up DESC""", grid(18, 15, 6, 11)),
+    table("New domains (first seen in the last 7 days)", f"""
+        SELECT domain, min(day) AS first_seen, sum(queries) AS lookups, sum(blocked) AS blocked_lookups
+        FROM netsight.dns_1d WHERE mac = {DEV}
+        GROUP BY domain HAVING first_seen >= today() - 7 ORDER BY first_seen DESC, lookups DESC LIMIT 200""",
+          grid(0, 26, 8, 10), desc="Compared against everything this device has looked up since Netsight started "
+                                    "(up to 13 months). Everything is 'new' during the first week of collection."),
+    table("Other internal devices it talked to", f"""
+        SELECT if(src_mac = {DEV}, dst_mac, src_mac) AS peer,
+               any(if(src_mac = {DEV}, dst_host, src_host)) AS name,
+               any(if(src_mac = {DEV}, dst_vlan, src_vlan)) AS vlan,
+               sumIf(bytes, src_mac = {DEV}) AS sent, sumIf(bytes, dst_mac = {DEV}) AS received, count() AS flows
+        FROM netsight.flows_raw WHERE direction = 'internal' AND (src_mac = {DEV} OR dst_mac = {DEV}) AND $__timeFilter(ts)
+        GROUP BY peer ORDER BY sent + received DESC LIMIT 100""", grid(16, 26, 8, 10), link_col="peer"),
+    {**table("Internet ports", f"""
+        SELECT proto, if(direction = 'in', src_port, dst_port) AS port, sumIf(bytes, direction = 'in') AS down,
+               sumIf(bytes, direction = 'out') AS up, uniqExact(remote_ip) AS remotes, any(remote_as_name) AS example_network
+        FROM netsight.flows_raw WHERE (src_mac = {DEV} OR dst_mac = {DEV}) AND direction IN ('in', 'out') AND $__timeFilter(ts)
+        GROUP BY proto, port ORDER BY down + up DESC LIMIT 100""", grid(8, 26, 8, 10),
+          desc="The remote side's port (443 = HTTPS, 53 = DNS, 123 = NTP...). Click a port for those connections, with "
+               "the hostname and service name, in the Investigator. A device that serves the internet shows the "
+               "clients' random ports here instead."),
+     "fieldConfig": {"defaults": {"custom": {"align": "auto", "cellOptions": {"type": "auto"}}}, "overrides": [
+         {"matcher": {"id": "byRegexp", "options": BYTES_COLS}, "properties": [{"id": "unit", "value": "decbytes"}]},
+         {"matcher": {"id": "byName", "options": "port"}, "properties": [{"id": "links", "value": [
+             {"title": "These connections (Investigator)", "targetBlank": True,
+              "url": INV + "&tab=connections&f=device:=:${device}&f=port:=:${__value.raw}"}]}]}]}},
+    series("DNS lookups", f"""
+        SELECT $__timeInterval(ts) AS time, count() AS lookups, countIf(netsight_dns_blocked(answers)) AS blocked
+        FROM netsight.dns_raw WHERE client_mac = {DEV} AND $__timeFilter(ts) GROUP BY time ORDER BY time""",
+           grid(0, 36, 24, 6), unit="short"),
+    table("Recent connections (with the domain it looked up)", f"""
+        SELECT f.ts AS time, f.direction AS direction, {PLAIN_IP.format('f.peer_ip')} AS peer, d.query AS domain,
+               f.proto AS proto, f.port AS port, f.down AS down, f.up AS up, f.network AS network
+        FROM (
+          SELECT ts, direction, if(src_mac = {DEV}, dst_ip, src_ip) AS peer_ip, proto,
+                 if(src_mac = {DEV}, dst_port, src_port) AS port,
+                 if(dst_mac = {DEV}, bytes, 0) AS down, if(src_mac = {DEV}, bytes, 0) AS up, remote_as_name AS network
+          FROM netsight.flows_raw WHERE (src_mac = {DEV} OR dst_mac = {DEV}) AND $__timeFilter(ts)
+          ORDER BY ts DESC LIMIT 1000
+        ) AS f
+        ASOF LEFT JOIN (
+          SELECT toIPv6(a) AS ip, ts AS dts, query FROM netsight.dns_raw ARRAY JOIN answers AS a
+          WHERE client_mac = {DEV} AND ts >= $__fromTime - INTERVAL 1 DAY AND ts <= $__toTime
+            AND (isIPv4String(a) OR isIPv6String(a))
+        ) AS d ON f.peer_ip = d.ip AND f.ts >= d.dts
+        ORDER BY time DESC""", grid(0, 42, 24, 14),
+          desc="The domain is the most recent DNS answer this device received for that IP before the connection "
+               "started (ASOF JOIN). Blank = no matching lookup (hard-coded IP, DoH, or a cached answer older than a day)."),
+]
+
+# ── Overview ────────────────────────────────────────────────────────────────────────────────
+VLAN_VAR = {
+    "type": "query", "name": "vlan", "label": "VLAN", "datasource": DS, "refresh": 1, "multi": True,
+    "includeAll": True, "current": {"text": "All", "value": "$__all"},
+    "query": "SELECT DISTINCT vlan_name FROM netsight.vlan_subnets WHERE NOT endsWith(prefix, '/32') ORDER BY 1",
+}
+V = "(${vlan:singlequote})"
+DOH_IPS = "('1.1.1.1','1.0.0.1','8.8.8.8','8.8.4.4','9.9.9.9','149.112.112.112','94.140.14.14','208.67.222.222')"
+
+overview_panels = [
+    stat("Downloaded", f"SELECT sum(bytes) FROM netsight.flows_raw WHERE direction = 'in' AND dst_vlan IN {V} AND $__timeFilter(ts)",
+         grid(0, 0, 5, 4), "decbytes"),
+    stat("Uploaded", f"SELECT sum(bytes) FROM netsight.flows_raw WHERE direction = 'out' AND src_vlan IN {V} AND $__timeFilter(ts)",
+         grid(5, 0, 5, 4), "decbytes"),
+    stat("Active devices", f"SELECT uniqExact(client_mac) FROM netsight.dns_raw WHERE client_mac != '' AND vlan IN {V} AND $__timeFilter(ts)",
+         grid(10, 0, 4, 4), desc="Distinct MACs that made a DNS lookup."),
+    stat("DNS lookups", f"SELECT count() FROM netsight.dns_raw WHERE vlan IN {V} AND $__timeFilter(ts)", grid(14, 0, 5, 4)),
+    stat("Blocked", f"SELECT countIf(netsight_dns_blocked(answers)) / count() FROM netsight.dns_raw WHERE vlan IN {V} AND $__timeFilter(ts)",
+         grid(19, 0, 5, 4), "percentunit", desc="Share of lookups the DNS blocker answered with a sinkhole address."),
+    series("Download by VLAN", f"""
+        SELECT $__timeInterval(ts) AS time, dst_vlan AS vlan, sum(bytes) AS bytes FROM netsight.flows_raw
+        WHERE direction = 'in' AND dst_vlan IN {V} AND $__timeFilter(ts) GROUP BY time, vlan ORDER BY time""",
+           grid(0, 4, 12, 8), stack=True),
+    series("Upload by VLAN", f"""
+        SELECT $__timeInterval(ts) AS time, src_vlan AS vlan, sum(bytes) AS bytes FROM netsight.flows_raw
+        WHERE direction = 'out' AND src_vlan IN {V} AND $__timeFilter(ts) GROUP BY time, vlan ORDER BY time""",
+           grid(12, 4, 12, 8), stack=True),
+    table("Top devices", f"""
+        SELECT mac, dictGetOrDefault('netsight.mac_name', 'host', tuple(mac), any(host)) AS name, any(vlan) AS vlan_name, sum(bytes_down) AS down, sum(bytes_up) AS up, sum(flows) AS flow_count
+        FROM netsight.flows_1h WHERE hour >= toStartOfHour($__fromTime) AND hour <= $__toTime AND vlan IN {V} AND mac != ''
+        GROUP BY mac ORDER BY down + up DESC LIMIT 50""", grid(0, 12, 12, 12), link_col="mac",
+          desc="Hourly rollup, so the edges of the time range round to the hour. Click a MAC to open its device page."),
+    table("Top domains", f"""
+        SELECT {DOMAIN} AS domain, count() AS lookups, uniqExact(client_mac) AS devices, countIf(netsight_dns_blocked(answers)) AS blocked
+        FROM netsight.dns_raw WHERE vlan IN {V} AND $__timeFilter(ts) GROUP BY domain ORDER BY lookups DESC LIMIT 100""",
+          grid(12, 12, 12, 12)),
+    table("Traffic between VLANs", f"""
+        SELECT src_vlan AS from_vlan, dst_vlan AS to_vlan, sum(bytes) AS bytes, count() AS flows,
+               uniqExact(src_mac) AS senders
+        FROM netsight.flows_raw WHERE direction = 'internal' AND src_vlan != dst_vlan
+          AND (src_vlan IN {V} OR dst_vlan IN {V}) AND $__timeFilter(ts)
+        GROUP BY from_vlan, to_vlan ORDER BY bytes DESC""", grid(0, 24, 8, 9),
+          desc=f"Inter-VLAN traffic routed by {ROUTER}. Traffic between two devices on the same VLAN stays on the switch and isn't seen."),
+    table("Countries", f"""
+        SELECT remote_country AS cc, sumIf(bytes, direction = 'in') AS down, sumIf(bytes, direction = 'out') AS up,
+               uniqExact(if(direction = 'in', dst_mac, src_mac)) AS devices
+        FROM netsight.flows_raw WHERE direction IN ('in', 'out')
+          AND if(direction = 'in', dst_vlan, src_vlan) IN {V} AND $__timeFilter(ts)
+        GROUP BY cc ORDER BY down + up DESC""", grid(8, 24, 8, 9)),
+    table("New devices (first seen in the last 7 days)", f"""
+        SELECT mac, any(host) AS name, any(vlan) AS vlan_name, min(day) AS first_seen, sum(queries) AS lookups
+        FROM netsight.dns_1d WHERE mac != '' GROUP BY mac HAVING first_seen >= today() - 7 AND vlan_name IN {V}
+        ORDER BY first_seen DESC""", grid(16, 24, 8, 9), link_col="mac",
+          desc="Everything is 'new' during the first week of collection."),
+    table(f"Encrypted DNS that skips {ROUTER}", f"""
+        SELECT src_mac AS mac, any(src_host) AS name, any(src_vlan) AS vlan,
+               {PLAIN_IP.format('dst_ip')} AS resolver, dst_port AS port, count() AS flows, max(ts) AS last_seen
+        FROM netsight.flows_raw WHERE direction = 'out' AND src_vlan IN {V} AND $__timeFilter(ts)
+          AND (dst_port = 853 OR (dst_port = 443 AND {PLAIN_IP.format('dst_ip')} IN {DOH_IPS}))
+        GROUP BY mac, resolver, port ORDER BY flows DESC LIMIT 100""", grid(0, 33, 24, 8), link_col="mac",
+          desc="DNS-over-TLS (853) anywhere, or HTTPS to well-known public DoH resolvers. These lookups never reach "
+               "your resolver or DNS blocker, so their domains are invisible here."),
+]
+
+# ── Search ──────────────────────────────────────────────────────────────────────────────────
+Q = "'${q}'"
+SEARCH_VAR = {"type": "textbox", "name": "q", "label": "Domain, IP, ASN or country",
+              "query": "", "current": {"text": "", "value": ""}}
+LOCAL_MAC = "if(direction = 'in', dst_mac, src_mac)"
+LOCAL_HOST = "if(direction = 'in', dst_host, src_host)"
+LOCAL_VLAN = "if(direction = 'in', dst_vlan, src_vlan)"
+
+search_panels = [
+    text("Type part of a **domain** (`netflix`), an **IP** (`52.94.236.248`), an **ASN** (`2906` or `netflix`), "
+         "or a **country code** (`CN`). Click a MAC to open that device.", grid(0, 0, 24, 2)),
+    table("Who looked it up", f"""
+        SELECT client_mac AS mac, any(client_host) AS name, any(vlan) AS vlan, count() AS lookups,
+               groupUniqArray(5)(query) AS examples, min(ts) AS first_seen, max(ts) AS last_seen
+        FROM netsight.dns_raw WHERE {Q} != '' AND positionCaseInsensitive(query, {Q}) > 0 AND $__timeFilter(ts)
+        GROUP BY mac ORDER BY lookups DESC LIMIT 200""", grid(0, 2, 12, 11), link_col="mac"),
+    table("Who connected to the IPs it resolved to", f"""
+        SELECT {LOCAL_MAC} AS mac, any({LOCAL_HOST}) AS name, any({LOCAL_VLAN}) AS vlan,
+               sumIf(bytes, direction = 'in') AS down, sumIf(bytes, direction = 'out') AS up, count() AS flows, max(ts) AS last_seen
+        FROM netsight.flows_raw
+        WHERE {Q} != '' AND direction IN ('in', 'out') AND $__timeFilter(ts) AND remote_ip IN (
+          SELECT DISTINCT toIPv6(a) FROM netsight.dns_raw ARRAY JOIN answers AS a
+          WHERE positionCaseInsensitive(query, {Q}) > 0 AND $__timeFilter(ts) AND (isIPv4String(a) OR isIPv6String(a)))
+        GROUP BY mac ORDER BY down + up DESC LIMIT 200""", grid(12, 2, 12, 11), link_col="mac"),
+    table("Who talked to that IP / network / country", f"""
+        SELECT {LOCAL_MAC} AS mac, any({LOCAL_HOST}) AS name, any({LOCAL_VLAN}) AS vlan,
+               any(remote_as_name) AS network, sumIf(bytes, direction = 'in') AS down, sumIf(bytes, direction = 'out') AS up,
+               count() AS flows, max(ts) AS last_seen
+        FROM netsight.flows_raw
+        WHERE {Q} != '' AND direction IN ('in', 'out') AND $__timeFilter(ts) AND (
+          remote_ip = toIPv6OrDefault({Q}) OR toString(remote_asn) = {Q} OR remote_country = upper({Q})
+          OR positionCaseInsensitive(remote_as_name, {Q}) > 0)
+        GROUP BY mac ORDER BY down + up DESC LIMIT 200""", grid(0, 13, 24, 10), link_col="mac"),
+    series("Lookups over time", f"""
+        SELECT $__timeInterval(ts) AS time, vlan, count() AS lookups FROM netsight.dns_raw
+        WHERE {Q} != '' AND positionCaseInsensitive(query, {Q}) > 0 AND $__timeFilter(ts)
+        GROUP BY time, vlan ORDER BY time""", grid(0, 23, 24, 7), unit="short", stack=True),
+]
+
+
+# ── Flow map (Business Charts / Apache ECharts) ─────────────────────────────────────────────
+# Remote side named by the hostname each device actually looked up (flows_raw.remote_name, with a
+# query-time fallback to the any-device answer dictionary for flows stamped before v2).
+ECHARTS = "volkovlabs-echarts-panel"
+FM_URL = "/d/netsight-flowmap/netsight-flowmap"
+GROUP_VAR = {
+    "type": "custom", "name": "group", "label": "Group remote side by", "multi": False, "includeAll": False,
+    "query": "hostname : name,domain : domain,network (ASN) : network,country : country,port : port",
+    "current": {"text": "hostname", "value": "name"},
+    "options": [],
+}
+TOP_VAR = {"type": "custom", "name": "top", "label": "Top N", "query": "10,20,40,80",
+           "current": {"text": "20", "value": "20"}, "options": []}
+FOCUS_VAR = {"type": "textbox", "name": "focus", "label": "Isolate device (MAC)", "query": "",
+             "current": {"text": "", "value": ""}}
+SERVICE_VAR = {"type": "textbox", "name": "service", "label": "Isolate remote", "query": "",
+               "current": {"text": "", "value": ""}}
+
+NAME_EXPR = ("if(remote_name != '', remote_name, "
+             "dictGetOrDefault('netsight.answer_by_ip', 'name', tuple(remote_ip), ''))")
+BASE_CTE = f"""
+  base AS (
+    SELECT
+      if(direction = 'in', dst_mac, src_mac) AS mac,
+      if(direction = 'in', dst_host, src_host) AS host0,
+      if(direction = 'in', dst_vlan, src_vlan) AS vlan,
+      {NAME_EXPR} AS rname,
+      replaceOne(toString(remote_ip), '::ffff:', '') AS rip,
+      multiIf(
+        '${{group}}' = 'domain',  if(rname != '', if(cutToFirstSignificantSubdomain(rname) != '', cutToFirstSignificantSubdomain(rname), rname), if(remote_as_name != '', remote_as_name, rip)),
+        '${{group}}' = 'network', if(remote_as_name != '', remote_as_name, 'unknown network'),
+        '${{group}}' = 'country', if(remote_country != '', remote_country, '??'),
+        '${{group}}' = 'port',    concat(proto, '/', toString(if(direction = 'out', dst_port, src_port))),
+        if(rname != '', rname, rip)) AS svc,
+      if(direction = 'in', bytes, 0) AS down,
+      if(direction = 'out', bytes, 0) AS up
+    FROM netsight.flows_raw
+    WHERE direction IN ('in', 'out') AND $__timeFilter(ts) AND vlan IN (${{vlan:singlequote}})
+  ),
+  f AS (
+    SELECT *, netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(mac), if(host0 != '', host0, mac))) AS dlabel
+    FROM base
+    WHERE ('${{focus}}' = '' OR mac = '${{focus}}') AND ('${{service}}' = '' OR svc = '${{service}}')
+  )"""
+
+
+def label_sql(mac_col, host_col):
+    """Readable device label; the router's own addresses show as its name (site.toml router_name)."""
+    return f"netsight_device_label({mac_col}, {host_col})"
+
+
+SANKEY_SQL = f"""
+WITH {BASE_CTE},
+  top_dev AS (SELECT mac FROM f GROUP BY mac ORDER BY sum(down + up) DESC LIMIT ${{top}}),
+  top_svc AS (SELECT svc FROM f GROUP BY svc ORDER BY sum(down + up) DESC LIMIT ${{top}}),
+  g AS (
+    SELECT vlan,
+           if(mac IN (SELECT mac FROM top_dev), mac, '_other') AS dev,
+           if(svc IN (SELECT svc FROM top_svc), svc, '_other') AS s,
+           any(dlabel) AS dl, sum(down) AS dn, sum(up) AS u
+    FROM f GROUP BY vlan, dev, s
+  )
+SELECT * FROM (
+  SELECT concat('v:', vlan) AS source, concat('d:', dev) AS target, vlan AS slabel,
+         if(dev = '_other', 'other devices', any(dl)) AS tlabel, sum(dn) AS down, sum(u) AS up
+  FROM g GROUP BY vlan, dev
+  UNION ALL
+  SELECT concat('d:', dev) AS source, concat('s:', s) AS target,
+         if(dev = '_other', 'other devices', any(dl)) AS slabel,
+         if(s = '_other', 'other remotes', s) AS tlabel, sum(dn) AS down, sum(u) AS up
+  FROM g GROUP BY dev, s
+)"""
+
+GRAPH_SQL = f"""
+WITH {BASE_CTE}
+SELECT mac AS dev, any(dlabel) AS dlabel, any(vlan) AS dvlan, svc, sum(down) AS down, sum(up) AS up
+FROM f GROUP BY dev, svc ORDER BY down + up DESC LIMIT ${{top}} * 6"""
+
+INTERNAL_SQL = f"""
+SELECT concat('a:', src_mac) AS source, concat('b:', dst_mac) AS target,
+       any({label_sql('src_mac', 'src_host')}) AS slabel, any({label_sql('dst_mac', 'dst_host')}) AS tlabel,
+       sum(bytes) AS down, toUInt64(0) AS up
+FROM netsight.flows_raw
+WHERE direction = 'internal' AND $__timeFilter(ts) AND src_mac != '' AND dst_mac != '' AND src_mac != dst_mac
+  AND (src_vlan IN (${{vlan:singlequote}}) OR dst_vlan IN (${{vlan:singlequote}}))
+  AND ('${{focus}}' = '' OR src_mac = '${{focus}}' OR dst_mac = '${{focus}}')
+GROUP BY source, target ORDER BY down DESC LIMIT ${{top}} * 2"""
+
+SHARED_SQL = f"""
+WITH {BASE_CTE}
+SELECT svc AS remote, uniqExact(mac) AS devices, sum(down) AS down, sum(up) AS up,
+       arrayStringConcat(arraySlice(groupUniqArray(dlabel), 1, 12), ', ') AS who
+FROM f GROUP BY svc HAVING devices >= 2 ORDER BY devices DESC, down + up DESC LIMIT 200"""
+
+# Shared JS helpers (no template literals: keep ${...} away from Grafana interpolation).
+JS_COMMON = r"""
+const s = context.panel.data.series[0];
+const theme = context.grafana.theme;
+const text = theme.colors.text.primary, dim = theme.colors.text.secondary;
+const loc = context.grafana.locationService;
+if (!s || !s.fields.length) { return { title: { text: 'No flows in this range', left: 'center', top: 'middle', textStyle: { color: dim, fontSize: 14 } } }; }
+const col = (n) => { const f = s.fields.find((x) => x.name === n); return f ? Array.from(f.values.buffer || f.values) : []; };
+const fmt = (b) => { const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; b = Number(b); while (b >= 1000 && i < u.length - 1) { b /= 1000; i++; } return b.toFixed(b < 10 && i ? 1 : 0) + ' ' + u[i]; };
+const PALETTE = __PALETTE__;
+const REMOTE = theme.isDark ? '#9aa7b4' : '#5f6b78';
+const vcolor = (v) => PALETTE[v] || '#7f8c99';
+const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+context.panel.chart.off('click');
+"""
+
+JS_COMMON = JS_COMMON.replace("__PALETTE__", PALETTE_JS)
+SANKEY_JS = JS_COMMON + r"""
+const src = col('source'), tgt = col('target'), sl = col('slabel'), tl = col('tlabel'), dn = col('down'), up = col('up');
+const labels = {}, color = {}, links = [];
+for (let i = 0; i < src.length; i++) {
+  labels[src[i]] = sl[i]; labels[tgt[i]] = tl[i];
+  if (src[i].startsWith('v:')) { color[src[i]] = vcolor(sl[i]); color[tgt[i]] = vcolor(sl[i]); }
+  const v = Number(dn[i]) + Number(up[i]);
+  if (v > 0) links.push({ source: src[i], target: tgt[i], value: v, down: Number(dn[i]), up: Number(up[i]) });
+}
+const nodes = Object.keys(labels).map((n) => ({ name: n, itemStyle: { color: color[n] || REMOTE, borderWidth: 0 } }));
+context.panel.chart.on('click', (p) => {
+  if (p.dataType !== 'node') return;
+  const n = p.name;
+  if (n.endsWith('_other')) {
+    // "other devices / other remotes": show more instead of isolating (Top-N 10 -> 20 -> 40 -> 80).
+    const top = parseInt(context.grafana.replaceVariables('$' + '{top}'), 10) || 20;
+    if (top < 80) loc.partial({ 'var-top': String(Math.min(top * 2, 80)) }, true);
+    else context.grafana.notifySuccess(['Top-N is at its maximum (80)', 'Narrow the time range or isolate a VLAN to see the rest.']);
+    return;
+  }
+  if (n.startsWith('d:')) loc.partial({ 'var-focus': n.slice(2) }, true);
+  else if (n.startsWith('s:')) loc.partial({ 'var-service': labels[n] }, true);
+  else if (n.startsWith('v:')) loc.partial({ 'var-vlan': labels[n] }, true);
+});
+return {
+  backgroundColor: 'transparent',
+  tooltip: {
+    trigger: 'item', confine: true,
+    formatter: (p) => p.dataType === 'edge'
+      ? esc(labels[p.data.source]) + ' → ' + esc(labels[p.data.target]) + '<br/>↓ ' + fmt(p.data.down) + '  ↑ ' + fmt(p.data.up)
+      : esc(labels[p.name]) + '<br/>' + fmt(p.value) + '<br/><span style="opacity:.7">' + (p.name.endsWith('_other') ? 'click to show more' : 'click to isolate') + '</span>',
+  },
+  series: [{
+    type: 'sankey', left: 8, right: 190, top: 8, bottom: 8, nodeWidth: 12, nodeGap: 6,
+    nodeAlign: 'justify', layoutIterations: 48, draggable: true,
+    data: nodes, links: links,
+    emphasis: { focus: 'adjacency' },
+    lineStyle: { color: 'gradient', curveness: 0.5, opacity: 0.32 },
+    label: { color: text, fontSize: 11, formatter: (p) => labels[p.name] },
+  }],
+};
+"""
+
+GRAPH_JS = JS_COMMON + r"""
+const dev = col('dev'), dl = col('dlabel'), dv = col('dvlan'), svc = col('svc'), dn = col('down'), up = col('up');
+const nodes = {}, edges = [], vl = new Set();
+let maxEdge = 1, maxNode = 1;
+for (let i = 0; i < dev.length; i++) {
+  const v = Number(dn[i]) + Number(up[i]);
+  const a = 'd:' + dev[i], b = 's:' + svc[i];
+  nodes[a] = nodes[a] || { id: a, name: dl[i], kind: 'device', vlan: dv[i], total: 0, peers: 0 };
+  nodes[b] = nodes[b] || { id: b, name: svc[i], kind: 'remote', total: 0, peers: 0 };
+  nodes[a].total += v; nodes[b].total += v; nodes[a].peers++; nodes[b].peers++;
+  vl.add(dv[i]);
+  edges.push({ source: a, target: b, value: v, down: Number(dn[i]), up: Number(up[i]) });
+  maxEdge = Math.max(maxEdge, v);
+}
+Object.values(nodes).forEach((n) => { maxNode = Math.max(maxNode, n.total); });
+const cats = Array.from(vl).sort().map((v) => ({ name: v, itemStyle: { color: vcolor(v) } }));
+cats.push({ name: 'remote', itemStyle: { color: REMOTE } });
+const catIdx = (n) => n.kind === 'remote' ? cats.length - 1 : cats.findIndex((c) => c.name === n.vlan);
+const data = Object.values(nodes).map((n) => ({
+  id: n.id, name: n.name, value: n.total, peers: n.peers, kind: n.kind, category: catIdx(n),
+  symbol: n.kind === 'remote' ? 'roundRect' : 'circle',
+  symbolSize: 8 + 40 * Math.sqrt(n.total / maxNode) + (n.kind === 'remote' ? 3 * Math.min(n.peers, 8) : 0),
+  label: { show: n.kind === 'device' || n.peers >= 2 || n.total > maxNode * 0.15 },
+}));
+const links = edges.map((e) => Object.assign(e, { lineStyle: { width: 1 + 9 * Math.sqrt(e.value / maxEdge), opacity: 0.45 } }));
+context.panel.chart.on('click', (p) => {
+  if (p.dataType !== 'node') return;
+  if (p.data.kind === 'device') loc.partial({ 'var-focus': p.data.id.slice(2) }, true);
+  else loc.partial({ 'var-service': p.data.name }, true);
+});
+return {
+  backgroundColor: 'transparent',
+  legend: { data: cats.map((c) => c.name), textStyle: { color: dim }, top: 0, type: 'scroll' },
+  tooltip: {
+    confine: true,
+    formatter: (p) => p.dataType === 'edge'
+      ? esc(nodes[p.data.source].name) + ' ↔ ' + esc(nodes[p.data.target].name) + '<br/>↓ ' + fmt(p.data.down) + '  ↑ ' + fmt(p.data.up)
+      : esc(p.data.name) + '<br/>' + fmt(p.data.value) + (p.data.kind === 'remote' ? '<br/>' + p.data.peers + ' device(s)' : '') + '<br/><span style="opacity:.7">click to isolate</span>',
+  },
+  series: [{
+    type: 'graph', layout: 'force', roam: true, draggable: true, top: 30,
+    data: data, links: links, categories: cats,
+    force: { repulsion: 160, edgeLength: [40, 180], gravity: 0.06, friction: 0.15 },
+    emphasis: { focus: 'adjacency', lineStyle: { opacity: 0.9 } },
+    label: { color: text, fontSize: 10, position: 'right' },
+    lineStyle: { color: 'source', curveness: 0.12 },
+  }],
+};
+"""
+
+
+def echart(title, sql, js, pos, desc=""):
+    return {
+        "type": ECHARTS, "title": title, "description": desc, "datasource": DS, "gridPos": pos,
+        "targets": q(sql),
+        "options": {"renderer": "canvas", "editorMode": "code", "map": "none",
+                    "editor": {"format": "auto", "height": 600}, "getOption": js.strip()},
+    }
+
+
+SHARED_LINK = FM_URL + "?${group:queryparam}&${vlan:queryparam}&${top:queryparam}&var-service=${__value.raw}&${__url_time_range}"
+
+flowmap_panels = [
+    text("**Band / line width = bytes.** Click a VLAN, device or remote to isolate it (clears with the "
+         "*Isolate* boxes above). Remote names are the hostnames devices actually looked up. To drill into "
+         f"any device, remote or flow, use the **[Netsight Investigator]({INV_BASE})**.", grid(0, 0, 24, 2)),
+    echart("Who uses what — VLAN → device → remote", SANKEY_SQL, SANKEY_JS, grid(0, 2, 24, 16),
+           desc="Top-N devices and remotes by bytes; the rest are folded into 'other'."),
+    echart("Service map — shared remotes become hubs", GRAPH_SQL, GRAPH_JS, grid(0, 18, 16, 18),
+           desc="Circles are devices (colored by VLAN); rounded squares are remotes, grown by how many devices use them. "
+                "Hover to highlight neighbors; drag / scroll to explore."),
+    {**table("Shared remotes (used by 2+ devices)", SHARED_SQL, grid(16, 18, 8, 18)),
+     "fieldConfig": {"defaults": {"custom": {"align": "auto", "cellOptions": {"type": "auto"}}}, "overrides": [
+         {"matcher": {"id": "byRegexp", "options": BYTES_COLS}, "properties": [{"id": "unit", "value": "decbytes"}]},
+         {"matcher": {"id": "byName", "options": "remote"},
+          "properties": [{"id": "links", "value": [{"title": "Isolate this remote", "url": SHARED_LINK}]}]}]}},
+    echart("Inside the house — device → device (between VLANs)", INTERNAL_SQL, SANKEY_JS.replace(
+        "if (src[i].startsWith('v:')) { color[src[i]] = vcolor(sl[i]); color[tgt[i]] = vcolor(sl[i]); }", ""),
+           grid(0, 36, 24, 14),
+           desc=f"Traffic routed by {ROUTER} between devices on different VLANs. Same-VLAN traffic stays on the switch and isn't visible."),
+]
+
+
+def write(name, dash):
+    body = json.dumps(dash, indent=2)
+    indented = "\n".join("    " + line for line in body.splitlines())
+    path = os.path.join(OUT_DIR, f"dashboard-{name}.yaml")
+    with open(path, "w") as f:
+        f.write(
+            f"# GENERATED by netsight dashboards/build.py — edit that, then re-run it.\n"
+            f"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: dashboard-{name}\n  namespace: monitoring\n"
+            f"  labels:\n    grafana_dashboard: \"1\"\n  annotations:\n    argocd.argoproj.io/sync-wave: \"3\"\n"
+            f"data:\n  {name}.json: |\n{indented}\n")
+    print("wrote", path)
+
+
+if __name__ == "__main__":
+    write("netsight-overview", dashboard(
+        "netsight-overview", "Netsight — Overview", overview_panels, [VLAN_VAR],
+        desc="Per-VLAN traffic and DNS for the home network (ClickHouse, 45 days raw)."))
+    write("netsight-device", dashboard(
+        "netsight-device", "Netsight — Device", device_panels, [DEVICE_VAR], time_from="now-7d",
+        desc="What one device has been doing: traffic, DNS, networks, peers.",
+        links=[{"title": "Open in Investigator", "type": "link", "icon": "external link", "targetBlank": True,
+                "url": INV + "&f=device:=:${device}&levels=device,domain,port"}]))
+    write("netsight-search", dashboard(
+        "netsight-search", "Netsight — Search", search_panels, [SEARCH_VAR], time_from="now-7d",
+        desc="Which devices looked up or talked to a domain, IP, ASN or country."))
+    write("netsight-flowmap", dashboard(
+        "netsight-flowmap", "Netsight — Flow map", flowmap_panels, [VLAN_VAR, GROUP_VAR, TOP_VAR, FOCUS_VAR, SERVICE_VAR],
+        time_from="now-6h", desc="Sankey + service map of who talks to what, sized by bytes."))

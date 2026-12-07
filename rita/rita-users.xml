@@ -1,0 +1,39 @@
+<!-- RITA's ClickHouse users (users.d). default: no password, only from inside the pod (probes, exec).
+     rita: RITA itself, with the password from the netsight-clickhouse-auth Secret (key rita).
+     investigator: the Investigator's read-only "rita" hunt. -->
+<clickhouse>
+    <profiles>
+        <rita_reader>
+            <readonly>2</readonly>
+            <max_execution_time>60</max_execution_time>
+            <constraints><max_execution_time><max>60</max></max_execution_time></constraints>
+        </rita_reader>
+    </profiles>
+    <users>
+        <default>
+            <networks replace="replace">
+                <ip>::1</ip>
+                <ip>127.0.0.1</ip>
+            </networks>
+        </default>
+        <rita>
+            <password from_env="NETSIGHT_CH_RITA_PASSWORD"/>
+            <networks><ip>::/0</ip></networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <grants>
+                <query>GRANT ALL ON *.*</query>
+            </grants>
+        </rita>
+        <!-- the Investigator's "rita" hunt: read-only (same user name and password as on netsight's ClickHouse) -->
+        <investigator>
+            <password from_env="NETSIGHT_CH_INVESTIGATOR_PASSWORD"/>
+            <networks><ip>::/0</ip></networks>
+            <profile>rita_reader</profile>
+            <quota>default</quota>
+            <grants>
+                <query>GRANT SELECT ON *.*</query>
+            </grants>
+        </investigator>
+    </users>
+</clickhouse>

@@ -1,0 +1,44 @@
+# Netsight base: per-device DNS + traffic history (ClickHouse). Not deployable on its own: an overlay
+# adds the site's settings (site.toml -> site.sql + site.env) and any storage/network specifics.
+# See example/ and the README. Kustomize (rather than inline ConfigMaps) so the SQL and Python stay
+# real, testable files; the content-hash suffix on generated ConfigMaps rolls the pods on any change.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: netsight
+resources:
+  - base.yaml
+  - clickhouse.yaml
+  - workers.yaml
+  - investigator.yaml
+  - rita.yaml
+configMapGenerator:
+  - name: netsight-clickhouse-config
+    files: [clickhouse.xml]
+  - name: netsight-clickhouse-users
+    files: [users.xml]
+  # The overlay merges its site.sql into this ConfigMap and generates netsight-site from its site.env
+  # (envFrom in the workers and the Investigator).
+  - name: netsight-schema
+    files: [schema.sql]
+  - name: netsight-code
+    files: [ingest.py, dns_parsers.py, flow2ch.py, asn_load.py, intel_sync.py, chauth.py]
+  - name: netsight-investigator-code
+    files: [investigator/server.py]
+  - name: netsight-investigator-static
+    files: [investigator/index.html, investigator/app.js, investigator/style.css, investigator/fonts.css, investigator/ports.js]
+  # Third-party files the page needs, served by the Investigator (ECharts gzipped: a ConfigMap holds 1 MiB).
+  - name: netsight-investigator-vendor
+    files:
+      - investigator/vendor/echarts-5.5.1.min.js.gz
+      - investigator/vendor/ibm-plex-sans-5.3.1-400.woff2
+      - investigator/vendor/ibm-plex-sans-5.3.1-500.woff2
+      - investigator/vendor/ibm-plex-sans-5.3.1-600.woff2
+      - investigator/vendor/ibm-plex-mono-5.3.2-400.woff2
+      - investigator/vendor/ibm-plex-mono-5.3.2-500.woff2
+      - investigator/vendor/archivo-5.3.1-wdth.woff2
+      - investigator/vendor/LICENSE-echarts.txt
+      - investigator/vendor/NOTICE-echarts.txt
+      - investigator/vendor/OFL-ibm-plex.txt
+      - investigator/vendor/OFL-archivo.txt
+  - name: netsight-rita
+    files: [rita/rita_feed.py, rita/config.hjson, rita/http_extensions_list.csv, rita/rita-ch.xml, rita/rita-users.xml, rita/rita.env]

@@ -1,0 +1,145 @@
+# Netsight Investigator: pivot-anything investigation UI over Netsight ClickHouse + Loki.
+# It trusts the X-authentik-username header, so it must only be reachable through an auth proxy that
+# sets it (Authentik's outpost here). The NetworkPolicy below admits only the `authentik` namespace;
+# an overlay that uses another proxy patches that namespace.
+#
+# /data holds per-user settings (the "What is it?" LLM endpoint/model/API key) as settings.json, 0600.
+# Kept on a volume rather than in ClickHouse because the `investigator` ClickHouse user is
+# password-less from any pod.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: investigator-data
+  namespace: netsight
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: netsight-investigator
+  namespace: netsight
+spec:
+  selector: {app: netsight-investigator}
+  ports: [{name: http, port: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: netsight-investigator
+  namespace: netsight
+  annotations: {argocd.argoproj.io/sync-wave: "3"}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: netsight-investigator}}
+  template:
+    metadata:
+      labels: {app: netsight-investigator}
+    spec:
+      automountServiceAccountToken: false   # never talks to the k8s API
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        # The app runs as nobody (65534), but a local PV's directory starts out root-owned (and older
+        # installs ran the app as root). Hand /data to nobody first: the one step that needs root. Once
+        # /data belongs to nobody (0700), root needs DAC_OVERRIDE to enter it and FOWNER to chmod it on
+        # every later start, besides CHOWN. Idempotent.
+        - name: own-data
+          image: python:3.12.16-slim
+          command: [sh, -c, 'chown -R 65534:65534 /data && chmod 700 /data']
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL], add: [CHOWN, DAC_OVERRIDE, FOWNER]}
+          resources:
+            requests: {cpu: 5m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      containers:
+        - name: app
+          image: python:3.12.16-slim
+          command: [python3, -u, /app/server.py]
+          envFrom: [{configMapRef: {name: netsight-site}}]   # site.toml: URLs, LLM presets, blocked nets
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+            - {name: CH_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-clickhouse-auth, key: investigator}}}
+            - {name: STATIC_DIR, value: /app/static}
+            - {name: VENDOR_DIR, value: /app/vendor}
+            - {name: SETTINGS_FILE, value: /data/settings.json}
+            # Optional fallback LLM for users who haven't saved their own (local model, no key):
+            # - {name: LLM_URL, value: "http://<host>:11434/v1"}
+            # - {name: LLM_MODEL, value: "llama3.1:8b"}
+          ports: [{containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            periodSeconds: 15
+          resources:
+            requests: {cpu: 20m, memory: 48Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app/server.py, subPath: server.py}
+            - {name: static, mountPath: /app/static}
+            - {name: vendor, mountPath: /app/vendor}
+            - {name: data, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}
+        - name: data
+          persistentVolumeClaim: {claimName: investigator-data}
+        - name: code
+          configMap: {name: netsight-investigator-code}
+        - name: static
+          configMap: {name: netsight-investigator-static}
+        - name: vendor
+          configMap: {name: netsight-investigator-vendor}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: investigator-ingress
+  namespace: netsight
+spec:
+  podSelector: {matchLabels: {app: netsight-investigator}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: authentik}}
+      ports: [{port: 8080, protocol: TCP}]
+---
+# What the Investigator may reach: cluster DNS, its two ClickHouse servers, Loki (namespace monitoring),
+# and anything outside the cluster (cloud or LAN LLMs). Never other cluster services: a user-entered LLM
+# URL is also checked in the app, and this is the second wall. The excepted CIDRs are k3s's pod and
+# service ranges: an overlay on another cluster patches them (same values as LLM_BLOCKED_NETS).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: investigator-egress
+  namespace: netsight
+spec:
+  podSelector: {matchLabels: {app: netsight-investigator}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    - to:
+        - podSelector: {matchLabels: {app: clickhouse}}
+        - podSelector: {matchLabels: {app: rita-clickhouse}}
+      ports: [{port: 8123, protocol: TCP}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.42.0.0/16, 10.43.0.0/16]

@@ -1,0 +1,75 @@
+{
+ "dns": [
+  [
+   "{\"ts\": 1765049416.123456, \"uid\": \"CAbc1\", \"id.orig_h\": \"192.168.50.20\", \"id.orig_p\": 5354, \"id.resp_h\": \"192.168.50.1\", \"id.resp_p\": 53, \"proto\": \"udp\", \"trans_id\": 4242, \"rtt\": 0.0123, \"query\": \"WWW.Example.org.\", \"qclass\": 1, \"qtype\": 1, \"qtype_name\": \"A\", \"rcode\": 0, \"rcode_name\": \"NOERROR\", \"answers\": [\"cdn.example.net\", \"93.184.216.34\"], \"rejected\": false, \"orig_l2_addr\": \"AA:BB:CC:DD:EE:01\", \"id.orig_h_mac\": \"11:11:11:11:11:11\", \"id.orig_h_host\": \"laptop.example\"}",
+   {
+    "ts": "2025-12-06 19:30:16.123",
+    "uid": "CAbc1",
+    "trans_id": 4242,
+    "client_ip": "::ffff:192.168.50.20",
+    "client_mac": "aa:bb:cc:dd:ee:01",
+    "client_host": "laptop.example",
+    "server_ip": "::ffff:192.168.50.1",
+    "proto": "udp",
+    "query": "www.example.org",
+    "qtype": "A",
+    "rcode": "NOERROR",
+    "answers": [
+     "cdn.example.net",
+     "93.184.216.34"
+    ],
+    "rejected": false,
+    "rtt": 0.0123,
+    "sensor": "netsight_dns"
+   }
+  ],
+  [
+   "{\"ts\": 1765049417.5, \"uid\": \"CAbc2\", \"id.orig_h\": \"2001:db8::5\", \"id.resp_h\": \"2001:db8::1\", \"id.resp_p\": 53, \"proto\": \"tcp\", \"query\": \"x.test\", \"qtype\": 28, \"rcode_name\": \"NXDOMAIN\", \"id.orig_h_mac\": \"AA:BB:CC:DD:EE:02\"}",
+   {
+    "ts": "2025-12-06 19:30:17.500",
+    "uid": "CAbc2",
+    "trans_id": 0,
+    "client_ip": "2001:db8::5",
+    "client_mac": "aa:bb:cc:dd:ee:02",
+    "client_host": "",
+    "server_ip": "2001:db8::1",
+    "proto": "tcp",
+    "query": "x.test",
+    "qtype": "28",
+    "rcode": "NXDOMAIN",
+    "answers": [],
+    "rejected": false,
+    "rtt": 0.0,
+    "sensor": "netsight_dns"
+   }
+  ],
+  [
+   "{\"ts\": 1765049418, \"uid\": \"CAbc3\", \"id.orig_h\": \"192.168.50.20\", \"id.resp_p\": 5353, \"query\": \"printer.local\"}",
+   null
+  ]
+ ],
+ "hostmap": [
+  [
+   "{\"ts\": 1765049400.9, \"ip\": \"192.168.50.20\", \"mac\": \"AA:BB:CC:DD:EE:01\", \"host\": \"laptop\"}",
+   {
+    "ts": "2025-12-06 19:30:00",
+    "ip": "::ffff:192.168.50.20",
+    "mac": "aa:bb:cc:dd:ee:01",
+    "host": "laptop"
+   }
+  ],
+  [
+   "{\"ts\": 1765049400, \"ip\": \"fe80::1\", \"mac\": \"aa:bb:cc:dd:ee:03\"}",
+   {
+    "ts": "2025-12-06 19:30:00",
+    "ip": "fe80::1",
+    "mac": "aa:bb:cc:dd:ee:03",
+    "host": ""
+   }
+  ],
+  [
+   "{\"ts\": 1765049400, \"ip\": \"\", \"mac\": \"aa:bb:cc:dd:ee:04\"}",
+   null
+  ]
+ ]
+}

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Netsight Investigator</title>
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="style.css">
+<!-- ECharts 5.5.1 (Apache-2.0), served from vendor/ (byte-identical to the npm registry tarball's
+     dist/echarts.min.js, stored gzipped). The hash pins it all the same. -->
+<script src="vendor/echarts-5.5.1.min.js" integrity="sha384-Mx5lkUEQPM1pOJCwFtUICyX45KNojXbkWdYhkKUKsbv391mavbfoAmONbzkgYPzR"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="mark">◈</span> Netsight <span class="sub">Investigator</span></div>
+  <div class="range" id="range">
+    <button data-r="15m">15m</button><button data-r="1h">1h</button><button data-r="6h">6h</button>
+    <button data-r="24h">24h</button><button data-r="7d">7d</button><button data-r="30d">30d</button>
+    <span class="custom"><input type="datetime-local" id="from"> → <input type="datetime-local" id="to"></span>
+  </div>
+  <div class="scope" id="scope" title="Which traffic to include">
+    <button data-s="internet">Internet</button><button data-s="internal">Between devices</button><button data-s="all">All</button>
+  </div>
+  <div class="who" id="who"></div>
+  <button class="ghost aiset" id="labels-btn" title="Friendly names for traffic, e.g. Speedtest">Labels</button>
+  <button class="ghost aiset" id="ai-settings" title="Where “What is it?” explanations come from">AI settings</button>
+</header>
+
+<section class="filters">
+  <div class="chips" id="chips"></div>
+  <form class="add" id="addform" autocomplete="off">
+    <select id="fkey" aria-label="Filter field">
+      <option value="device">device (MAC)</option><option value="name">device name contains</option>
+      <option value="vlan">VLAN</option><option value="ip">remote IP</option><option value="lip">local IP</option>
+      <option value="asn">ASN</option><option value="org">network name contains</option>
+      <option value="domain">domain</option><option value="host">hostname contains</option>
+      <option value="port">remote port</option><option value="lport">local port</option>
+      <option value="cc">country</option><option value="proto">protocol</option>
+      <option value="service">service (label, else domain)</option>
+    </select>
+    <select id="fop" aria-label="Match"><option value="=">is</option><option value="!=">is not</option></select>
+    <input id="fval" list="fsugg" placeholder="value…" aria-label="Filter value">
+    <datalist id="fsugg"></datalist>
+    <button type="submit">Add filter</button>
+  </form>
+  <button class="ghost" id="clear">Clear all</button>
+  <span class="hint">Click any value to filter · <kbd>Alt</kbd>-click to exclude · <b>ⓘ</b> for details</span>
+</section>
+
+<nav class="tabs" id="tabs">
+  <button data-t="overview">Overview</button><button data-t="connections">Connections</button>
+  <button data-t="remotes">Remotes</button><button data-t="devices">Devices</button>
+  <button data-t="dns">DNS</button><button data-t="alerts">Alerts</button><button data-t="hunt">Hunt</button>
+</nav>
+
+<main id="main"><div class="loading">Loading…</div></main>
+
+<aside class="drawer" id="drawer" hidden>
+  <button class="close" id="drawer-close" aria-label="Close details">×</button>
+  <div id="drawer-body"></div>
+</aside>
+
+<div class="toast" id="toast" hidden></div>
+<script src="ports.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

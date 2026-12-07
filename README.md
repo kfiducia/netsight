@@ -1,0 +1,205 @@
+# Netsight
+
+Homelab network monitoring: per-device DNS and traffic (each way), by VLAN, searchable, with 45 days of raw history and 13 months of rollups. Plus an investigation app for pulling up a device and seeing what it has been doing, and Grafana dashboards.
+
+It runs on Kubernetes (built on k3s) as a Kustomize **base**: this repo. Each install is an **overlay** in its own repo that adds its `site.toml` and any storage or network specifics (see [Installing](#installing)).
+
+## How the data flows
+
+The reference setup (pfSense with Zeek; any router that exports NetFlow/IPFIX/sFlow and any of the
+supported DNS sources works):
+
+```
+pfSense (fw)                                    k3s (namespace netsight)
+├─ DNS-only Zeek per VLAN subinterface ─┐
+│                                       ├─ log forwarder → Loki ───→ ingest.py ──┐
+├─ net-hostmap snapshots (IP/MAC/name) ─┘                                      ├─→ ClickHouse netsight.*
+└─ pflow IPFIX → :2055 goflow2 ───────────────────────────────→ flow2ch.py ───┘     │
+                                                                                    ├─ Investigator (investigator/)
+                                                                                    ├─ Grafana dashboards (dashboards/build.py)
+   cytr.io or blocklists ← intel_sync.py (every 15 min) → netsight.intel ──────────┤
+   RITA (rita/) ← rita_feed.py writes Zeek-format conn/dns logs hourly ─────────────┘
+```
+
+## What's here
+
+| Path | What it is |
+|---|---|
+| `kustomization.yaml`, `*.yaml`, `*.xml` | The base: ClickHouse, workers, Investigator, RITA, NetworkPolicies, and storage claims (cluster default StorageClass). |
+| `example/` | A complete overlay to copy: `site.toml` (**everything specific to one network**: subnets/VLANs, IPv6 prefix IDs, DNS sinkhole answers, local domains, router name, device names, URLs, ingest sources, threat intel, LLM presets) and the `site.sql` + `site.env` that `scripts/render_site.py` generates from it. |
+| `scripts/` | `render_site.py` (site.toml → site.sql + site.env), `vendor-base.sh` (copy this base into an overlay). |
+| `schema.sql` | ClickHouse database (generic; runs after `site.sql`): raw tables, materialized views, rollups (`flows_1h`, `dns_1d`, `device_1d`), dictionaries (VLAN, ASN, device names, DNS answers, threat intel), and the `conn` view. |
+| `ingest.py`, `dns_parsers.py` | The ingest worker: each `[[ingest]]` source in `site.toml` (Loki stream, tailed log file, re-read snapshot file, or AdGuard Home / Pi-hole v6 HTTP API) through a parser (Zeek DNS, net-hostmap, AdGuard Home, Pi-hole/dnsmasq, dnsmasq DHCP leases) into `dns_raw` / `hostmap_raw`. DNS rows without a MAC get one from the leases/hostmap data. |
+| `flow2ch.py` | goflow2 → ClickHouse. It drops pflow's WAN NAT duplicate records. |
+| `asn_load.py` | Loads the IP→ASN table. |
+| `intel_sync.py` | Checks new remote IPs and DNS names against threat intel (`[intel]` in `site.toml`: blocklists you choose, the cytr.io API, or off) and caches the verdicts. |
+| `investigator/` | The Investigator web app: stdlib Python server plus vanilla JS and ECharts. Every query is parameterised. |
+| `rita/` | RITA v5 config, plus `rita_feed.py`, which turns Netsight data into Zeek logs for RITA. |
+| `dashboards/build.py` | Generates the Grafana dashboard ConfigMaps for Grafana's sidecar: `python3 dashboards/build.py <overlay>/site.toml <out dir>`. |
+
+The reference setup's firewall pieces (Zeek sensors, boot hook, pflow, DNS enforcement) live in a separate pfSense installer.
+
+## Installing
+
+```sh
+cp -r example ~/my-gitops/netsight          # your overlay, in a repo of your own
+cd ~/my-gitops/netsight
+$EDITOR site.toml                           # networks, DNS sources, sinkhole answers, local domains, URLs, intel
+python3 <netsight>/scripts/render_site.py site.toml   # writes site.sql (seed data + netsight_* SQL functions) + site.env
+<netsight>/scripts/vendor-base.sh .         # copies this base into ./base (base/VERSION = the commit)
+kubectl kustomize . | less                  # then commit, and let Argo CD / Flux (or kubectl apply -k) deploy it
+```
+
+**ClickHouse passwords** come from a Secret `netsight-clickhouse-auth` in the `netsight` namespace with
+four keys, `writer`, `grafana`, `investigator` and `rita`. Pods won't start without it. Create it once,
+outside git (or with External Secrets / Sealed Secrets):
+
+```sh
+kubectl create namespace netsight
+kubectl -n netsight create secret generic netsight-clickhouse-auth \
+  --from-literal=writer=$(openssl rand -hex 24) --from-literal=grafana=$(openssl rand -hex 24) \
+  --from-literal=investigator=$(openssl rand -hex 24) --from-literal=rita=$(openssl rand -hex 24)
+```
+
+Grafana's ClickHouse datasource then needs user `grafana` and the `grafana` key as its password.
+ClickHouse reads the passwords at start: after changing the Secret, restart ClickHouse and the pods
+that use it.
+
+Instead of vendoring, the overlay's `resources` can name a tagged release directly
+(`https://github.com/<owner>/netsight?ref=<tag>`), if your GitOps tool can reach GitHub. To upgrade,
+re-run `vendor-base.sh` (or bump the tag) and re-run `render_site.py`, since new settings may appear.
+
+What an overlay usually adds, as Kustomize patches (`example/kustomization.yaml` has the generators):
+- **Storage:** the base's PVCs (`clickhouse-data` 90Gi, `investigator-data`, `rita-clickhouse-data`) use the
+  default StorageClass. Bind them to specific volumes (e.g. local PVs with `Retain`) with patches.
+- **Access:** the Investigator trusts the `X-authentik-username` header from an auth proxy, and its
+  NetworkPolicy admits only the `authentik` namespace. Put it behind your proxy's Ingress, and patch the
+  namespace if your proxy lives elsewhere. Never expose it without one.
+- **File DNS sources** (Pi-hole/AdGuard logs): mount them into the `ingest` Deployment.
+- **Flows:** `flows` listens on UDP 2055 as a hostPort; point the router's flow export at that node.
+
+Development: `python3 -m unittest discover -s tests`. `tests/test_site.py` checks the example overlay
+renders and builds; set `NETSIGHT_SITE=<overlay>/site.toml` to also check that none of a real site's
+values have been written into the base.
+
+**DNS sources** are `[[ingest]]` tables in `site.toml` (see `example/site.toml`): Zeek via Loki, the
+query log of AdGuard Home or Pi-hole/dnsmasq tailed from a file or polled from their HTTP API, plus a DHCP leases file so lookups
+can be tied to a device's MAC. To try a log locally against a ClickHouse you can reach:
+
+```sh
+NETSIGHT_INGEST='[{"name":"pihole","source":"file","parser":"pihole","path":"-"}]' \
+  CH_URL=http://localhost:8123 BACKFILL_HOURS=8760 python3 ingest.py < /var/log/pihole/pihole.log
+```
+
+**Polling the blocker's HTTP API instead** (`source = "adguard_api"` or `"pihole_api"`) avoids mounting
+its log into the pod, which on Kubernetes is often not possible. The ingest pod asks the API every
+`interval` seconds (default 30) for the lookups since the last one it stored, and only takes lookups
+older than `LAG_SECONDS` (20 s in the base Deployment), so ones still being answered are read once
+they're final. Keep `LAG_SECONDS` above the blocker's upstream timeout (a lookup that is still waiting
+for its answer is missed or stored without one). The blocker's clock must not run behind the cluster's
+by more than that (keep both on NTP): a lookup stamped earlier than a window the source has already
+read is never picked up. A window spans at most `API_WINDOW_SECONDS` (600) so a backfill on a busy
+network fits in the pod's memory.
+- **AdGuard Home:** `GET /control/querylog` with HTTP basic auth (`username` + `password_env`; leave both
+  out if the web UI has no login).
+- **Pi-hole v6:** `GET /api/queries` with a session from `POST /api/auth` (`password_env`; with 2FA on,
+  use an app password). The session is reused and renewed by the polls; when it expires the source logs
+  in again. Pi-hole v5's `/admin/api.php` is not supported: use the `pihole` file source there. The v6
+  API reports a lookup's status and reply type but not the answer addresses, so Pi-hole API rows have no
+  answers (blocked ones get `0.0.0.0`, after the blocked CNAME target if any, whatever your blocking
+  mode actually answered); the file source has them. Pi-hole's privacy level must be 0 ("show
+  everything"): from level 1 the API hides domains and clients, and level 3 returns nothing at all.
+  Each pod start opens one Pi-hole session (it expires after 30 idle minutes).
+- `password_env` is the **name** of an environment variable, never the password: site.toml is
+  committed. Put the password in a Secret and give it to the ingest Deployment with an overlay patch:
+
+  ```yaml
+  # kubectl -n netsight create secret generic netsight-dns-api --from-literal=PIHOLE_PASSWORD=...
+  # (or a SealedSecret / External Secret), then in kustomization.yaml:
+  patches:
+    - target: {kind: Deployment, name: ingest}
+      patch: |-
+        - {op: add, path: /spec/template/spec/containers/0/env/-, value:
+            {name: PIHOLE_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-dns-api, key: PIHOLE_PASSWORD}}}}
+  ```
+- `url` is the web UI's base URL (`http://host:port`). Pi-hole's HTTPS uses a self-signed certificate
+  unless you gave it one; set `verify_tls = false` for that, or use plain HTTP inside your network.
+  Both mean anyone who can intercept that traffic can read the password (the source logs a warning for
+  plain HTTP with a password). Redirects are refused, so credentials never follow one: give the final URL.
+  `timeout` (seconds per request, default 30) and `page_size` (entries per request, default 1000) rarely
+  need changing. A failing poll (wrong password, blocker down) is logged and retried with backoff.
+- Resuming works like the file source: after a restart the source continues strictly after the newest
+  stored lookup for its `name`, so nothing is stored twice. Switching an existing blocker from its file
+  source to the API keeps the history if you keep the `name`. The first start reads `BACKFILL_HOURS`
+  back (336 in the base Deployment), as far as the blocker still has them (Pi-hole's API serves its
+  in-memory history, 24 hours by default).
+
+Set `tz` on dnsmasq/Pi-hole sources to the zone the log is written in: syslog timestamps have no zone,
+and a wrong one future-dates rows, which moves the resume cursor ahead of real time. Pi-hole without
+`log-queries=extra` can't separate two clients asking for the same name in the same instant (dnsmasq logs
+one reply); everything else, including a device's paired A/AAAA lookups, is matched.
+
+A new log format is one parser class in `dns_parsers.py` (`feed(line)` returns rows) plus an entry in
+`PARSERS`. **Flows** come from goflow2 (NetFlow v5/v9, IPFIX, sFlow from any router); note that
+`flows_mv_v3` drops records with both interface indexes 0, which is pfSense pflow's NAT duplicate.
+
+**Threat intel** is `[intel]` in `site.toml`, and is off unless you set it:
+- `provider = "lists"` downloads the plain-text lists you name (`[[intel.lists]]`: FireHOL netsets,
+  abuse.ch host files, adblock `||name^` lists) each run and matches them in the cluster, so nothing about
+  your traffic leaves the network. A list that fails to download skips that run, rather than marking
+  everything clean.
+- `provider = "cytr"` sends each new public IPv4 address and DNS name to the cytr.io API. The
+  Investigator's drawer also looks up what you open there, from your browser.
+- Switching a provider off keeps already-flagged badges until their rows expire (30 days); run
+  `TRUNCATE TABLE netsight.intel` to clear them sooner.
+
+## Security
+
+Read this before exposing the Investigator to anyone.
+
+- **Sign-in is the auth proxy's job.** The Investigator takes the user name from a header the proxy sets
+  (`AUTH_USER_HEADER`, default `X-authentik-username`; oauth2-proxy uses `X-Forwarded-User`). Anyone who
+  can reach the pod's port directly can send that header too. So:
+  - Your CNI must **enforce** NetworkPolicy (k3s, Calico and Cilium do; plain flannel does not), and the
+    Investigator's policy must admit only your proxy's namespace (patch it in your overlay).
+  - Better, also set `AUTH_PROXY_SECRET` on the Investigator and have the proxy send it as
+    `X-Netsight-Proxy-Secret`. Requests without it are refused, wherever they come from.
+  - The proxy must *replace* any user header the client sent, not add a second one. The Investigator
+    refuses requests that carry the header twice.
+  - User names must match `AUTH_USER_PATTERN` (default: letters, digits and `. _ @ + -`, up to 128
+    characters). Widen it if your logins contain spaces or non-ASCII letters.
+- **`LABEL_EDITORS`** (comma-separated user names) limits who can change the shared traffic labels.
+  Default: every signed-in user.
+- **AI settings.** Each user's API key is stored in plain text in `settings.json` (mode 0600) on the
+  Investigator's volume, so volume backups contain it. A saved key is only ever sent to the server it was
+  saved for: changing the URL's host drops it. User-entered AI URLs can't reach the cluster: loopback,
+  link-local, `LLM_BLOCKED_NETS` (default: k3s's pod and service ranges) and the pod's and the API
+  service's own /16s are refused, and the call connects only to the addresses that were checked. Set
+  `LLM_BLOCKED_NETS` to your cluster's pod and service CIDRs if they aren't k3s's; setting it also
+  turns off the automatic /16s, which you need if your pod network overlaps your LAN (e.g. Calico's
+  192.168.0.0/16) and your LLM is on the LAN.
+- **ClickHouse** users have passwords (the Secret above); `default` has none but only answers inside
+  the ClickHouse pod (the dictionaries and `kubectl exec ... clickhouse-client` use it; so does
+  `kubectl port-forward`, so treat those RBAC rights as full database access). `grafana` and
+  `investigator` can only read the netsight database: no other databases, no `url()`/`file()`/`remote()`,
+  and they can't raise their memory or time limits. The NetworkPolicy also limits who can connect.
+- The page loads nothing from other sites: ECharts and the fonts are vendored in `investigator/vendor/`
+  (with their licenses) and served by the Investigator. With `[intel] provider = "cytr"`, the browser
+  does look up what you open at cytr.io.
+- **Containers run as non-root** (the Investigator's one-time `own-data` init step is the only root
+  step: it hands its data directory to `nobody`). The Investigator's root filesystem is read-only.
+- **The Investigator's egress** is limited by NetworkPolicy to cluster DNS, its ClickHouse servers, the
+  `monitoring` namespace (Loki) and anything outside the cluster's pod/service CIDRs (`10.42.0.0/16`,
+  `10.43.0.0/16` for k3s; patch `investigator-egress` in your overlay for other clusters). That wall is
+  against other pods: the node's own IP (kubelet, API server) is outside those ranges and stays
+  reachable, so the in-app LLM URL check is what keeps a user away from it.
+
+## Deploying a change
+
+Merge here, then in each overlay: `vendor-base.sh <overlay>` (and `render_site.py` if site settings
+changed), review `kubectl kustomize` output, and commit. The overlay's GitOps tool deploys it.
+
+## License
+
+MIT (see `LICENSE`). Bundled third-party files keep their own licenses: ECharts (Apache-2.0) and the
+IBM Plex and Archivo fonts (SIL OFL 1.1), in `investigator/vendor/`.

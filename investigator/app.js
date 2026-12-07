@@ -1,0 +1,673 @@
+// Netsight Investigator — single-page UI. State lives in the URL so every view is shareable.
+"use strict";
+
+// ── state ──────────────────────────────────────────────────────────────────────────────────
+const RANGES = { "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800, "30d": 2592000 };
+const LABELS = { device: "device", name: "name~", vlan: "vlan", ip: "ip", lip: "local ip", asn: "asn", org: "network~",
+  domain: "domain", host: "host~", port: "port", lport: "local port", cc: "country", proto: "proto", dir: "dir", rdevice: "to device", service: "service" };
+// "service" = your traffic label if one matches, else the domain, else the network.
+const DEFAULT_LEVELS = "vlan,device,service";
+const SANKEYS = {
+  "vlan,device,service": "VLAN → device → service",
+  "service,device": "service → device",
+  "vlan,device,org": "VLAN → device → network",
+  "vlan,device,domain": "VLAN → device → domain",
+  "device,domain,port": "device → domain → port",
+  "org,domain,device": "network → domain → device",
+  "cc,org,device": "country → network → device",
+  "vlan,device,port,org": "VLAN → device → port → network",
+};
+let S = readState();
+let SITE = {}; // site settings from GET /api (site.toml): grafana_url, llm_presets, intel {provider, label}
+const intelOn = () => !!SITE.intel && SITE.intel.provider !== "none";
+
+function readState() {
+  const u = new URLSearchParams(location.search);
+  return {
+    tab: u.get("tab") || "overview",
+    r: u.get("r") || (u.get("from") ? null : "6h"),
+    from: +u.get("from") || 0, to: +u.get("to") || 0,
+    scope: u.get("scope") || "internet",
+    f: u.getAll("f"),
+    levels: u.get("levels") || DEFAULT_LEVELS,
+    top: +u.get("top") || 15,
+    by: u.get("by") || "ip",
+    hunt: u.get("hunt") || "",
+  };
+}
+function writeState(push = true) {
+  const u = new URLSearchParams();
+  if (S.tab !== "overview") u.set("tab", S.tab);
+  if (S.r) u.set("r", S.r); else { u.set("from", S.from); u.set("to", S.to); }
+  if (S.scope !== "internet") u.set("scope", S.scope);
+  S.f.forEach((f) => u.append("f", f));
+  if (S.levels !== DEFAULT_LEVELS) u.set("levels", S.levels);
+  if (S.top !== 15) u.set("top", S.top);
+  if (S.by !== "ip") u.set("by", S.by);
+  if (S.hunt) u.set("hunt", S.hunt);
+  const url = location.pathname + "?" + u.toString();
+  push ? history.pushState(null, "", url) : history.replaceState(null, "", url);
+}
+function timeRange() {
+  if (S.r) { const now = Math.floor(Date.now() / 1000); return [now - RANGES[S.r], now + 60]; }
+  return [S.from, S.to];
+}
+function apiParams(extra = {}) {
+  const [from, to] = timeRange();
+  const p = new URLSearchParams({ from, to, scope: S.scope, ...extra });
+  S.f.forEach((f) => p.append("f", f));
+  return p;
+}
+async function api(path, extra) {
+  const r = await fetch("api/" + path + "?" + apiParams(extra));
+  const body = await r.json().catch(() => ({ error: "bad response (" + r.status + ")" }));
+  if (!r.ok) throw new Error(body.error || r.statusText);
+  return body;
+}
+
+// ── formatting ─────────────────────────────────────────────────────────────────────────────
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function bytes(b) { b = +b || 0; const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (b >= 1000 && i < 4) { b /= 1000; i++; } return (b < 10 && i ? b.toFixed(1) : Math.round(b)) + " " + u[i]; }
+const num = (n) => (+n || 0).toLocaleString();
+function when(s, ms = false) { if (!s) return ""; const d = new Date(ms ? s : s * 1000); return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }); }
+function ago(s) { const d = Date.now() / 1000 - s; if (d < 90) return "just now"; if (d < 5400) return Math.round(d / 60) + "m ago"; if (d < 129600) return Math.round(d / 3600) + "h ago"; return Math.round(d / 86400) + "d ago"; }
+function dur(sec) { sec = Math.round(sec); if (sec < 60) return sec + "s"; if (sec < 3600) return Math.round(sec / 60) + "m"; if (sec < 86400) return (sec / 3600).toFixed(1) + "h"; return (sec / 86400).toFixed(1) + "d"; }
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+
+// Clickable entity. key = filter key; info = entity type for the details drawer.
+const INFO = { ip: "ip", domain: "domain", host: "host", asn: "asn", device: "device" };
+// Port tooltip + short service name. proto may be unknown (bare number) -> try tcp then udp.
+function portTip(proto, port) {
+  const info = portInfo(proto, port) || (!proto && (portInfo("tcp", port) || portInfo("udp", port)));
+  return info ? { name: info[0], desc: info[1], watch: info[2] === "watch" } : null;
+}
+function ent(key, value, label, cls = "", proto = "") {
+  if (value === null || value === undefined || value === "") return '<span class="dim">—</span>';
+  const t = INFO[key];
+  let title = "Click: filter · Alt-click: exclude", suffix = "";
+  if (key === "port" || key === "lport") {
+    const lbl = String(label ?? value), m = lbl.match(/^([A-Za-z0-9-]+)\/(\d+)$/);
+    const tip = portTip(proto || (m ? m[1] : ""), m ? m[2] : value);
+    if (tip) {
+      title = `${tip.name}: ${tip.desc}${tip.watch ? " (worth a look on a home network)" : ""}\n\n${title}`;
+      if (key === "port") suffix = ` <span class="pname ${tip.watch ? "watch" : ""}">${esc(tip.name)}</span>`;
+    }
+  }
+  return `<a class="ent ${cls}" data-k="${key}" data-v="${esc(value)}" title="${esc(title)}">${esc(label ?? value)}</a>` + suffix +
+    (t ? `<button class="info" data-t="${t}" data-v="${esc(value)}" title="Details">ⓘ</button>` : "");
+}
+const devEnt = (mac, name) => ent("device", mac, name || mac, "dev");
+function orgEnt(asn, org) { return asn ? ent("asn", asn, `AS${asn} ${org || ""}`.trim()) : ent("org", org, org); }
+// Your traffic label(s) as clickable chips (click filters to that service).
+const labelChips = (labels) => (labels || []).filter(Boolean).map((l) => " " + ent("service", l, l, "lbl")).join("");
+// Threat-intel badge. intel = "verdict · reputation · N feed(s)" (or ""). Open ⓘ for the feed list.
+function intelBadge(intel) {
+  if (!intel) return "";
+  const [verdict, rep, feeds] = intel.split(" · ");
+  const cls = verdict === "malicious" ? "bad" : "new";
+  const src = SITE.intel?.label || "threat intel";
+  const detail = SITE.intel?.provider === "cytr" ? `${verdict}, reputation ${rep}/100, listed by ${feeds}` : `${verdict}, on ${feeds}`;
+  return ` <span class="badge ${cls}" title="${esc(`${src}: ${detail}\nOpen ⓘ for which feeds`)}">${esc((verdict || "listed").toUpperCase())}</span>`;
+}
+
+// ── filters ────────────────────────────────────────────────────────────────────────────────
+function addFilter(k, op, v) {
+  const f = `${k}:${op}:${v}`;
+  const opposite = `${k}:${op === "=" ? "!=" : "="}:${v}`;
+  S.f = S.f.filter((x) => x !== opposite);
+  if (!S.f.includes(f)) S.f.push(f);
+  writeState(); render();
+}
+function removeFilter(f) { S.f = S.f.filter((x) => x !== f); writeState(); render(); }
+function renderChips() {
+  document.getElementById("chips").innerHTML = S.f.length ? S.f.map((f) => {
+    const [k, op, ...rest] = f.split(":"); const v = rest.join(":");
+    return `<span class="chip ${op === "!=" ? "neg" : ""}"><b>${esc(LABELS[k] || k)} ${op === "!=" ? "≠" : "="}</b>${esc(v)}<button data-rm="${esc(f)}" aria-label="Remove filter">×</button></span>`;
+  }).join("") : '<span class="dim">No filters — everything in range</span>';
+}
+
+// ── charts ─────────────────────────────────────────────────────────────────────────────────
+const charts = [];
+function chart(el) { el.innerHTML = ""; const c = echarts.init(el, null, { renderer: "canvas" }); charts.push(c); return c; }
+function disposeCharts() { while (charts.length) charts.pop().dispose(); }
+window.addEventListener("resize", () => charts.forEach((c) => c.resize()));
+function axisStyle() { return { axisLine: { lineStyle: { color: css("--line-2") } }, axisLabel: { color: css("--muted"), fontSize: 11 }, splitLine: { lineStyle: { color: css("--line") } } }; }
+
+function timeline(el, rows, bucket) {
+  const c = chart(el);
+  c.setOption({
+    backgroundColor: "transparent", animation: false, grid: { left: 60, right: 16, top: 16, bottom: 28 },
+    tooltip: { trigger: "axis", valueFormatter: (v) => bytes(Math.abs(v)) },
+    legend: { data: ["down", "up"], right: 0, top: 0, textStyle: { color: css("--muted") } },
+    xAxis: { type: "time", ...axisStyle() },
+    yAxis: { type: "value", ...axisStyle(), axisLabel: { color: css("--muted"), formatter: (v) => bytes(Math.abs(v)) } },
+    series: [
+      { name: "down", type: "bar", stack: "x", barCategoryGap: "10%", itemStyle: { color: css("--down") }, data: rows.map((r) => [r.t * 1000, r.down]) },
+      { name: "up", type: "bar", stack: "y", itemStyle: { color: css("--up") }, data: rows.map((r) => [r.t * 1000, -r.up]) },
+    ],
+  });
+  c.on("click", (p) => { const t = p.value[0] / 1000; S.r = null; S.from = t - bucket; S.to = t + 2 * bucket; writeState(); render(); });
+}
+
+function sankey(el, data) {
+  const c = chart(el);
+  const pal = ["#4cc3d9", "#f0a35e", "#8fd694", "#c792ea", "#e8c547", "#ef6f6c", "#7aa2f7", "#5fd4b4"];
+  const color = {}; let ci = 0;
+  data.nodes.forEach((n) => { if (n.level === 0) color[n.id] = n.other ? "#6b7b85" : pal[ci++ % pal.length]; });
+  const nodes = data.nodes.map((n) => ({ name: n.id, n, itemStyle: { color: color[n.id] || (n.other ? "#6b7b85" : css("--accent")), borderWidth: 0 } }));
+  c.setOption({
+    backgroundColor: "transparent", animation: false,
+    tooltip: { trigger: "item", confine: true, formatter: (p) => {
+      if (p.dataType === "edge") { const a = data.nodes.find((n) => n.id === p.data.source), b = data.nodes.find((n) => n.id === p.data.target); return `${esc(a.label)} → ${esc(b.label)}<br><b>${bytes(p.data.value)}</b>`; }
+      const n = p.data.n; return `${esc(n.label)}<br><b>${bytes(p.value)}</b><br><span style="opacity:.7">${n.other ? "click to show more" : "click to filter · alt-click to exclude"}</span>`;
+    } },
+    series: [{ type: "sankey", left: 8, right: 250, top: 6, bottom: 6, nodeWidth: 12, nodeGap: 7, nodeAlign: "justify", layoutIterations: 64,
+      data: nodes, links: data.links, emphasis: { focus: "adjacency" },
+      lineStyle: { color: "gradient", curveness: 0.5, opacity: 0.3 },
+      label: { color: css("--fg"), fontSize: 11, width: 240, overflow: "truncate", formatter: (p) => p.data.n.label } }],
+  });
+  c.on("click", (p) => {
+    if (p.dataType !== "node") return;
+    const n = p.data.n;
+    if (n.other) { if (S.top >= 100) return toast("Showing the maximum (100). Narrow the filters to see the rest."); S.top = Math.min(S.top * 2, 100); writeState(); return render(); }
+    addFilter(n.filter, p.event && p.event.event && p.event.event.altKey ? "!=" : "=", n.value);
+  });
+}
+
+// ── tables ─────────────────────────────────────────────────────────────────────────────────
+// cols: [{h, k (sort key), f (row -> html), num?}]
+function table(el, rows, cols, defaultSort) {
+  let sort = defaultSort || null, asc = false;
+  function draw() {
+    const data = rows.slice();
+    if (sort) { const col = cols.find((c) => c.k === sort); data.sort((a, b) => { const x = col.v ? col.v(a) : a[sort], y = col.v ? col.v(b) : b[sort]; return (x > y ? 1 : x < y ? -1 : 0) * (asc ? 1 : -1); }); }
+    el.innerHTML = `<div class="tablewrap"><table><thead><tr>${cols.map((c) => `<th data-s="${c.k || ""}" class="${c.k && c.k === sort ? "sorted" + (asc ? " asc" : "") : ""}">${c.h}</th>`).join("")}</tr></thead><tbody>${
+      data.map((r) => `<tr>${cols.map((c) => `<td class="${c.cls || ""}">${c.f(r)}</td>`).join("")}</tr>`).join("") || `<tr><td colspan="${cols.length}" class="empty">Nothing matches</td></tr>`}</tbody></table></div>`;
+    el.querySelectorAll("th[data-s]").forEach((th) => th.addEventListener("click", () => { const k = th.dataset.s; if (!k) return; if (sort === k) asc = !asc; else { sort = k; asc = false; } draw(); }));
+  }
+  draw();
+}
+const C = {
+  dev: { h: "Device", k: "device", f: (r) => devEnt(r.mac, r.device) },
+  vlan: { h: "VLAN", k: "vlan", f: (r) => ent("vlan", r.vlan) },
+  down: { h: "Down", k: "down", cls: "num", f: (r) => `<span class="down">${bytes(r.down)}</span>` },
+  up: { h: "Up", k: "up", cls: "num", f: (r) => `<span class="up">${bytes(r.up)}</span>` },
+  bytes: { h: "Bytes", k: "bytes", cls: "num", f: (r) => bytes(r.bytes) },
+  first: { h: "First", k: "first", cls: "t", f: (r) => when(r.first) },
+  last: { h: "Last", k: "last", cls: "t", f: (r) => when(r.last) },
+  records: { h: "Flows", k: "records", cls: "num", f: (r) => num(r.records) },
+  org: { h: "Network", k: "org", f: (r) => orgEnt(r.asn, r.org) },
+  cc: { h: "CC", k: "cc", f: (r) => ent("cc", r.cc) },
+};
+
+// ── views ──────────────────────────────────────────────────────────────────────────────────
+const main = () => document.getElementById("main");
+function err(e) { return `<div class="err">${esc(e.message || e)}</div>`; }
+const LOADING = '<div class="loading">Loading…</div>';
+// Stop a spinner: drop the loaders under el, or turn one loader into a plain final message.
+const unload = (el) => el.querySelectorAll(".loading").forEach((n) => n.remove());
+function settle(div, text) { div.className = "dim"; div.textContent = text; }
+function panel(title, ctl = "") { return `<div class="panel"><h3>${title}${ctl ? `<span class="ctl">${ctl}</span>` : ""}</h3><div class="body">${LOADING}</div></div>`; }
+
+const TOPS = [["org", "Top networks"], ["domain", "Top domains"], ["port", "Top ports"], ["cc", "Top countries"]];
+async function viewOverview(m) {
+  m.innerHTML = `<div class="kpis" id="kpis"><div class="loading sm">Loading totals…</div></div>
+    <div class="panel"><h3>Traffic over time <span class="ctl dim">click a bar to zoom</span></h3><div class="chart" id="tl">${LOADING}</div></div>
+    <div class="panel"><h3>Who talks to what <span class="ctl">
+      <select id="lv">${Object.entries(SANKEYS).map(([k, v]) => `<option value="${k}" ${k === S.levels ? "selected" : ""}>${v}</option>`).join("")}</select>
+      <select id="top">${[10, 15, 25, 50, 100].map((n) => `<option ${n === S.top ? "selected" : ""}>${n}</option>`).join("")}</select></span></h3>
+      <div class="chart tall" id="sk">${LOADING}</div></div>
+    <div class="grid4" id="tops">${TOPS.map(([by, t]) => `<div class="panel"><h3>${t}</h3><ul class="toplist" id="top-${by}"><li class="loading sm">Loading…</li></ul></div>`).join("")}</div>`;
+  document.getElementById("lv").onchange = (e) => { S.levels = e.target.value; writeState(); render(); };
+  document.getElementById("top").onchange = (e) => { S.top = +e.target.value; writeState(); render(); };
+  const [sum, ser, sk] = await Promise.allSettled([api("summary"), api("series"), api("sankey", { levels: S.levels, top: S.top })]);
+  if (sum.status === "fulfilled") {
+    const s = sum.value;
+    document.getElementById("kpis").innerHTML = [["Downloaded", bytes(s.down), "down"], ["Uploaded", bytes(s.up), "up"], ["Devices", num(s.devices)],
+      ["Remote IPs", num(s.remotes)], ["Networks", num(s.asns)], ["Countries", num(s.countries)], ["Hostnames", num(s.names)], ["Intel hits", num(s.intel_hits), s.intel_hits ? "bad" : ""], ["Flow records", num(s.records)]]
+      .map(([l, v, c]) => `<div class="kpi"><div class="l">${l}</div><div class="v ${c || ""}">${v}</div></div>`).join("");
+  } else document.getElementById("kpis").innerHTML = err(sum.reason);
+  if (ser.status === "fulfilled") timeline(document.getElementById("tl"), ser.value.rows, ser.value.bucket); else document.getElementById("tl").innerHTML = err(ser.reason);
+  if (sk.status === "fulfilled") { if (sk.value.links.length) sankey(document.getElementById("sk"), sk.value); else document.getElementById("sk").innerHTML = '<div class="empty">No traffic matches</div>'; }
+  else document.getElementById("sk").innerHTML = err(sk.reason);
+  TOPS.forEach(async ([by]) => {
+    const el = document.getElementById("top-" + by);
+    try {
+      const g = await api("group", { by, limit: 10 });
+      const max = Math.max(1, ...g.rows.map((r) => r.down + r.up));
+      el.innerHTML = g.rows.map((r) => `<li><span>${r.key === "" ? '<span class="dim">(no DNS name)</span>' : ent(g.filter, r.key, r.label)}${labelChips(r.traffic_labels)} ${r.new ? '<span class="badge new">NEW</span>' : ""}</span><span class="n">${bytes(r.down + r.up)} · ${r.devices} dev</span><i class="bar" style="width:${(100 * (r.down + r.up)) / max}%"></i></li>`).join("") || '<li class="dim">none</li>';
+    } catch (e) { el.innerHTML = err(e); }
+  });
+}
+
+async function viewConnections(m) {
+  m.innerHTML = panel("Connections <span class='dim'>(both directions merged per connection, newest first)</span>");
+  const body = m.querySelector(".body");
+  const d = await api("connections", { limit: 800 });
+  table(body, d.rows, [
+    { h: "Last", k: "last", cls: "t", f: (r) => when(r.last, true) },
+    C.dev, C.vlan,
+    { h: "Local", k: "local_port", f: (r) => `${ent("lip", r.local_ip)}<span class="dim">:</span>${ent("lport", r.local_port, null, "", r.proto)}` },
+    { h: "", f: (r) => (r.direction === "internal" ? "⇄" : r.down > r.up * 4 ? "⇠" : r.up > r.down * 4 ? "⇢" : "⇄") },
+    { h: "Remote", k: "rip", f: (r) => `${r.rdevice ? devEnt(r.rdevice, r.rname) : ent("ip", r.rip) + intelBadge(r.ip_intel)}<span class="dim">:</span>${ent("port", r.rport, `${r.rport}`, "", r.proto)} <span class="dim">${esc(r.proto)}</span>` },
+    { h: "Looked up as", k: "rname", f: (r) => (r.rdevice ? '<span class="dim">home device</span>' : r.rname ? ent("host", r.rname) + intelBadge(r.name_intel) : '<span class="badge mut">no DNS</span>') + labelChips([r.traffic_label]) },
+    C.org, C.cc, C.down, C.up,
+    { h: "Pkts", k: "packets", cls: "num", f: (r) => num(r.packets) },
+    { h: "Length", k: "len", cls: "num", v: (r) => r.last - r.first, f: (r) => dur((r.last - r.first) / 1000) },
+  ], "last");
+}
+
+async function viewRemotes(m, byDefault) {
+  const by = byDefault || S.by;
+  const opts = { service: "service (your labels)", ip: "IP address", host: "hostname", domain: "domain", org: "network (ASN)", cc: "country", port: "port" };
+  const isDev = by === "device";
+  m.innerHTML = panel(isDev ? "Devices" : "Remotes",
+    isDev ? "" : `group by <select id="by">${Object.entries(opts).map(([k, v]) => `<option value="${k}" ${k === by ? "selected" : ""}>${v}</option>`).join("")}</select>`);
+  if (!isDev) document.getElementById("by").onchange = (e) => { S.by = e.target.value; writeState(); render(); };
+  const body = m.querySelector(".body");
+  const d = await api("group", { by, limit: 500 });
+  const keyCol = { h: isDev ? "Device" : opts[by], k: "label", f: (r) => (isDev ? devEnt(r.key, r.label) : by === "org" ? orgEnt(r.asn, r.org) : r.key === "" ? '<span class="dim">(no DNS name)</span>' : ent(d.filter, r.key, r.label) + intelBadge(r.intel)) +
+    (by !== "service" && !isDev ? labelChips(r.traffic_labels) : "") +
+    (r.new ? ' <span class="badge new" title="First seen in this time range">NEW</span>' : "") + (!isDev && r.devices === 1 ? ' <span class="badge mut" title="Only one device">1 DEVICE</span>' : "") };
+  const cols = [keyCol];
+  if (isDev) cols.push(C.vlan);
+  if (!isDev) cols.push({ h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) }, { h: "Which", f: (r) => `<div class="list">${r.macs.map((mac, i) => devEnt(mac, r.device_names[i])).join("")}</div>` });
+  if (isDev) cols.push({ h: "Remotes", k: "remotes", cls: "num", f: (r) => num(r.remotes) });
+  if (by !== "host") cols.push({ h: "Hostnames", f: (r) => `<div class="list">${r.names.map((n) => ent("host", n)).join("")}</div>` });
+  if (by !== "port") cols.push({ h: "Ports", f: (r) => `<div class="list">${r.ports.map((p) => ent("port", p.split("/")[1], p)).join("")}</div>` });
+  if (by !== "org" && !isDev) cols.push(C.org);
+  if (by !== "cc" && !isDev) cols.push(C.cc);
+  cols.push(C.down, C.up, C.records, C.first, C.last,
+    { h: "First ever", k: "first_ever", cls: "t", f: (r) => (r.first_ever ? ago(r.first_ever) : "") });
+  table(body, d.rows, cols);
+}
+
+async function viewDNS(m) {
+  m.innerHTML = panel("DNS lookups");
+  const body = m.querySelector(".body");
+  const d = await api("dns");
+  const note = d.ignored.length ? `<p class="dim">Not applied to DNS: ${d.ignored.map(esc).join(", ")}.</p>` : "";
+  body.innerHTML = note + '<div id="dnst"></div>';
+  table(document.getElementById("dnst"), d.rows, [
+    { h: "Last", k: "last", cls: "t", f: (r) => when(r.last) },
+    C.dev, C.vlan,
+    { h: "Query", k: "query", f: (r) => ent("host", r.query) + (r.blocked ? ' <span class="badge bad">BLOCKED</span>' : "") },
+    { h: "Type", k: "qtype", f: (r) => esc(r.qtype) },
+    { h: "Result", k: "rcode", f: (r) => esc(r.rcode || "—") },
+    { h: "Lookups", k: "lookups", cls: "num", f: (r) => num(r.lookups) },
+    { h: "Answers", f: (r) => `<div class="list">${r.answers.map((a) => (/^[0-9a-f:.]+$/i.test(a) ? ent("ip", a) : `<span class="dim">${esc(a)}</span>`)).join("")}</div>` },
+    { h: "First", k: "first", cls: "t", f: (r) => when(r.first) },
+  ], "last");
+}
+
+function alertSummary(lt, e) {
+  const ip = (x) => (x ? ent("ip", x) : "");
+  if (lt === "snort") return `<b>${esc(e.msg)}</b> <span class="badge mut">sid ${esc(e.sid)}</span><br>${ip(e.src)}${e.src_host ? ` (${esc(e.src_host)})` : ""}:${esc(e.sport)} → ${ip(e.dst)}${e.dst_host ? ` (${esc(e.dst_host)})` : ""}:${esc(e.dport)} <span class="dim">${esc(e.proto)} · ${esc(e.classification)}</span>`;
+  if (lt === "pfb_dnsbl") return `Blocked lookup of ${ent("host", e.domain)} by ${ip(e.client_ip)} <span class="dim">· ${esc(e.group)} / ${esc(e.feed)}</span>`;
+  if (lt === "pfb_ip") return `${esc(e.action)} ${ip(e.src)} → ${ip(e.dst)}:${esc(e.dport)} <span class="dim">· ${esc(e.group)} ${esc(e.asn || "")} ${esc(e.domain || "")}</span>`;
+  if (lt === "zeek_intel") return `Intel hit <b>${esc(e["seen.indicator"])}</b> (${esc(e["seen.indicator_type"])}) · ${ip(e["id.orig_h"])} → ${ip(e["id.resp_h"])} <span class="dim">· ${esc((e.sources || []).join(", "))}</span>`;
+  if (lt === "zeek_notice") return `<b>${esc(e.note)}</b> ${esc(e.msg)} · ${ip(e.src || e["id.orig_h"])} → ${ip(e.dst || e["id.resp_h"])}`;
+  return esc(JSON.stringify(e).slice(0, 300));
+}
+async function viewAlerts(m) {
+  m.innerHTML = panel("Security events <span class='dim'>(Snort, pfBlockerNG, Zeek intel &amp; notices)</span>");
+  const body = m.querySelector(".body");
+  const d = await api("alerts");
+  const head = d.needles.length ? `<p class="dim">Matching ${d.needles.map(esc).join(" or ")}. Filters on network, port or country don't apply here.</p>` : `<p class="dim">Most recent events in range. Filter by a device, IP or domain to narrow.</p>`;
+  body.innerHTML = head + (d.rows.map((a) => `<div class="alert"><span class="t dim">${when(a.ts, true)}</span><span><span class="badge ${a.logtype === "snort" || a.logtype === "zeek_intel" ? "bad" : "mut"}">${esc(a.logtype)}</span></span>
+    <div>${alertSummary(a.logtype, a.event)}<details><summary>raw</summary><pre>${esc(JSON.stringify(a.event, null, 1))}</pre></details></div></div>`).join("") || '<div class="empty">No security events match</div>');
+}
+
+const HUNT_COLS = {
+  mac: null, device: (r) => devEnt(r.mac, r.device), vlan: (r) => ent("vlan", r.vlan),
+  dest: (r) => (/^[0-9a-f:.]+$/i.test(r.dest) ? ent("ip", r.dest) : ent("domain", r.dest)),
+  rip: (r) => ent("ip", r.rip), rport: (r) => ent("port", r.rport, null, "", r.proto), rname: (r) => (r.rname ? ent("host", r.rname) : '<span class="badge mut">no DNS</span>'),
+  org: (r) => orgEnt(r.asn, r.org), asn: null, cc: (r) => ent("cc", r.cc), port: (r) => ent("port", String(r.port).split("/")[1], r.port),
+  ports: (r) => `<div class="list">${r.ports.map((p) => ent("port", p.split("/")[1], p)).join("")}</div>`,
+  to_dests: (r) => `<div class="list">${r.to_dests.map((x) => ent("domain", x)).join("")}</div>`,
+  signals: (r) => r.signals.map(esc).join("<br>"),
+  bytes: (r) => bytes(r.bytes), down: (r) => `<span class="down">${bytes(r.down)}</span>`, up: (r) => `<span class="up">${bytes(r.up)}</span>`,
+  first: (r) => when(r.first), last: (r) => when(r.last), seconds: (r) => dur(r.seconds), mean_gap_s: (r) => dur(r.mean_gap_s),
+  cv: (r) => `${r.cv} <span class="badge ${r.cv < 0.1 ? "bad" : "mut"}">${r.cv < 0.1 ? "very regular" : r.cv < 0.3 ? "regular" : "loose"}</span>`,
+};
+const SEV = { critical: "bad", high: "bad", medium: "new", low: "mut", none: "mut" };
+const pct = (x) => (x ? Math.round(x * 100) + "%" : '<span class="dim">—</span>');
+Object.assign(HUNT_COLS, {
+  via: (r) => `<span class="badge mut">${esc(r.via)}</span>`,
+  intel: (r) => intelBadge(r.intel) + ` <span class="dim">${esc((r.intel || "").split(" · ")[2] || "")}</span>`,
+  severity: (r) => `<span class="badge ${SEV[r.severity] || "mut"}">${esc(r.severity.toUpperCase())}</span>`,
+  score: (r) => r.score.toFixed(2), src: null,
+  beacon: (r) => pct(r.beacon), long_conn: (r) => pct(r.long_conn), strobe: (r) => pct(r.strobe), c2_dns: (r) => pct(r.c2_dns),
+  threat_intel: (r) => (r.threat_intel ? '<span class="badge bad">HIT</span>' : '<span class="dim">—</span>'),
+  prevalence: (r) => pct(r.prevalence),
+  // RITA formats services as port/proto/service (ICMP: type/code/icmp).
+  services: (r) => `<div class="list">${[...new Set(r.services.map((x) => { const parts = x.split(/[:/]/); return parts.includes("icmp") ? "ICMP" : `${(parts[1] || "").toUpperCase()}/${parts[0]}`; }))]
+    .map((lbl) => (lbl === "ICMP" ? '<span class="dim">ICMP</span>' : ent("port", lbl.split("/")[1], lbl))).join("")}</div>`,
+});
+const HUNT_HEAD = { via: "Seen as", intel: "Threat intel", severity: "Severity", score: "Score", beacon: "Beacon", long_conn: "Long conn", strobe: "Strobe", c2_dns: "C2 / DNS",
+  threat_intel: "Intel", prevalence: "Prevalence", subdomains: "Subdomains", services: "Ports", device: "Device", dest: "Destination", rip: "Remote IP", rport: "Port", rname: "Looked up as", org: "Network", cc: "CC",
+  bytes: "Bytes", records: "Flows", n: "Connections", mean_gap_s: "Every", cv: "Regularity", seconds: "Duration", ratio: "Up/down",
+  to_dests: "Sending to", signals: "Signals", events: "Events", ips: "IPs", ports: "Ports" };
+async function viewHunt(m) {
+  const list = await api("hunt");
+  m.innerHTML = `<div class="hunts">${Object.entries(list.hunts).map(([k, t]) => `<button class="hunt ${k === S.hunt ? "on" : ""}" data-h="${k}"><b>${k}</b><span>${esc(t)}</span></button>`).join("")}</div><div id="huntres"></div>`;
+  m.querySelectorAll(".hunt").forEach((b) => (b.onclick = () => { S.hunt = b.dataset.h; writeState(); render(); }));
+  if (!S.hunt) { document.getElementById("huntres").innerHTML = '<div class="empty">Pick a hunt. Each one runs over the current time range and filters.</div>'; return; }
+  const res = document.getElementById("huntres");
+  res.innerHTML = panel(esc(list.hunts[S.hunt]));
+  const d = await api("hunt", { name: S.hunt });
+  if (d.note) { res.querySelector(".body").innerHTML = `<div class="empty">${esc(d.note)}</div>`; return; }
+  if (S.hunt === "rita") res.querySelector("h3").insertAdjacentHTML("beforeend", ` <span class="dim" style="text-transform:none;letter-spacing:0">· beacon = regular timing/size, long conn = total time connected, strobe = very high connection counts, prevalence = share of devices that talk to it. Scores need ~12h+ of data to settle.</span>`);
+  const keys = d.rows.length ? Object.keys(d.rows[0]).filter((k) => !["mac", "asn", "proto"].includes(k) && HUNT_COLS[k] !== null) : [];
+  table(res.querySelector(".body"), d.rows, keys.map((k) => ({ h: HUNT_HEAD[k] || k, k, cls: typeof d.rows[0][k] === "number" ? "num" : "", f: HUNT_COLS[k] || ((r) => (typeof r[k] === "number" ? num(r[k]) : esc(r[k]))) })));
+}
+
+// ── entity drawer ──────────────────────────────────────────────────────────────────────────
+function intelLinks(t, v) {
+  const e = encodeURIComponent(v);
+  const L = {
+    ip: [["VirusTotal", `https://www.virustotal.com/gui/ip-address/${e}`], ["AbuseIPDB", `https://www.abuseipdb.com/check/${e}`], ["GreyNoise", `https://viz.greynoise.io/ip/${e}`], ["Shodan", `https://www.shodan.io/host/${e}`], ["ipinfo", `https://ipinfo.io/${e}`], ["bgp.he.net", `https://bgp.he.net/ip/${e}`]],
+    domain: [["VirusTotal", `https://www.virustotal.com/gui/domain/${e}`], ["urlscan", `https://urlscan.io/domain/${e}`], ["crt.sh", `https://crt.sh/?q=${e}`], ["WHOIS", `https://who.is/whois/${e}`]],
+    asn: [["bgp.he.net", `https://bgp.he.net/AS${e}`], ["bgp.tools", `https://bgp.tools/as/${e}`], ["ipinfo", `https://ipinfo.io/AS${e}`]],
+    device: [...(SITE.grafana_url ? [["Device dashboard", `${SITE.grafana_url}/d/netsight-device/netsight-device?var-device=${e}`]] : []), ["MAC vendor", `https://maclookup.app/search/result?mac=${e}`]],
+  };
+  L.host = [["VirusTotal", `https://www.virustotal.com/gui/domain/${e}`], ["urlscan", `https://urlscan.io/domain/${e}`], ["crt.sh", `https://crt.sh/?q=${e}`]];
+  return (L[t] || []).map(([n, u]) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${n} ↗</a>`).join("");
+}
+// Blocklists provider: show what intel_sync stored (lists are matched in the cluster, never looked up live).
+async function listsPanel(kind, v) {
+  const el = document.getElementById("cytr");
+  if (!el) return;
+  if (kind === "ip" && !/^\d+\.\d+\.\d+\.\d+$/.test(v)) { settle(el.querySelector("div"), "Blocklists are checked for IPv4 only."); return; }
+  try {
+    const d = await api("intel", { v });
+    const r = d.result;
+    const verdict = !r ? '<span class="badge mut">NOT CHECKED YET</span> <span class="dim">(checked every 15 min for traffic from the last day)</span>'
+      : r.listed ? `<span class="badge ${r.verdict === "malicious" ? "bad" : "new"}">${esc((r.verdict || "listed").toUpperCase())}</span> on ${r.feeds.map(esc).join(", ")}`
+      : '<span class="badge mut">NOT LISTED</span> on any of your blocklists';
+    el.innerHTML = `<h3>Threat intel <span class="ctl dim">${r ? "checked " + ago(r.checked) : ""}</span></h3><p>${verdict}</p>`;
+  } catch (e) { settle(el.querySelector("div"), "Lookup failed: " + e.message); }
+}
+// Live lookup against your cytr.io feeds (public API, CORS-enabled). IPv4 and domains only.
+async function cytrPanel(kind, v) {
+  const el = document.getElementById("cytr");
+  if (!el) return;
+  if (SITE.intel?.provider === "lists") return listsPanel(kind, v);
+  if (SITE.intel?.provider !== "cytr") { el.remove(); return; }
+  if (kind === "ip" && !/^\d+\.\d+\.\d+\.\d+$/.test(v)) { settle(el.querySelector("div"), "cytr.io covers IPv4 only."); return; }
+  try {
+    const d = await fetch(`https://cytr.io/v1/${kind}/${encodeURIComponent(v)}`).then((r) => r.json());
+    const verdict = d.listed ? `<span class="badge ${d.verdict === "malicious" ? "bad" : "new"}">${esc((d.verdict || "listed").toUpperCase())}</span> reputation <b>${esc(d.reputation)}</b>/100 · ${esc(d.feed_count)} feed(s)` : '<span class="badge mut">NOT LISTED</span> in any of your feeds';
+    const cls = d.classification ? `<div class="dim">${esc(d.classification.provider || "")}${d.classification.trust ? " · trust: " + esc(d.classification.trust) : ""}</div>` : "";
+    const feeds = (d.feeds || []).map((f) => `<tr><td>${esc(f.name)}</td><td>${esc(f.category)}</td><td class="num">${esc(f.confidence)}</td><td class="t">${esc((f.seen_first || "").slice(0, 10))} → ${esc((f.seen_last || "").slice(0, 10))}</td></tr>`).join("");
+    el.innerHTML = `<h3>cytr.io threat intel <span class="ctl dim">snapshot ${esc(d.snapshot || "")}</span></h3><p>${verdict}</p>${cls}` +
+      (feeds ? `<table><thead><tr><th>Feed</th><th>Category</th><th>Conf.</th><th>Seen</th></tr></thead><tbody>${feeds}</tbody></table>` : "") +
+      `<p><a href="https://cytr.io/${kind}/${encodeURIComponent(v)}" target="_blank" rel="noopener">Open in cytr.io ↗</a></p>`;
+  } catch (e) { settle(el.querySelector("div"), "cytr.io lookup failed: " + e.message); }
+}
+async function openEntity(t, v) {
+  const dr = document.getElementById("drawer"), body = document.getElementById("drawer-body");
+  dr.hidden = false;
+  body.innerHTML = `<div class="kind">${esc(t)}</div><h2>${esc(v)}</h2><div class="loading">Loading 45 days of history…</div>`;
+  try {
+    const r = await fetch("api/entity?" + new URLSearchParams({ type: t, v })).then((x) => x.json());
+    if (r.error) throw new Error(r.error);
+    const s = r.summary;
+    const key = { ip: "ip", domain: "domain", host: "host", asn: "asn", device: "device" }[t];
+    body.innerHTML = `<div class="kind">${esc(t)}</div><h2>${esc(t === "device" ? s.device_names?.[0] || v : t === "asn" ? `AS${v} ${s.org || ""}` : v)}</h2>
+      <div class="actions"><button class="ghost" data-k="${key}" data-v="${esc(v)}" id="f-in">Filter to this</button><button class="ghost" id="f-out">Exclude this</button><button class="ghost what" id="explain-btn" title="Ask your configured LLM to explain this, from the facts Netsight has">What is it?</button>${LABEL_FROM[t] ? '<button class="ghost" id="label-btn" title="Give this traffic a friendly name, e.g. Speedtest">Label this…</button>' : ""}</div>
+      <div id="label-box" class="panel" hidden></div>
+      <div id="explain" class="panel explain" hidden></div>
+      <div class="intel">${intelLinks(t, v)}</div>
+      ${intelOn() && ["ip", "domain", "host"].includes(t) ? `<div id="cytr" class="panel"><h3>Threat intel (${esc(SITE.intel.label)})</h3><div class="loading sm">Checking…</div></div>` : ""}
+      <dl>
+        ${(s.traffic_labels || []).length ? `<dt>Your label</dt><dd>${labelChips(s.traffic_labels)}</dd>` : ""}
+        <dt>First seen</dt><dd>${s.first ? when(s.first) + ` <span class="dim">(${ago(s.first)})</span>` : "never in 45 days"}</dd>
+        <dt>Last seen</dt><dd>${s.last ? when(s.last) + ` <span class="dim">(${ago(s.last)})</span>` : ""}</dd>
+        <dt>Traffic</dt><dd><span class="down">↓ ${bytes(s.down)}</span> · <span class="up">↑ ${bytes(s.up)}</span> · ${num(s.records)} flows</dd>
+        ${t !== "device" ? `<dt>Devices (${s.devices})</dt><dd class="list">${(s.macs || []).map((mac, i) => devEnt(mac, s.device_names[i])).join("")}</dd>` : `<dt>VLAN</dt><dd>${ent("vlan", s.vlan)}</dd>`}
+        ${t !== "asn" ? `<dt>Network</dt><dd>${orgEnt(s.asn, s.org)} ${s.cc ? ent("cc", s.cc) : ""}</dd>` : ""}
+        <dt>Hostnames</dt><dd class="list">${(s.names || []).map((n) => ent("host", n)).join("") || '<span class="dim">none (no DNS lookup seen)</span>'}</dd>
+        ${t !== "ip" ? `<dt>IPs</dt><dd class="list">${(s.ips || []).map((n) => ent("ip", n)).join("")}</dd>` : ""}
+        <dt>Ports</dt><dd class="list">${(s.ports || []).map((p) => ent("port", p.split("/")[1], p)).join("")}</dd>
+      </dl>
+      <div class="panel"><h3>Per day (45 days)</h3><div class="chart" id="ed"></div></div>
+      <div class="panel"><h3>When (day × hour, local)</h3><div class="chart" id="eh"></div></div>`;
+    if (["ip", "domain", "host"].includes(t)) cytrPanel(t === "ip" ? "ip" : "domain", v);
+    document.getElementById("f-in").onclick = () => { addFilter(key, "=", v); dr.hidden = true; };
+    document.getElementById("f-out").onclick = () => { addFilter(key, "!=", v); dr.hidden = true; };
+    document.getElementById("explain-btn").onclick = () => explain(t, v);
+    const lb = document.getElementById("label-btn");
+    if (lb) lb.onclick = () => {
+      const box = document.getElementById("label-box");
+      box.hidden = false;
+      labelForm(box, { label: "", match: { [LABEL_FROM[t]]: v } }, () => openEntity(t, v), (s.ports || []).map((p) => p.split("/")[1]));
+    };
+    const ed = echarts.init(document.getElementById("ed"));
+    ed.setOption({ backgroundColor: "transparent", animation: false, grid: { left: 56, right: 8, top: 10, bottom: 24 },
+      tooltip: { trigger: "axis", valueFormatter: (x) => bytes(x) }, xAxis: { type: "time", ...axisStyle() },
+      yAxis: { type: "value", ...axisStyle(), axisLabel: { color: css("--muted"), formatter: (x) => bytes(x) } },
+      series: [{ name: "down", type: "bar", stack: "a", itemStyle: { color: css("--down") }, data: r.daily.map((x) => [x.t * 1000, x.down]) },
+        { name: "up", type: "bar", stack: "a", itemStyle: { color: css("--up") }, data: r.daily.map((x) => [x.t * 1000, x.up]) }] });
+    const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const off = -new Date().getTimezoneOffset() / 60; // heat buckets are UTC; shift hours to local
+    const cells = r.heat.map((h) => [((h.hour + off) % 24 + 24) % 24, h.dow - 1, h.records]);
+    const eh = echarts.init(document.getElementById("eh"));
+    eh.setOption({ backgroundColor: "transparent", animation: false, grid: { left: 40, right: 8, top: 8, bottom: 24 },
+      tooltip: { formatter: (p) => `${days[p.value[1]]} ${p.value[0]}:00 — ${num(p.value[2])} flows` },
+      xAxis: { type: "category", data: [...Array(24).keys()], ...axisStyle() }, yAxis: { type: "category", data: days, ...axisStyle() },
+      visualMap: { show: false, min: 0, max: Math.max(1, ...cells.map((c) => c[2])), inRange: { color: [css("--sunk"), css("--accent")] } },
+      series: [{ type: "heatmap", data: cells }] });
+  } catch (e) { unload(body); body.innerHTML += err(e); }
+}
+
+// ── traffic labels ─────────────────────────────────────────────────────────────────────────
+// Entity type -> the label-rule field it pre-fills. Devices aren't labelled (they have names).
+const LABEL_FROM = { ip: "ip", domain: "domain", host: "host", asn: "asn" };
+const MATCH_FIELDS = [["host", "Hostname contains", "speedtest"], ["domain", "Domain is", "ookla.com"], ["ip", "Remote IP is", ""], ["asn", "Network (ASN) is", "46844"], ["port", "Remote port is", "8080"]];
+function matchText(m) {
+  return MATCH_FIELDS.filter(([k]) => m[k] !== undefined && m[k] !== "").map(([k, h]) => `${h.toLowerCase()} <b>${esc(k === "asn" ? "AS" + m[k] : m[k])}</b>`).join(" and ");
+}
+// Rule editor. rule = {id?, label, match}; done() runs after a save or delete.
+function labelForm(el, rule, done, ports = []) {
+  const m = rule.match || {};
+  el.innerHTML = `<h3>${rule.id ? "Edit label" : "Label this traffic"}</h3>
+    <form class="settings" autocomplete="off">
+      <label>Friendly name <input name="label" value="${esc(rule.label)}" placeholder="Speedtest" maxlength="60" required></label>
+      <p class="dim small">Traffic gets this name when <b>all</b> the filled-in fields below match. Leave a field blank to ignore it.</p>
+      ${MATCH_FIELDS.map(([k, h, ph]) => `<label>${h} <input name="${k}" value="${esc(m[k] ?? "")}" placeholder="${ph}" spellcheck="false"></label>`).join("")}
+      ${ports.length ? `<p class="dim small">Ports seen here: ${ports.slice(0, 8).map(esc).join(", ")}. Add one to label only that kind of traffic.</p>` : ""}
+      <div class="actions"><button type="submit">Save label</button>${rule.id ? '<button class="ghost" type="button" data-del>Delete</button>' : ""}<button class="ghost" type="button" data-cancel>Cancel</button></div>
+      <div class="small status"></div>
+    </form>`;
+  const f = el.querySelector("form"), status = el.querySelector(".status");
+  f.label.focus();
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const match = {};
+    MATCH_FIELDS.forEach(([k]) => { if (f[k].value.trim()) match[k] = f[k].value.trim(); });
+    try { await apiPost("labels", { id: rule.id, label: f.label.value, match }); toast(`Labelled as “${f.label.value.trim()}”`); done(); render(); }
+    catch (x) { status.innerHTML = err(x); }
+  };
+  el.querySelector("[data-cancel]").onclick = () => { if (el.id === "label-box") el.hidden = true; else done(); };
+  const del = el.querySelector("[data-del]");
+  if (del) del.onclick = async () => {
+    try { await apiPost("labels/delete", { id: rule.id }); toast(`Removed “${rule.label}”`); done(); render(); } catch (x) { status.innerHTML = err(x); }
+  };
+}
+async function openLabels() {
+  const dr = document.getElementById("drawer"), body = document.getElementById("drawer-body");
+  dr.hidden = false;
+  body.innerHTML = `<div class="kind">settings</div><h2>Traffic labels</h2><div class="loading">Loading…</div>`;
+  let rules;
+  try {
+    const r = await fetch("api/labels"), d = await r.json().catch(() => ({ error: "bad response (" + r.status + ")" }));
+    if (!r.ok) throw new Error(d.error || r.statusText);
+    rules = d.rules || [];
+  } catch (e) { unload(body); body.innerHTML += err(e); return; }
+  body.innerHTML = `<div class="kind">settings</div><h2>Traffic labels</h2>
+    <p class="dim">Friendly names for traffic, shared by everyone who uses Netsight. They show up as the <b>service</b> in “Who talks to what”, as chips in the tables, and in “What is it?” fact sheets. The first rule that matches wins. Tip: open any IP, hostname or network with <b>ⓘ</b> and use <b>Label this…</b>.</p>
+    <div class="actions"><button type="button" id="label-new">New label</button></div>
+    <div id="label-edit" class="panel" hidden></div>
+    ${rules.length ? `<table><thead><tr><th>Name</th><th>When</th><th></th></tr></thead><tbody>${rules.map((r, i) => `<tr><td>${ent("service", r.label, r.label, "lbl")}</td><td class="small">${matchText(r.match)}<div class="dim">${esc(r.by)} · ${ago(r.updated)}</div></td><td><button class="ghost" data-edit="${i}">Edit</button></td></tr>`).join("")}</tbody></table>` : '<div class="empty">No labels yet</div>'}`;
+  const box = document.getElementById("label-edit");
+  const edit = (rule) => { box.hidden = false; labelForm(box, rule, openLabels); };
+  document.getElementById("label-new").onclick = () => edit({ label: "", match: {} });
+  body.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => edit(rules[+b.dataset.edit])));
+}
+
+// ── "What is it?" + AI settings ────────────────────────────────────────────────────────────
+async function apiPost(path, body) {
+  const r = await fetch("api/" + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const out = await r.json().catch(() => ({ error: "bad response (" + r.status + ")" }));
+  if (!r.ok) throw new Error(out.error || r.statusText);
+  return out;
+}
+// Model output is untrusted text: escape everything, then allow only **bold** headings.
+const answerHtml = (text) => esc(text).replace(/\*\*([^*\n]{1,80})\*\*/g, "<b>$1</b>");
+async function explain(t, v, refresh = false) {
+  const el = document.getElementById("explain");
+  if (!el) return;
+  el.hidden = false;
+  el.innerHTML = `<h3>What is it?</h3><div class="loading">Gathering facts and asking the model… <span class="elapsed"></span><div class="dim small">A reasoning model usually takes 15–60 s.</div></div>`;
+  clearInterval(el._tick); // a second click while loading restarts the count instead of adding a timer
+  const started = Date.now(), tick = el._tick = setInterval(() => {
+    const s = el.querySelector(".elapsed");
+    if (!s || !el.isConnected) return clearInterval(tick);
+    s.textContent = Math.round((Date.now() - started) / 1000) + "s";
+  }, 1000);
+  try {
+    const d = await apiPost("explain", { type: t, v, refresh }).finally(() => clearInterval(tick));
+    if (document.getElementById("explain") !== el) return; // drawer moved on to something else
+    const facts = `<details><summary>Fact sheet sent to the model</summary><pre>${esc(JSON.stringify(d.facts, null, 1))}</pre></details>`;
+    if (!d.text) { el.innerHTML = `<h3>What is it?</h3><p>${esc(d.note)} <button class="ghost" id="explain-set">AI settings</button></p>${facts}`; document.getElementById("explain-set").onclick = openSettings; return; }
+    const meta = `${esc(d.model)}${d.remote ? ' · <span class="badge new" title="This answer came from a cloud API: the fact sheet below left your network">CLOUD</span>' : ""} · ${d.cached ? "cached " + ago(d.at) : (d.ms / 1000).toFixed(1) + "s"}`;
+    el.innerHTML = `<h3>What is it? <span class="ctl dim">${meta} <button class="ghost" id="explain-again">Regenerate</button></span></h3>
+      <div class="answer">${answerHtml(d.text)}</div>
+      <p class="dim small">AI-written from the facts below; it can be wrong. A threat-intel result in this drawer outranks it.</p>${facts}`;
+    document.getElementById("explain-again").onclick = () => explain(t, v, true);
+  } catch (e) { el.innerHTML = `<h3>What is it?</h3>` + err(e); }
+}
+const BUILTIN_PRESETS = {
+  ollama: ["Ollama", "http://HOST:11434/v1", "llama3.1:8b"],
+  llamacpp: ["llama.cpp server", "http://HOST:8080/v1", "local"],
+  openrouter: ["OpenRouter", "https://openrouter.ai/api/v1", "openai/gpt-4o-mini"],
+};
+// Site presets (site.toml [investigator] llm_presets) come first.
+const presets = () => Object.assign(Object.fromEntries((SITE.llm_presets || []).map((p, i) => [`site${i}`, [p.label, p.url, p.model]])), BUILTIN_PRESETS);
+async function openSettings() {
+  const dr = document.getElementById("drawer"), body = document.getElementById("drawer-body");
+  dr.hidden = false;
+  body.innerHTML = `<div class="kind">settings</div><h2>AI explanations</h2><div class="loading">Loading…</div>`;
+  let s;
+  try { s = (await fetch("api/settings").then((x) => x.json())).llm; } catch (e) { unload(body); body.innerHTML += err(e); return; }
+  body.innerHTML = `<div class="kind">settings</div><h2>AI explanations</h2>
+    <p class="dim">“What is it?” sends a fact sheet about one IP, domain, network or device to an OpenAI-compatible chat API and shows its plain-English explanation. Saved for <b>${esc(document.getElementById("who").textContent || "you")}</b> only.</p>
+    <p class="presets">Start from: ${Object.entries(presets()).map(([k, p]) => `<button class="ghost" type="button" data-preset="${k}">${esc(p[0])}</button>`).join("")}</p>
+    <form id="llmform" class="settings" autocomplete="off">
+      <label>Base URL <input name="base_url" value="${esc(s.base_url)}" placeholder="not set: pick a preset above" spellcheck="false"></label>
+      <label>Model <input name="model" value="${esc(s.model)}" placeholder="not set" spellcheck="false"></label>
+      <label>API key <input name="api_key" type="password" placeholder="${s.has_key ? `saved (${esc(s.key_hint)}); leave blank to keep (same server only)` : "if the server needs one (oMLX, OpenRouter)"}"></label>
+      ${s.has_key ? '<label class="check"><input type="checkbox" name="clear_key"> Remove the saved key</label>' : ""}
+      <div id="remote-note"></div>
+      <div class="actions"><button type="submit">Save</button><button class="ghost" type="button" id="llm-test">Save &amp; test</button><button class="ghost" type="button" id="llm-clear">Forget all</button></div>
+      <div id="llm-status" class="small"></div>
+    </form>
+    ${s.source === "default" ? '<p class="dim small">Currently using the deployment default (LLM_URL). Saving here overrides it for you.</p>' : ""}
+    <p class="dim small">The URL must be the API base (ending in <code>/v1</code> for Ollama and llama.cpp); the app calls <code>{base}/chat/completions</code>. Addresses inside the cluster are refused.</p>`;
+  const f = document.getElementById("llmform"), status = document.getElementById("llm-status");
+  const note = (remote) => (document.getElementById("remote-note").innerHTML = remote
+    ? '<p class="warn">This is a cloud API. Each “What is it?” sends that item\'s hostnames, IPs, device names and traffic volumes to it.</p>' : "");
+  note(s.remote);
+  body.querySelectorAll("[data-preset]").forEach((b) => (b.onclick = () => {
+    const p = presets()[b.dataset.preset];
+    f.base_url.value = p[1]; f.model.value = p[2];
+    if (p[1].includes("HOST")) { f.base_url.focus(); f.base_url.setSelectionRange(p[1].indexOf("HOST"), p[1].indexOf("HOST") + 4); }
+  }));
+  const save = async () => {
+    const r = await apiPost("settings", { base_url: f.base_url.value, model: f.model.value, api_key: f.api_key.value, clear_key: !!f.clear_key?.checked });
+    f.api_key.value = "";
+    f.api_key.placeholder = r.llm.has_key ? `saved (${r.llm.key_hint}); leave blank to keep (same server only)` : "if the server needs one (oMLX, OpenRouter)";
+    note(r.llm.remote);
+    return r;
+  };
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    try { await save(); status.innerHTML = '<span class="ok">Saved.</span>'; } catch (x) { status.innerHTML = err(x); }
+  };
+  document.getElementById("llm-test").onclick = async () => {
+    status.textContent = "Saving and sending a test prompt…";
+    try { await save(); const t = await apiPost("settings/test", {}); status.innerHTML = `<span class="ok">Works.</span> ${esc(t.model)} answered “${esc(t.reply)}” in ${(t.ms / 1000).toFixed(1)}s.`; }
+    catch (x) { status.innerHTML = err(x); }
+  };
+  document.getElementById("llm-clear").onclick = async () => {
+    try { await apiPost("settings", { base_url: "" }); openSettings(); toast("LLM settings removed"); } catch (x) { status.innerHTML = err(x); }
+  };
+}
+
+// ── shell ──────────────────────────────────────────────────────────────────────────────────
+function toast(msg) { const t = document.getElementById("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), 3500); }
+const VIEWS = { overview: viewOverview, connections: viewConnections, remotes: (m) => viewRemotes(m), devices: (m) => viewRemotes(m, "device"), dns: viewDNS, alerts: viewAlerts, hunt: viewHunt };
+let renderSeq = 0;
+async function render() {
+  const seq = ++renderSeq;
+  renderChips();
+  document.querySelectorAll("#range button").forEach((b) => b.classList.toggle("on", b.dataset.r === S.r));
+  document.querySelectorAll("#scope button").forEach((b) => b.classList.toggle("on", b.dataset.s === S.scope));
+  document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.t === S.tab));
+  const [from, to] = timeRange();
+  const local = (s) => { const d = new Date(s * 1000); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
+  document.getElementById("from").value = local(from); document.getElementById("to").value = local(Math.min(to, Date.now() / 1000));
+  disposeCharts();
+  const m = main();
+  m.innerHTML = '<div class="loading">Loading…</div>';
+  try { await (VIEWS[S.tab] || viewOverview)(m); } catch (e) { if (seq === renderSeq) m.innerHTML = err(e); }
+}
+
+document.addEventListener("click", (e) => {
+  const en = e.target.closest(".ent");
+  if (en) { e.preventDefault(); return addFilter(en.dataset.k, e.altKey ? "!=" : "=", en.dataset.v); }
+  const inf = e.target.closest(".info");
+  if (inf) return openEntity(inf.dataset.t, inf.dataset.v);
+  const rm = e.target.closest("[data-rm]");
+  if (rm) return removeFilter(rm.dataset.rm);
+  const r = e.target.closest("#range button");
+  if (r) { S.r = r.dataset.r; writeState(); return render(); }
+  const sc = e.target.closest("#scope button");
+  if (sc) { S.scope = sc.dataset.s; writeState(); return render(); }
+  const tb = e.target.closest("#tabs button");
+  if (tb) { S.tab = tb.dataset.t; writeState(); return render(); }
+});
+document.getElementById("ai-settings").onclick = openSettings;
+document.getElementById("labels-btn").onclick = openLabels;
+document.getElementById("drawer-close").onclick =() => (document.getElementById("drawer").hidden = true);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") document.getElementById("drawer").hidden = true; });
+document.getElementById("clear").onclick = () => { S.f = []; writeState(); render(); };
+["from", "to"].forEach((id) => document.getElementById(id).addEventListener("change", () => {
+  const f = Date.parse(document.getElementById("from").value) / 1000, t = Date.parse(document.getElementById("to").value) / 1000;
+  if (f && t && t > f) { S.r = null; S.from = Math.floor(f); S.to = Math.floor(t); writeState(); render(); }
+}));
+document.getElementById("addform").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const k = document.getElementById("fkey").value, op = document.getElementById("fop").value, v = document.getElementById("fval").value.trim();
+  if (v) { document.getElementById("fval").value = ""; addFilter(k, op, v.split(" — ")[0]); }
+});
+let suggT;
+document.getElementById("fval").addEventListener("input", (e) => {
+  clearTimeout(suggT);
+  suggT = setTimeout(async () => {
+    try {
+      const r = await fetch("api/suggest?" + new URLSearchParams({ key: document.getElementById("fkey").value, q: e.target.value })).then((x) => x.json());
+      document.getElementById("fsugg").innerHTML = (r.values || []).map((v) => `<option value="${esc(v.value)}${v.label && v.label !== v.value ? " — " + esc(v.label) : ""}"></option>`).join("");
+    } catch (_) { /* suggestions are best-effort */ }
+  }, 200);
+});
+window.addEventListener("popstate", () => { S = readState(); render(); });
+fetch("api").then((r) => r.json()).then((u) => {
+  if (u.user) document.getElementById("who").textContent = u.user;
+  SITE = u.site || {};
+  // A deep link may have opened the drawer before SITE arrived; redraw it so site links (Grafana) appear.
+  if ((SITE.grafana_url || intelOn()) && !document.getElementById("drawer").hidden) render();
+}).catch(() => {});
+writeState(false);
+render();

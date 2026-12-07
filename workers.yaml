@@ -1,0 +1,208 @@
+# Ingest workers. Registry-free: stock python:3.12-slim with the code mounted from ConfigMaps.
+
+# DNS + IP->MAC: every [[ingest]] source in site.toml (Loki streams, tailed log files, snapshot files)
+# -> ClickHouse dns_raw / hostmap_raw. File sources need the file mounted (patch this Deployment).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingest
+  namespace: netsight
+  annotations: {argocd.argoproj.io/sync-wave: "3"}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: ingest}}
+  template:
+    metadata:
+      labels: {app: ingest}
+    spec:
+      automountServiceAccountToken: false   # never talks to the k8s API
+      securityContext:                      # stateless: runs as nobody
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: ingest
+          image: python:3.12.16-slim
+          command: [python3, -u, /app/ingest.py]
+          envFrom: [{configMapRef: {name: netsight-site}}]   # NETSIGHT_INGEST (site.toml [[ingest]])
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: CH_USER, value: writer}
+            - {name: CH_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-clickhouse-auth, key: writer}}}
+            - {name: BACKFILL_HOURS, value: "336"}
+            # Short lag so DNS answers reach the answer dictionaries before flow2ch inserts
+            # the matching flows (flow2ch holds flows ~150s).
+            - {name: LAG_SECONDS, value: "20"}
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: netsight-code}
+---
+# Flows: the router's NetFlow/IPFIX/sFlow export -> goflow2 (UDP 2055 on the node's IP, hostPort) -> ClickHouse.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flows
+  namespace: netsight
+  annotations: {argocd.argoproj.io/sync-wave: "3"}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}   # hostPort: old and new pod can't overlap
+  selector: {matchLabels: {app: flows}}
+  template:
+    metadata:
+      labels: {app: flows}
+    spec:
+      automountServiceAccountToken: false   # never talks to the k8s API
+      # Runs as nobody: the emptyDir is world-writable and UDP 2055 / TCP 8080 are > 1024.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        # goflow2 v2.2.7 release binary, pinned by sha256.
+        - name: fetch-goflow2
+          image: python:3.12.16-slim
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          command:
+            - python3
+            - -c
+            - |
+              import hashlib, os, urllib.request
+              url = "https://github.com/netsampler/goflow2/releases/download/v2.2.7/goflow2-2.2.7-linux-amd64"
+              want = "63d3bb6c4e458f56ae3268eac74979da1fee0cea5342362295e7d587784af14b"
+              data = urllib.request.urlopen(url, timeout=120).read()
+              got = hashlib.sha256(data).hexdigest()
+              assert got == want, f"goflow2 sha256 mismatch: {got}"
+              open("/opt/gf/goflow2", "wb").write(data)
+              os.chmod("/opt/gf/goflow2", 0o755)
+              print("goflow2 ok")
+          volumeMounts:
+            - {name: bin, mountPath: /opt/gf}
+      containers:
+        - name: flows
+          image: python:3.12.16-slim
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          command:
+            - sh
+            - -c
+            - /opt/gf/goflow2 -listen "netflow://:2055" -format json -transport file | python3 -u /app/flow2ch.py
+          env:
+            - {name: CH_USER, value: writer}
+            - {name: CH_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-clickhouse-auth, key: writer}}}
+          ports:
+            - {name: ipfix, containerPort: 2055, hostPort: 2055, protocol: UDP}
+            - {name: metrics, containerPort: 8080, protocol: TCP}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 768Mi}
+          volumeMounts:
+            - {name: bin, mountPath: /opt/gf}
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: bin
+          emptyDir: {}
+        - name: code
+          configMap: {name: netsight-code}
+---
+# GeoIP/ASN: daily iptoasn.com refresh into the asn_dict dictionary.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: netsight-asn
+  namespace: netsight
+  annotations: {argocd.argoproj.io/sync-wave: "3"}
+spec:
+  schedule: "17 4 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false   # never talks to the k8s API
+          securityContext:                      # stateless: runs as nobody
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: asn
+              image: python:3.12.16-slim
+              command: [python3, -u, /app/asn_load.py]
+              env:
+                - {name: CH_USER, value: writer}
+                - {name: CH_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-clickhouse-auth, key: writer}}}
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {memory: 1536Mi}
+              volumeMounts:
+                - {name: code, mountPath: /app}
+          volumes:
+            - name: code
+              configMap: {name: netsight-code}
+---
+# Threat intel: check new remote IPs / DNS names against site.toml [intel] (cytr.io API, blocklists, or
+# none = exits at once), cache verdicts in netsight.intel (Investigator badges + "intel" hunt, RITA feed).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: intel-sync
+  namespace: netsight
+  annotations: {argocd.argoproj.io/sync-wave: "3"}
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 840
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false   # never talks to the k8s API
+          securityContext:                      # stateless: runs as nobody
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: intel
+              image: python:3.12.16-slim
+              command: [python3, -u, /app/intel_sync.py]
+              env:
+                - {name: CH_USER, value: writer}
+                - {name: CH_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-clickhouse-auth, key: writer}}}
+              envFrom: [{configMapRef: {name: netsight-site}}]   # NETSIGHT_INTEL, NETSIGHT_LOCAL_DOMAINS
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 20m, memory: 64Mi}
+                limits: {memory: 384Mi}
+              volumeMounts:
+                - {name: code, mountPath: /app}
+          volumes:
+            - name: code
+              configMap: {name: netsight-code}

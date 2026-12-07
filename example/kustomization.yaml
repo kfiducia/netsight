@@ -1,0 +1,26 @@
+# Example overlay: the smallest deployable Netsight. Copy this directory into your own GitOps repo, then:
+#   <netsight>/scripts/vendor-base.sh .                     # copies the netsight base into ./base
+#   python3 <netsight>/scripts/render_site.py site.toml     # writes site.sql + site.env from site.toml
+#   kubectl kustomize .                                     # or let Argo CD / Flux apply it
+# Instead of vendoring, `resources` can point straight at a tagged release:
+#   - https://github.com/<owner>/netsight?ref=<tag>
+# Before the first deploy, create the Secret netsight-clickhouse-auth (README: "ClickHouse passwords").
+# Storage uses the cluster's default StorageClass; patch the PVCs here to bind specific volumes.
+# site.toml's example sources read /logs/pihole/*: mount your Pi-hole's log directory into the ingest
+# Deployment, e.g. (uncomment and adjust):
+# patches:
+#   - target: {kind: Deployment, name: ingest}
+#     patch: |-
+#       - {op: add, path: /spec/template/spec/volumes/-, value: {name: pihole, hostPath: {path: /var/log/pihole}}}
+#       - {op: add, path: /spec/template/spec/containers/0/volumeMounts/-, value: {name: pihole, mountPath: /logs/pihole, readOnly: true}}
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: netsight
+resources:
+  - base
+configMapGenerator:
+  - name: netsight-schema   # site.sql runs before the base's schema.sql
+    behavior: merge
+    files: [site.sql]
+  - name: netsight-site     # settings for the workers and the Investigator (envFrom)
+    envs: [site.env]

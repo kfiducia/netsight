@@ -1,0 +1,114 @@
+# Netsight site config: a template for a new network. Copy this example/ directory into your own repo
+# (it is your overlay), edit this file, then run
+#   python3 <netsight>/scripts/render_site.py site.toml
+# which writes site.sql (seed data + small ClickHouse functions) and site.env (settings for the
+# workers and the Investigator) next to it. Commit all three; the overlay ships them as ConfigMaps.
+
+# One entry per local network. `ipv4` decides which traffic is "local" vs "internet" and which VLAN a
+# device is on. Optional `ipv6_prefix_id`: the 2-hex-digit subnet ID your router puts after a delegated
+# /56 (pfSense "IPv6 Prefix ID"); Netsight learns the /56 itself, so prefix changes from the ISP are fine.
+# Optional `router`: the router's address on this network (default: the first host, e.g. .1).
+# A single-address entry (a /32, e.g. a DNS blocker's VIP) is classified but hidden from the dashboards'
+# VLAN picker.
+networks = [
+    { name = "LAN",   vlan = 0,  ipv4 = "192.168.1.0/24", ipv6_prefix_id = "00" },
+    { name = "IoT",   vlan = 20, ipv4 = "192.168.20.0/24", ipv6_prefix_id = "14" },
+    { name = "Guest", vlan = 30, ipv4 = "192.168.30.0/24", router = "192.168.30.254" },
+]
+
+[site]
+# What internal traffic to/from the router's own addresses is labelled as.
+router_name = "router"
+# Your LAN DNS suffixes. Stripped from device names ("nas.home.example.com" -> "nas") and never sent
+# to threat-intel lookups. .local/.lan/.home/.internal/.arpa are always skipped.
+local_domains = ["home.example.com"]
+# Where the Investigator and Grafana are reachable (used for cross-links). Leave grafana_url empty
+# to hide the "Device dashboard" link.
+investigator_url = "https://netsight.example.com"
+grafana_url = ""
+
+[dns]
+# Answers your DNS blocker returns for a blocked name (Pi-hole/AdGuard often answer 0.0.0.0;
+# pfBlockerNG answers its DNSBL VIP). A lookup with any of these in its answers counts as blocked.
+sinkhole_answers = ["0.0.0.0", "::"]
+
+# Hand-set names for devices that never announce one (static IPs, infrastructure). MAC = name.
+[devices]
+# "aa:bb:cc:dd:ee:ff" = "nas"
+
+[investigator]
+# A user-entered LLM URL may never resolve into these. Put your Kubernetes pod and service CIDRs here
+# (k3s defaults shown) so the settings box can't be used to reach ClickHouse and friends.
+llm_blocked_nets = ["10.42.0.0/16", "10.43.0.0/16"]
+# Extra one-click presets in the Investigator's AI settings (Ollama, llama.cpp and OpenRouter are built in).
+llm_presets = []
+
+# Threat intel: which remote IPs and DNS names your devices touched are on a threat list. Results show
+# as badges in the Investigator, its "intel" hunt, and RITA's threat-intel score. Checked every 15 min.
+#   none   off (default). Nothing about your traffic leaves the network for this.
+#   lists  plain-text blocklists you choose (one IP/CIDR/domain per line; hosts-file and adblock
+#          "||name^" lines work too). Downloaded and matched locally: nothing is sent anywhere.
+#   cytr   the public cytr.io API. Sends each new public IPv4 and DNS name to cytr.io, and the
+#          Investigator's drawer looks up what you open there, straight from your browser.
+[intel]
+provider = "lists"
+# dns_sensors = ["pihole"]    # only check names from these [[ingest]] sources (default: all)
+
+[[intel.lists]]
+name = "firehol_level1"
+url = "https://iplists.firehol.org/files/firehol_level1.netset"
+verdict = "malicious"         # or "suspicious"
+
+[[intel.lists]]
+name = "urlhaus"
+url = "https://urlhaus.abuse.ch/downloads/hostfile/"
+
+# Grafana flow-map colours per network name (optional; default: a fixed cycle over `networks`).
+# [dashboards]
+# vlan_colors = { LAN = "#4c8dff", IoT = "#3fbf7f", Guest = "#e5604f" }
+
+# Where DNS lookups and IP -> MAC data come from (ingest.py). One [[ingest]] table per source.
+#   source:  loki (read a Loki stream) | file (tail a log; follows rotation) | snapshot (re-read a file)
+#            | adguard_api / pihole_api (poll the blocker's HTTP API: nothing to mount; see the end)
+#   parser:  zeek_dns, net_hostmap, adguard, pihole (= dnsmasq), dnsmasq_leases (API sources need none)
+# Lookups from IP-only sources (AdGuard, Pi-hole) get their device's MAC from the DHCP leases below,
+# so add a leases snapshot if your blocker is also your DHCP server. Blocked lookups from AdGuard and
+# Pi-hole are recorded with the answer 0.0.0.0 (see dns.sinkhole_answers above).
+[[ingest]]
+name = "pihole"
+source = "file"
+parser = "pihole"
+path = "/logs/pihole/pihole.log"   # mount it into the ingest pod (hostPath, NFS, ...)
+tz = "America/New_York"            # the log's timestamps have no zone; default UTC
+
+[[ingest]]
+name = "pihole_leases"
+source = "snapshot"
+parser = "dnsmasq_leases"
+path = "/logs/pihole/dhcp.leases"
+interval = 300
+
+# AdGuard Home instead:
+# [[ingest]]
+# name = "adguard"
+# source = "file"
+# parser = "adguard"
+# path = "/logs/adguard/data/querylog.json"
+
+# Or poll the blocker's HTTP API instead of mounting its log (one of these per blocker, in place of its
+# file source above; keep the name if you switch, since the resume cursor is per name). password_env is
+# the NAME of an environment variable on the ingest pod, filled from a Secret (README "DNS sources");
+# never put the password itself here: this file is committed.
+# [[ingest]]
+# name = "adguard"
+# source = "adguard_api"                 # GET /control/querylog, HTTP basic auth
+# url = "http://adguard.example.lan:3000"
+# username = "netsight"
+# password_env = "ADGUARD_PASSWORD"
+# interval = 30                          # seconds between polls (default 30)
+#
+# [[ingest]]
+# name = "pihole"
+# source = "pihole_api"                  # Pi-hole v6 only: GET /api/queries, session login
+# url = "http://pihole.example.lan"      # https with Pi-hole's self-signed cert needs verify_tls = false
+# password_env = "PIHOLE_PASSWORD"       # with 2FA on, use a Pi-hole app password

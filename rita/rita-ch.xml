@@ -1,0 +1,24 @@
+<!-- RITA's own ClickHouse (24.1.6, the version RITA v5.1.2 pins). RITA's deployment/config.xml
+     profile settings + small caches and bounded system logs for a home node. -->
+<clickhouse>
+    <logger><level>warning</level><console>1</console></logger>
+    <mark_cache_size>268435456</mark_cache_size>
+    <uncompressed_cache_size>0</uncompressed_cache_size>
+    <query_log><database>system</database><table>query_log</table><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></query_log>
+    <trace_log remove="1"/>
+    <metric_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <text_log remove="1"/>
+    <part_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <query_views_log remove="1"/>
+    <query_thread_log remove="1"/>
+    <session_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+    <profiles>
+        <default>
+            <mutations_sync>1</mutations_sync>
+            <optimize_aggregation_in_order>1</optimize_aggregation_in_order>
+        </default>
+    </profiles>
+</clickhouse>

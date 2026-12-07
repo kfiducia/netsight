@@ -1,0 +1,173 @@
+# RITA (Active Countermeasures) threat hunting: beacons, long connections, strobes, DNS tunnelling,
+# threat-intel hits. Fed hourly with Zeek-format logs generated from Netsight (rita/rita_feed.py), so
+# it covers every VLAN without a mirror port. Results show in the Investigator's "rita" hunt.
+#
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rita-clickhouse-data
+  namespace: netsight
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 30Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rita-clickhouse
+  namespace: netsight
+spec:
+  selector: {app: rita-clickhouse}
+  ports:
+    - {name: http, port: 8123}
+    - {name: native, port: 9000}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rita-clickhouse
+  namespace: netsight
+  annotations: {argocd.argoproj.io/sync-wave: "1"}
+spec:
+  serviceName: rita-clickhouse
+  replicas: 1
+  selector: {matchLabels: {app: rita-clickhouse}}
+  template:
+    metadata:
+      labels: {app: rita-clickhouse}
+    spec:
+      automountServiceAccountToken: false   # never talks to the k8s API
+      # As clickhouse.yaml: run as the image's clickhouse user (the data directory must be 101:101).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: clickhouse
+          image: clickhouse/clickhouse-server:24.1.6
+          # As clickhouse.yaml: an empty password would leave that user open, so refuse to start.
+          command:
+            - sh
+            - -c
+            - |
+              for v in NETSIGHT_CH_RITA_PASSWORD NETSIGHT_CH_INVESTIGATOR_PASSWORD; do
+                eval "val=\${$v:-}"; [ -n "$val" ] || { echo "$v is empty in Secret netsight-clickhouse-auth: refusing to start"; exit 1; }
+              done
+              exec /entrypoint.sh
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: CLICKHOUSE_SKIP_USER_SETUP, value: "1"}
+            - {name: TZ, value: UTC}
+            # rita-users.xml reads these with from_env.
+            - {name: NETSIGHT_CH_RITA_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-clickhouse-auth, key: rita}}}
+            - {name: NETSIGHT_CH_INVESTIGATOR_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-clickhouse-auth, key: investigator}}}
+          ports: [{containerPort: 8123}, {containerPort: 9000}]
+          readinessProbe:
+            exec: {command: [clickhouse-client, --query, "SELECT 1"]}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 100m, memory: 512Mi}
+            limits: {memory: 2Gi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/clickhouse}
+            - {name: cfg, mountPath: /etc/clickhouse-server/config.d/rita.xml, subPath: rita-ch.xml}
+            - {name: cfg, mountPath: /etc/clickhouse-server/users.d/netsight.xml, subPath: rita-users.xml}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: rita-clickhouse-data}
+        - name: cfg
+          configMap: {name: netsight-rita}
+---
+# RITA's ClickHouse: password users only from outside the pod (rita-users.xml); only netsight pods may reach it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rita-clickhouse-ingress
+  namespace: netsight
+spec:
+  podSelector: {matchLabels: {app: rita-clickhouse}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {}}]
+      ports: [{port: 8123, protocol: TCP}, {port: 9000, protocol: TCP}]
+---
+# Hourly: export the last complete hour as Zeek JSON, then `rita import --rolling` it.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rita-hourly
+  namespace: netsight
+  annotations: {argocd.argoproj.io/sync-wave: "3"}
+spec:
+  schedule: "15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 3000
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false   # never talks to the k8s API
+          # Runs as nobody: both steps only use emptyDirs (world-writable) and the network.
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile: {type: RuntimeDefault}
+          initContainers:
+            - name: export
+              image: python:3.12.16-slim
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: {drop: [ALL]}
+              # Also renders RITA's config: the ISP's IPv6 /56 changes, so it comes from vlan_dict, not the repo.
+              env:   # reads netsight's ClickHouse; writer, because an hour's export can take longer than readers may run
+                - {name: CH_USER, value: writer}
+                - {name: CH_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-clickhouse-auth, key: writer}}}
+              command: [sh, -c, 'python3 -u /app/rita_feed.py --out /logs/current --hours "${HOURS:-1}" --intel-out /feeds/netsight-cytr.txt --config-template /app/config.hjson.tmpl --config-out /conf/config.hjson']
+              volumeMounts:
+                - {name: logs, mountPath: /logs}
+                - {name: feeds, mountPath: /feeds}
+                - {name: conf, mountPath: /conf}
+                - {name: rita, mountPath: /app/rita_feed.py, subPath: rita_feed.py}
+                - {name: rita, mountPath: /app/config.hjson.tmpl, subPath: config.hjson}
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {memory: 512Mi}
+          containers:
+            - name: rita
+              image: ghcr.io/activecm/rita:v5.1.2
+              args: [import, --database, home, --logs, /logs/current, --rolling]
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: {drop: [ALL]}
+              env:
+                - {name: DB_ADDRESS, value: "rita-clickhouse:9000"}
+                - {name: CLICKHOUSE_USERNAME, value: rita}
+                - {name: CLICKHOUSE_PASSWORD, valueFrom: {secretKeyRef: {name: netsight-clickhouse-auth, key: rita}}}
+                - {name: LOGGING_ENABLED, value: "false"}
+                - {name: LOG_LEVEL, value: "1"}
+                - {name: CONFIG_DIR, value: /etc/rita}
+                - {name: TERM, value: xterm-256color}
+              volumeMounts:
+                - {name: logs, mountPath: /logs}
+                - {name: conf, mountPath: /config.hjson, subPath: config.hjson}   # rendered by the export step
+                - {name: rita, mountPath: /.env, subPath: rita.env}   # RITA exits without ./.env
+                - {name: rita, mountPath: /etc/rita/http_extensions_list.csv, subPath: http_extensions_list.csv}
+                - {name: feeds, mountPath: /etc/rita/threat_intel_feeds}
+              resources:
+                requests: {cpu: 200m, memory: 256Mi}
+                limits: {memory: 2Gi}
+          volumes:
+            - {name: logs, emptyDir: {}}
+            - {name: feeds, emptyDir: {}}
+            - {name: conf, emptyDir: {}}
+            - name: rita
+              configMap: {name: netsight-rita}

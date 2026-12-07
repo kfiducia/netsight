@@ -1,0 +1,67 @@
+"""Daily ASN/country refresh: iptoasn.com ip2asn-combined -> netsight.asn_prefix (via stage + EXCHANGE).
+
+iptoasn publishes start/end ranges; ClickHouse's ip_trie dictionary wants CIDRs, so each range is
+summarized into its covering CIDR set. Unrouted ranges (AS0) are skipped.
+
+stdlib only (runs on stock python:3.12-slim).
+"""
+import gzip
+import io
+import ipaddress
+import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+CH = os.environ.get("CH_URL", "http://clickhouse.netsight.svc.cluster.local:8123")
+import chauth  # noqa: E402  (CH_USER/CH_PASSWORD on every ClickHouse request)
+chauth.install(CH)
+SRC = os.environ.get("ASN_URL", "https://iptoasn.com/data/ip2asn-combined.tsv.gz")
+MIN_PREFIXES = int(os.environ.get("MIN_PREFIXES", "200000"))  # sanity floor before swapping in
+
+
+def log(*a):
+    print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), *a, file=sys.stderr, flush=True)
+
+
+def ch(sql, data=None):
+    url = f"{CH}/?" + urllib.parse.urlencode({"query": sql})
+    req = urllib.request.Request(url, data=data, method="POST")
+    with urllib.request.urlopen(req, timeout=600) as r:
+        return r.read().decode()
+
+
+def main():
+    log(f"downloading {SRC}")
+    # iptoasn's CDN 403s the default Python-urllib User-Agent.
+    req = urllib.request.Request(SRC, headers={"User-Agent": "netsight-asn/1.0 (+homelab daily refresh)"})
+    raw = urllib.request.urlopen(req, timeout=300).read()
+    rows = []
+    with gzip.open(io.BytesIO(raw), "rt", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 5 or parts[2] == "0":
+                continue
+            start, end, asn, cc, name = parts[:5]
+            try:
+                nets = ipaddress.summarize_address_range(ipaddress.ip_address(start), ipaddress.ip_address(end))
+            except ValueError:
+                continue
+            for n in nets:
+                rows.append({"prefix": str(n), "asn": int(asn), "country": cc, "as_name": name[:120]})
+    log(f"{len(rows)} prefixes")
+    if len(rows) < MIN_PREFIXES:
+        raise SystemExit(f"only {len(rows)} prefixes (< {MIN_PREFIXES}); refusing to swap in")
+    ch("TRUNCATE TABLE netsight.asn_prefix_stage")
+    for i in range(0, len(rows), 100000):
+        chunk = "\n".join(json.dumps(r, separators=(",", ":")) for r in rows[i:i + 100000]).encode()
+        ch("INSERT INTO netsight.asn_prefix_stage FORMAT JSONEachRow", data=chunk)
+    ch("EXCHANGE TABLES netsight.asn_prefix AND netsight.asn_prefix_stage")
+    ch("SYSTEM RELOAD DICTIONARY netsight.asn_dict")
+    log("asn_prefix swapped in and dictionary reloaded")
+
+
+if __name__ == "__main__":
+    main()
