@@ -47,6 +47,8 @@ STATIC_DIR = os.environ.get("STATIC_DIR", "/app/static")
 # Third-party files served at /vendor/ (ECharts, fonts; their own ConfigMap). Default: STATIC_DIR/vendor.
 VENDOR_DIR = os.environ.get("VENDOR_DIR") or os.path.join(STATIC_DIR, "vendor")
 PORT = int(os.environ.get("PORT", "8080"))
+# Address to listen on. Default: every interface (in a pod, the NetworkPolicy decides who gets in).
+LISTEN_HOST = os.environ.get("LISTEN_HOST", "")
 REQUIRE_USER = os.environ.get("REQUIRE_USER", "1") == "1"
 # Who the user is comes from a header the auth proxy sets. Anyone who can reach this port directly can
 # set it too, so: only the proxy may reach the pod (NetworkPolicy, enforced by the CNI), and optionally
@@ -1524,7 +1526,7 @@ def main():
     elif not AUTH_PROXY_SECRET:
         log(f"NOTE: trusting {AUTH_USER_HEADER} from anyone who can reach :{PORT}. Make sure only your auth proxy can"
             " (an enforced NetworkPolicy), or set AUTH_PROXY_SECRET and have the proxy send X-Netsight-Proxy-Secret.")
-    ThreadingHTTPServer(("", PORT), Handler).serve_forever()
+    ThreadingHTTPServer((LISTEN_HOST, PORT), Handler).serve_forever()
 
 
 if __name__ == "__main__":

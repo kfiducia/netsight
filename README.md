@@ -9,7 +9,7 @@ It runs on Kubernetes (built on k3s) as a Kustomize **base**: this repo. Each in
 The screenshots show a made-up home network (`scripts/demo_data.py`; see [Trying it with demo data](#trying-it-with-demo-data)).
 
 **Overview:** traffic over the last 24 hours (download up, upload down; the orange block at 3 a.m. is
-the NAS's offsite backup), and which network and device talks to what. Click anything to filter by it.
+the NAS's offsite backup, in the time zone the demo data was made in), and which network and device talks to what. Click anything to filter by it.
 
 ![Investigator overview: totals, traffic over time, and a VLAN → device → service flow diagram](docs/screenshots/overview.png)
 
@@ -106,24 +106,6 @@ Development: `python3 -m unittest discover -s tests`. `tests/test_site.py` check
 renders and builds; set `NETSIGHT_SITE=<overlay>/site.toml` to also check that none of a real site's
 values have been written into the base.
 
-### Trying it with demo data
-
-`scripts/demo_data.py` fills a scratch ClickHouse with two days of a made-up network (12 devices, three
-VLANs), through the same tables and views real data goes through. Every device and name is invented;
-the one "malicious" host is in the documentation range `203.0.113.0/24`.
-
-```sh
-docker run -d --name netsight-demo -p 8123:8123 -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:26.8.36.3
-docker cp example/site.sql netsight-demo:/tmp/ && docker cp schema.sql netsight-demo:/tmp/
-docker exec netsight-demo clickhouse-client --multiquery --queries-file /tmp/site.sql /tmp/schema.sql
-CH_URL=http://localhost:8123 python3 scripts/demo_data.py
-CH_URL=http://localhost:8123 CH_USER=default STATIC_DIR=investigator REQUIRE_USER=0 \
-  SETTINGS_FILE=/tmp/ns-settings.json LABELS_FILE=/tmp/ns-labels.json python3 investigator/server.py
-# then open http://localhost:8080
-```
-
-`REQUIRE_USER=0` turns off the sign-in check: only for a local try-out, never behind a real address.
-
 **DNS sources** are `[[ingest]]` tables in `site.toml` (see `example/site.toml`): Zeek via Loki, the
 query log of AdGuard Home or Pi-hole/dnsmasq tailed from a file or polled from their HTTP API, plus a DHCP leases file so lookups
 can be tied to a device's MAC. To try a log locally against a ClickHouse you can reach:
@@ -194,6 +176,30 @@ A new log format is one parser class in `dns_parsers.py` (`feed(line)` returns r
   Investigator's drawer also looks up what you open there, from your browser.
 - Switching a provider off keeps already-flagged badges until their rows expire (30 days); run
   `TRUNCATE TABLE netsight.intel` to clear them sooner.
+
+## Trying it with demo data
+
+`scripts/demo_data.py` fills a scratch ClickHouse with two days of a made-up network (12 devices, three
+VLANs), through the same tables and views real data goes through, and writes the four traffic labels
+seen in the screenshots. Every device and name is invented; the one "malicious" host is in the
+documentation range `203.0.113.0/24`. Run it once per fresh container (a second run doubles the flows).
+
+```sh
+docker run -d --name netsight-demo -p 127.0.0.1:8123:8123 -e CLICKHOUSE_SKIP_USER_SETUP=1 \
+  clickhouse/clickhouse-server:26.8.36.3
+docker cp example/site.sql netsight-demo:/tmp/ && docker cp schema.sql netsight-demo:/tmp/
+docker exec netsight-demo clickhouse-client --multiquery --queries-file /tmp/site.sql /tmp/schema.sql
+export CH_URL=http://localhost:8123 LABELS_FILE=/tmp/ns-labels.json
+python3 scripts/demo_data.py
+CH_USER=default STATIC_DIR=investigator REQUIRE_USER=0 LISTEN_HOST=127.0.0.1 SETTINGS_FILE=/tmp/ns-settings.json \
+  NETSIGHT_INTEL='{"provider":"lists"}' python3 investigator/server.py
+# then open http://localhost:8080
+```
+
+Both listen on this machine only (`127.0.0.1`), which matters: the container's `default` user has no
+password, and `REQUIRE_USER=0` turns off the Investigator's sign-in check. Never run it that way where
+anyone else can reach it. `NETSIGHT_INTEL` turns on the `intel` hunt; with `lists` nothing is looked
+up outside your machine. The Alerts tab stays empty (it reads Loki).
 
 ## Security
 

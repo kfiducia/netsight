@@ -1,22 +1,21 @@
 """Fill a scratch ClickHouse with two days of a made-up home network, for trying Netsight out and for the
-README's screenshots. Every device, name and address here is invented (remote services use their real
-networks' public addresses; the one "malicious" host is in the documentation range 203.0.113.0/24).
+README's screenshots. Every device and name here is invented. Remote services are placed in their real
+operators' address blocks (not necessarily what their names resolve to today); the one "malicious"
+host is in the documentation range 203.0.113.0/24, listed by a made-up "demo" feed.
 
 The data goes in the way real data does: hostmap and DNS rows first, then flow records into flows_in,
-so the schema's materialized views and dictionaries do the rest.
+so the schema's materialized views and dictionaries do the rest. With LABELS_FILE set, it also writes
+the screenshots' traffic labels there (if the file doesn't exist yet) for the Investigator to read.
 
-    docker run -d --name netsight-demo -p 8123:8123 -e CLICKHOUSE_SKIP_USER_SETUP=1 \
-        clickhouse/clickhouse-server:26.8.36.3
-    docker cp example/site.sql netsight-demo:/tmp/ && docker cp schema.sql netsight-demo:/tmp/
-    docker exec netsight-demo clickhouse-client --multiquery --queries-file /tmp/site.sql /tmp/schema.sql
-    CH_URL=http://localhost:8123 python3 scripts/demo_data.py
-
-Never point it at a real install: it writes into the netsight tables.
+Steps: README, "Trying it with demo data". Run it once per fresh container: a second run adds the
+flows again. Never point it at a real install: it writes into the netsight tables.
 """
 import json
 import os
 import random
 import time
+import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -45,7 +44,7 @@ ROUTER = {"192.168.1": "192.168.1.1", "192.168.20": "192.168.20.1", "192.168.30"
 # key -> (DNS name, IPv4, prefix, ASN, AS name, country)
 REMOTES = {
     "youtube":  ("rr3---sn-a5mekn6s.googlevideo.com", "142.250.72.14", "142.250.0.0/15", 15169, "Google LLC", "US"),
-    "google":   ("www.google.com", "142.251.32.4", "142.250.0.0/15", 15169, "Google LLC", "US"),
+    "google":   ("www.google.com", "142.251.32.4", "", 15169, "Google LLC", "US"),
     "netflix":  ("ipv4-c012-ord001-ix.1.oca.nflxvideo.net", "198.38.108.12", "198.38.96.0/19", 2906,
                  "Netflix Streaming Services Inc.", "US"),
     "icloud":   ("p123-caldav.icloud.com", "17.248.160.5", "17.0.0.0/8", 714, "Apple Inc.", "US"),
@@ -62,7 +61,7 @@ REMOTES = {
     "vacuum":   ("mqtt-eu-3.roborock.com", "47.254.152.10", "47.254.128.0/18", 45102,
                  "Alibaba (US) Technology Co., Ltd.", "DE"),
     "tuya":     ("a1.tuyaus.com", "3.33.152.147", "3.33.128.0/17", 16509, "Amazon.com, Inc.", "US"),
-    "hp":       ("h10141.www1.hp.com", "15.73.182.64", "15.0.0.0/10", 71, "Hewlett-Packard Company", "US"),
+    "hp":       ("h10141.www1.hp.com", "15.73.182.64", "15.0.0.0/8", 71, "Hewlett-Packard Company", "US"),
     "backblaze": ("s3.us-west-004.backblazeb2.com", "45.11.37.199", "45.11.36.0/22", 40401, "Backblaze Inc", "US"),
     "bad":      ("telemetry.cheap-plug.example", "203.0.113.66", "203.0.113.0/24", 64500,
                  "Example Hosting (documentation range)", ""),
@@ -103,13 +102,23 @@ BLOCKED = [("living-room-tv", "device-metrics-us.amazon.com"), ("living-room-tv"
 # Only in the last 24 hours, so the `new` hunt has something to find.
 NEW_TODAY = {("smart-plug-3", "bad")}
 
+# The Investigator's traffic labels in the screenshots (normally added in its Labels dialog).
+LABELS = [{"label": "YouTube", "match": {"host": "googlevideo.com"}},
+          {"label": "Netflix", "match": {"domain": "nflxvideo.net"}},
+          {"label": "Offsite backup", "match": {"domain": "backblazeb2.com"}},
+          {"label": "Doorbell clips", "match": {"host": "fw-clips.ring.com"}}]
+
 
 def post(sql, rows=None):
     body = (sql + "\n" + "\n".join(json.dumps(r) for r in rows)) if rows is not None else sql
     req = urllib.request.Request(CH + "/?" + urllib.parse.urlencode({"date_time_input_format": "best_effort"}),
                                  data=body.encode(), method="POST")
-    with urllib.request.urlopen(req, timeout=120) as r:
-        return r.read().decode()
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return r.read().decode()
+    except urllib.error.HTTPError as e:
+        sys.exit(f"ClickHouse refused {sql.split(' FORMAT')[0]!r}:\n{e.read().decode(errors='replace')[:800]}\n"
+                 "(Did site.sql and schema.sql load first?)")
 
 
 def v6(ip):
@@ -130,15 +139,15 @@ def main():
     tz = time.localtime().tm_gmtoff
 
     post("INSERT INTO netsight.asn_prefix FORMAT JSONEachRow",
-         [{"prefix": r[2], "asn": r[3], "country": r[5], "as_name": r[4]} for r in REMOTES.values()])
+         [{"prefix": r[2], "asn": r[3], "country": r[5], "as_name": r[4]} for r in REMOTES.values() if r[2]])
     post("INSERT INTO netsight.hostmap_raw FORMAT JSONEachRow",
          [{"ts": fmt(now)[:19], "ip": v6(ip), "mac": mac, "host": name} for name, (mac, ip) in DEVICES.items()])
     post("INSERT INTO netsight.intel FORMAT JSONEachRow", [
         {"indicator": "203.0.113.66", "kind": "ip", "listed": True, "verdict": "malicious", "reputation": 92,
-         "feed_count": 2, "categories": ["botnet"], "feeds": ["firehol_level1", "urlhaus"], "max_confidence": 90,
+         "feed_count": 2, "categories": ["botnet"], "feeds": ["demo", "demo2"], "max_confidence": 90,
          "snapshot": "demo", "checked": fmt(now)[:19]},
         {"indicator": "telemetry.cheap-plug.example", "kind": "domain", "listed": True, "verdict": "malicious",
-         "reputation": 88, "feed_count": 1, "categories": ["malware"], "feeds": ["urlhaus"], "max_confidence": 80,
+         "reputation": 88, "feed_count": 1, "categories": ["malware"], "feeds": ["demo"], "max_confidence": 80,
          "snapshot": "demo", "checked": fmt(now)[:19]}])
 
     dns, flows, uid = [], [], 0
@@ -194,6 +203,10 @@ def main():
     post("SYSTEM RELOAD DICTIONARIES")
     for i in range(0, len(flows), 20000):
         post("INSERT INTO netsight.flows_in FORMAT JSONEachRow", flows[i:i + 20000])
+    labels = os.environ.get("LABELS_FILE")
+    if labels and not os.path.exists(labels):
+        with open(labels, "w") as fh:
+            json.dump({"rules": LABELS}, fh, indent=1)
     print(f"{len(dns)} DNS lookups, {len(flows)} flow records over {HOURS} h")
 
 
