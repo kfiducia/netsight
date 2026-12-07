@@ -813,7 +813,10 @@ def rule_sql(q, m):
     if m.get("host"):
         parts.append(f"positionCaseInsensitive(rname, {q.p(m['host'])}) > 0")
     if m.get("domain"):
-        parts.append(f"domain = {q.p(m['domain'])}")
+        # The domain itself or anything under it, so a full hostname typed here (0.pool.ntp.org) still
+        # matches: netsight.conn's `domain` is only the registrable part (ntp.org).
+        d = q.p(m["domain"])
+        parts.append(f"(domain = {d} OR rname = {d} OR endsWith(rname, concat('.', {d})))")
     if m.get("ip"):
         parts.append(f"rip = {q.p(m['ip'])}")
     if m.get("asn"):
@@ -894,7 +897,20 @@ def api_labels_save(user, body):
         _write_labels(rules)
     _explain_cache.clear()
     log(user, "label rule saved:", rule["id"], json.dumps(m), "->", label)
-    return {"rule": rule, "rules": rules}
+    return {"rule": rule, "rules": rules, "matches_24h": rule_matches(m)}
+
+
+def rule_matches(m):
+    """Connection records in the last 24 h a rule's match covers (None if ClickHouse can't say), so the UI
+    can warn about a rule that matches nothing (every filled-in field has to match)."""
+    now = int(time.time())
+    q = Q({"from": [now - 86400], "to": [now + 60]})
+    try:
+        return ch(f"SELECT count() AS n__ FROM netsight.conn WHERE {q.time_sql()} AND {rule_sql(q, m)}",
+                  q.params, timeout=20)[0]["n"]
+    except Exception as e:  # the rule is saved either way; the count is only advice
+        log("label match count failed:", repr(e))
+        return None
 
 
 def api_labels_delete(user, body):

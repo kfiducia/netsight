@@ -16,6 +16,9 @@ os.environ["LABELS_FILE"] = os.path.join(_TMP, "labels.json")
 spec = importlib.util.spec_from_file_location("labels_server", SERVER_PATH)
 server = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(server)
+# Saving a rule asks ClickHouse how much traffic it matches; answer from here instead (no network).
+CH_ANSWER = {"n": 7}
+server.ch = lambda sql, params=None, timeout=45: [dict(CH_ANSWER)]
 
 
 def reset():
@@ -49,6 +52,23 @@ class TestSql(unittest.TestCase):
         self.assertIn("{p", sql)
         self.assertIn("speedtest", q.params.values())
         self.assertEqual(server.rule_sql(server.Q({}), {}), "")
+
+    def test_domain_matches_itself_or_anything_under_it(self):
+        q = server.Q({})
+        sql = server.rule_sql(q, {"domain": "0.ubnt.pool.ntp.org"})
+        self.assertEqual(list(q.params.values()), ["0.ubnt.pool.ntp.org"])
+        self.assertIn("domain = {p0:String} OR rname = {p0:String} OR endsWith(rname, concat('.', {p0:String}))", sql)
+
+    def test_save_reports_matches_and_survives_clickhouse_errors(self):
+        r = server.api_labels_save("alice", {"label": "NTP", "match": {"host": "ntp.org"}})
+        self.assertEqual(r["matches_24h"], 7)
+        saved, server.ch = server.ch, lambda *a, **k: (_ for _ in ()).throw(server.BadRequest("down"))
+        try:
+            r = server.api_labels_save("alice", {"label": "NTP2", "match": {"host": "ntp.org"}})
+        finally:
+            server.ch = saved
+        self.assertIsNone(r["matches_24h"])
+        self.assertEqual([x["label"] for x in r["rules"]], ["NTP", "NTP2"])
 
     def test_no_rules_means_empty_label(self):
         q = server.Q({})
