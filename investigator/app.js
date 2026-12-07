@@ -217,6 +217,9 @@ function settle(div, text) { div.className = "dim"; div.textContent = text; }
 function panel(title, ctl = "") { return `<div class="panel"><h3>${title}${ctl ? `<span class="ctl">${ctl}</span>` : ""}</h3><div class="body">${LOADING}</div></div>`; }
 
 const TOPS = [["org", "Top networks"], ["domain", "Top domains"], ["port", "Top ports"], ["cc", "Top countries"]];
+// Between home devices there are no networks, domains or countries: who sends, who receives, over what.
+const TOPS_INTERNAL = [["device", "Top senders"], ["rdevice", "Top receivers"], ["port", "Top ports"], ["vlan", "Top VLANs"]];
+const tops = () => (S.scope === "internal" ? TOPS_INTERNAL : TOPS);
 async function viewOverview(m) {
   m.innerHTML = `<div class="kpis" id="kpis"><div class="loading sm">Loading totals…</div></div>
     <div class="panel"><h3>Traffic over time <span class="ctl dim">click a bar to zoom</span></h3><div class="chart" id="tl">${LOADING}</div></div>
@@ -224,7 +227,7 @@ async function viewOverview(m) {
       <select id="lv">${Object.entries(SANKEYS).filter(([k]) => S.scope !== "internet" || !RDEVICE_ONLY(k) || k === levels()).map(([k, v]) => `<option value="${k}" ${k === levels() ? "selected" : ""}>${v}</option>`).join("")}</select>
       <select id="top">${[10, 15, 25, 50, 100].map((n) => `<option ${n === S.top ? "selected" : ""}>${n}</option>`).join("")}</select></span></h3>
       <div class="chart tall" id="sk">${LOADING}</div></div>
-    <div class="grid4" id="tops">${TOPS.map(([by, t]) => `<div class="panel"><h3>${t}</h3><ul class="toplist" id="top-${by}"><li class="loading sm">Loading…</li></ul></div>`).join("")}</div>`;
+    <div class="grid4" id="tops">${tops().map(([by, t]) => `<div class="panel"><h3>${t}</h3><ul class="toplist" id="top-${by}"><li class="loading sm">Loading…</li></ul></div>`).join("")}</div>`;
   document.getElementById("lv").onchange = (e) => { S.levels = e.target.value; writeState(); render(); };
   document.getElementById("top").onchange = (e) => { S.top = +e.target.value; writeState(); render(); };
   const [sum, ser, sk] = await Promise.allSettled([api("summary"), api("series"), api("sankey", { levels: levels(), top: S.top })]);
@@ -232,11 +235,18 @@ async function viewOverview(m) {
     const s = sum.value;
     // Each tile opens the view behind its number (same time range, scope and filters): [label, value, class, go].
     // The hunts only look at internet traffic, so the Intel tile links only when that's what it counts.
-    const kpis = [["Downloaded", bytes(s.down), "down", { tab: "remotes", by: "ip" }], ["Uploaded", bytes(s.up), "up", { tab: "devices" }],
+    // "Between devices" counts different things: internal records have no download side, network,
+    // country or threat intel, so those tiles would only ever read 0 or 1 there.
+    const kpis = S.scope === "internal" ? [
+      ["Transferred", bytes(s.up), "up", { tab: "connections" }], ["Senders", num(s.devices), "", { tab: "devices" }],
+      ["Receivers", num(s.receivers), "", { tab: "remotes", by: "rdevice" }],
+      ["Cross-VLAN", bytes(s.cross_vlan), "", null], ["Ports", num(s.ports), "", { tab: "remotes", by: "port" }],
+      ["Flow records", num(s.records), "", { tab: "connections" }]] : [
+      ["Downloaded", bytes(s.down), "down", { tab: "remotes", by: "ip" }], ["Uploaded", bytes(s.up), "up", { tab: "devices" }],
       ["Devices", num(s.devices), "", { tab: "devices" }], ["Remote IPs", num(s.remotes), "", { tab: "remotes", by: "ip" }],
       ["Networks", num(s.asns), "", { tab: "remotes", by: "org" }], ["Countries", num(s.countries), "", { tab: "remotes", by: "cc" }],
       ["Hostnames", num(s.names), "", { tab: "remotes", by: "host" }],
-      ["Intel hits", num(s.intel_hits), s.intel_hits ? "bad" : "", S.scope !== "internal" ? { tab: "hunt", hunt: "intel" } : null],
+      ["Intel hits", num(s.intel_hits), s.intel_hits ? "bad" : "", { tab: "hunt", hunt: "intel" }],
       ["Flow records", num(s.records), "", { tab: "connections" }]];
     const kEl = document.getElementById("kpis");
     kEl.innerHTML = kpis.map(([l, v, c, go], i) => go
@@ -247,7 +257,7 @@ async function viewOverview(m) {
   if (ser.status === "fulfilled") timeline(document.getElementById("tl"), ser.value.rows, ser.value.bucket); else document.getElementById("tl").innerHTML = err(ser.reason);
   if (sk.status === "fulfilled") { if (sk.value.links.length) sankey(document.getElementById("sk"), sk.value); else document.getElementById("sk").innerHTML = '<div class="empty">No traffic matches</div>'; }
   else document.getElementById("sk").innerHTML = err(sk.reason);
-  TOPS.forEach(async ([by]) => {
+  tops().forEach(async ([by]) => {
     const el = document.getElementById("top-" + by);
     try {
       const g = await api("group", { by, limit: 10 });
@@ -276,7 +286,8 @@ async function viewConnections(m) {
 
 async function viewRemotes(m, byDefault) {
   const by = byDefault || S.by;
-  const opts = { service: "service (your labels)", ip: "IP address", host: "hostname", domain: "domain", org: "network (ASN)", cc: "country", port: "port" };
+  const opts = { service: "service (your labels)", ip: "IP address", host: "hostname", domain: "domain", org: "network (ASN)", cc: "country", port: "port",
+    ...(S.scope !== "internet" || by === "rdevice" ? { rdevice: "device it talks to" } : {}) };
   const isDev = by === "device";
   m.innerHTML = panel(isDev ? "Devices" : "Remotes",
     isDev ? "" : `group by <select id="by">${Object.entries(opts).map(([k, v]) => `<option value="${k}" ${k === by ? "selected" : ""}>${v}</option>`).join("")}</select>`);
