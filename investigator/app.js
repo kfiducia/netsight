@@ -36,7 +36,8 @@ function readState() {
     from: +u.get("from") || 0, to: +u.get("to") || 0,
     scope: u.get("scope") || "internet",
     f: u.getAll("f"),
-    levels: u.get("levels") || "", // "" = the scope's default (levels())
+    // "" = the scope's default (levels()); device,port,rdevice was renamed to the service-port diagram.
+    levels: (u.get("levels") || "").replace(/^device,port,rdevice$/, "device,svcport,rdevice"),
     top: +u.get("top") || 15,
     by: u.get("by") || "ip",
     hunt: u.get("hunt") || "",
@@ -308,7 +309,8 @@ async function viewRemotes(m, byDefault) {
   if (!isDev) cols.push({ h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) }, { h: "Which", f: (r) => `<div class="list">${r.macs.map((mac, i) => devEnt(mac, r.device_names[i])).join("")}</div>` });
   if (isDev) cols.push({ h: "Remotes", k: "remotes", cls: "num", f: (r) => num(r.remotes) });
   if (by !== "host") cols.push({ h: "Hostnames", f: (r) => `<div class="list">${r.names.map((n) => ent("host", n)).join("")}</div>` });
-  if (by !== "port") cols.push({ h: "Ports", f: (r) => `<div class="list">${r.ports.map((p) => ent("port", p.split("/")[1], p)).join("")}</div>` });
+  // Not when grouping by a port: and for service ports these would mostly be the clients' ephemeral ports.
+  if (by !== "port" && by !== "svcport") cols.push({ h: "Ports", f: (r) => `<div class="list">${r.ports.map((p) => ent("port", p.split("/")[1], p)).join("")}</div>` });
   if (by !== "org" && !isDev) cols.push(C.org);
   if (by !== "cc" && !isDev) cols.push(C.cc);
   cols.push(C.down, C.up, C.records, C.first, C.last,

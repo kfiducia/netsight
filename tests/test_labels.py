@@ -76,6 +76,14 @@ class TestSql(unittest.TestCase):
         self.assertIsNone(r["matches_24h"])
         self.assertEqual([x["label"] for x in r["rules"]], ["NTP", "NTP2"])
 
+    def test_port_filters_take_grouped_values(self):
+        q = server.Q({"f": ["svcport:=:tcp/445", "port:!=:UDP/53", "asn:=:as13335"]})
+        self.assertEqual(q.filters, [("svcport", "=", "445"), ("port", "!=", "53"), ("asn", "=", "13335")])
+        self.assertIn("least(rport, local_port) = {p2:UInt16}", q.where())
+        for bad in ("port:=:tcp/x", "port:=:/", "svcport:=:tcp/", "lport:=:445/"):
+            with self.subTest(bad=bad), self.assertRaises(server.BadRequest):
+                server.Q({"f": [bad]})
+
     def test_no_rules_means_empty_label(self):
         q = server.Q({})
         self.assertEqual(q.label(), "''")
