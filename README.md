@@ -9,7 +9,7 @@ It runs on Kubernetes (built on k3s) as a Kustomize **base**: this repo. Each in
 The screenshots show a made-up home network (`scripts/demo_data.py`; see [Trying it with demo data](#trying-it-with-demo-data)).
 
 **Overview:** traffic over the last 24 hours (download up, upload down; the orange block at 3 a.m. is
-the NAS's offsite backup, in the time zone the demo data was made in), and which network and device talks to what. Click anything to filter by it.
+the NAS's offsite backup, in local time), and which network and device talks to what. Click anything to filter by it.
 
 ![Investigator overview: totals, traffic over time, and a VLAN → device → service flow diagram](docs/screenshots/overview.png)
 

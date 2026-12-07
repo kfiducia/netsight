@@ -103,10 +103,11 @@ BLOCKED = [("living-room-tv", "device-metrics-us.amazon.com"), ("living-room-tv"
 NEW_TODAY = {("smart-plug-3", "bad")}
 
 # The Investigator's traffic labels in the screenshots (normally added in its Labels dialog).
-LABELS = [{"label": "YouTube", "match": {"host": "googlevideo.com"}},
-          {"label": "Netflix", "match": {"domain": "nflxvideo.net"}},
-          {"label": "Offsite backup", "match": {"domain": "backblazeb2.com"}},
-          {"label": "Doorbell clips", "match": {"host": "fw-clips.ring.com"}}]
+LABELS = [{"id": f"demo{i}", "label": label, "match": match, "by": "demo", "updated": 0}
+          for i, (label, match) in enumerate([("YouTube", {"host": "googlevideo.com"}),
+                                              ("Netflix", {"domain": "nflxvideo.net"}),
+                                              ("Offsite backup", {"domain": "backblazeb2.com"}),
+                                              ("Doorbell clips", {"host": "fw-clips.ring.com"})], 1)]
 
 
 def post(sql, rows=None):
