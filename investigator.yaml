@@ -1,6 +1,6 @@
 # Netsight Investigator: pivot-anything investigation UI over Netsight ClickHouse + Loki.
 # It trusts the X-authentik-username header, so it must only be reachable through an auth proxy that
-# sets it (Authentik's outpost here). The NetworkPolicy below admits only the `authentik` namespace;
+# sets it (e.g. authentik's embedded outpost). The NetworkPolicy below admits only the `authentik` namespace;
 # an overlay that uses another proxy patches that namespace.
 #
 # /data holds per-user settings (the "What is it?" LLM endpoint/model/API key) as settings.json, 0600.

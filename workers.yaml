@@ -46,7 +46,7 @@ spec:
         - name: code
           configMap: {name: netsight-code}
 ---
-# Flows: the router's NetFlow/IPFIX/sFlow export -> goflow2 (UDP 2055 on the node's IP, hostPort) -> ClickHouse.
+# Flows: the router's NetFlow/IPFIX export -> goflow2 (UDP 2055 on the node's IP, hostPort) -> ClickHouse.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
