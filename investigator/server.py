@@ -160,7 +160,8 @@ DIMS = {
     "dir":    ("direction", "direction", "dir"),
     "service": ("{service}", "{service}", "service"),
     # The home device on the other end of internal traffic; internet traffic has none.
-    "rdevice": ("rdevice", "if(any(rdevice) != '', any(rname), 'internet')", "rdevice"),
+    "rdevice": ("rdevice", "if(any(rdevice) != '', any(rname), if(countIf(direction = 'internal') = count(), "
+                          "'(unknown device)', 'internet'))", "rdevice"),
 }
 
 
@@ -329,8 +330,8 @@ def api_summary(qs):
                uniqExactIf(rip, {INTEL_ANY}) AS intel_hits__,
                -- Between home devices: who received, which services, and what crossed VLANs (an
                -- internal row's domain is 'home/<receiver VLAN>', its vlan the sender's).
-               uniqExactIf(rdevice, rdevice != '') AS receivers__,
-               uniqExact(concat(proto, '/', toString(rport))) AS ports__,
+               uniqExactIf(rdevice, direction = 'internal') AS receivers__,
+               uniqExact(proto, rport) AS ports__,
                sumIf(up, direction = 'internal' AND domain != concat('home/', vlan)) AS cross_vlan__,
                toUnixTimestamp(min(ts)) AS first__, toUnixTimestamp(max(ts)) AS last__
         FROM netsight.conn WHERE {q.where(extra=scope_extra(qs))}""", q.params)
@@ -413,7 +414,7 @@ def api_group(qs):
         GROUP BY key ORDER BY {sort} DESC LIMIT {limit}""", q.params)
     # "New": the key's first appearance anywhere in retained history falls inside this window.
     # Not "service": its expr holds q's parameter names, which q2 below doesn't have.
-    if rows and by in ("ip", "domain", "host", "org", "cc", "port", "device"):
+    if rows and by in ("ip", "domain", "host", "org", "cc", "port", "device", "rdevice"):
         q2 = Q(qs)
         keys = [r["key"] for r in rows]
         firsts = ch(f"""

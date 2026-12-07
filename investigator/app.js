@@ -218,7 +218,9 @@ function panel(title, ctl = "") { return `<div class="panel"><h3>${title}${ctl ?
 
 const TOPS = [["org", "Top networks"], ["domain", "Top domains"], ["port", "Top ports"], ["cc", "Top countries"]];
 // Between home devices there are no networks, domains or countries: who sends, who receives, over what.
-const TOPS_INTERNAL = [["device", "Top senders"], ["rdevice", "Top receivers"], ["port", "Top ports"], ["vlan", "Top VLANs"]];
+const TOPS_INTERNAL = [["device", "Top senders"], ["rdevice", "Top receivers"], ["port", "Top ports"], ["vlan", "Top sender VLANs"]];
+// What a Top list's device count means: nothing for a list of devices, the senders for the rest of Between devices.
+const devCount = (by, n) => (by === "device" ? "" : ` · ${n} ${S.scope === "internal" ? (n === 1 ? "sender" : "senders") : "dev"}`);
 const tops = () => (S.scope === "internal" ? TOPS_INTERNAL : TOPS);
 async function viewOverview(m) {
   m.innerHTML = `<div class="kpis" id="kpis"><div class="loading sm">Loading totals…</div></div>
@@ -262,7 +264,7 @@ async function viewOverview(m) {
     try {
       const g = await api("group", { by, limit: 10 });
       const max = Math.max(1, ...g.rows.map((r) => r.down + r.up));
-      el.innerHTML = g.rows.map((r) => `<li><span>${r.key === "" ? '<span class="dim">(no DNS name)</span>' : ent(g.filter, r.key, r.label)}${labelChips(r.traffic_labels)} ${r.new ? '<span class="badge new">NEW</span>' : ""}</span><span class="n">${bytes(r.down + r.up)} · ${r.devices} dev</span><i class="bar" style="width:${(100 * (r.down + r.up)) / max}%"></i></li>`).join("") || '<li class="dim">none</li>';
+      el.innerHTML = g.rows.map((r) => `<li><span>${r.key === "" ? emptyKey(by, r) : ent(g.filter, r.key, r.label)}${labelChips(r.traffic_labels)} ${r.new ? '<span class="badge new">NEW</span>' : ""}</span><span class="n">${bytes(r.down + r.up)}${devCount(by, r.devices)}</span><i class="bar" style="width:${(100 * (r.down + r.up)) / max}%"></i></li>`).join("") || '<li class="dim">none</li>';
     } catch (e) { el.innerHTML = err(e); }
   });
 }
@@ -284,6 +286,9 @@ async function viewConnections(m) {
   ], "last");
 }
 
+// A group with an empty key: no DNS name, or (device it talks to) internet traffic / an unidentified receiver.
+const emptyKey = (by, r) => `<span class="dim">${by === "rdevice" ? esc(r.label) : "(no DNS name)"}</span>`;
+
 async function viewRemotes(m, byDefault) {
   const by = byDefault || S.by;
   const opts = { service: "service (your labels)", ip: "IP address", host: "hostname", domain: "domain", org: "network (ASN)", cc: "country", port: "port",
@@ -294,7 +299,7 @@ async function viewRemotes(m, byDefault) {
   if (!isDev) document.getElementById("by").onchange = (e) => { S.by = e.target.value; writeState(); render(); };
   const body = m.querySelector(".body");
   const d = await api("group", { by, limit: 500 });
-  const keyCol = { h: isDev ? "Device" : opts[by], k: "label", f: (r) => (isDev ? devEnt(r.key, r.label) : by === "org" ? orgEnt(r.asn, r.org) : r.key === "" ? '<span class="dim">(no DNS name)</span>' : ent(d.filter, r.key, r.label) + intelBadge(r.intel)) +
+  const keyCol = { h: isDev ? "Device" : opts[by], k: "label", f: (r) => (isDev ? devEnt(r.key, r.label) : by === "org" ? orgEnt(r.asn, r.org) : r.key === "" ? emptyKey(by, r) : ent(d.filter, r.key, r.label) + intelBadge(r.intel)) +
     (by !== "service" && !isDev ? labelChips(r.traffic_labels) : "") +
     (r.new ? ' <span class="badge new" title="First seen in this time range">NEW</span>' : "") + (!isDev && r.devices === 1 ? ' <span class="badge mut" title="Only one device">1 DEVICE</span>' : "") };
   const cols = [keyCol];
