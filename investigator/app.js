@@ -4,7 +4,7 @@
 // ── state ──────────────────────────────────────────────────────────────────────────────────
 const RANGES = { "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800, "30d": 2592000 };
 const LABELS = { device: "device", name: "name~", vlan: "vlan", ip: "ip", lip: "local ip", asn: "asn", org: "network~",
-  domain: "domain", host: "host~", port: "port", lport: "local port", cc: "country", proto: "proto", dir: "dir", rdevice: "to device", service: "service" };
+  domain: "domain", host: "host~", port: "port", lport: "local port", cc: "country", proto: "proto", dir: "dir", rdevice: "to device", svcport: "service port", service: "service" };
 // "service" = your traffic label if one matches, else the domain, else the network.
 const DEFAULT_LEVELS = "vlan,device,service";
 // "Between devices" defaults to who talks to whom: the internet-side columns are all "home network" there.
@@ -15,7 +15,7 @@ const RDEVICE_ONLY = (k) => k.split(",").includes("rdevice");
 const SANKEYS = {
   "vlan,device,service": "VLAN → device → service",
   "vlan,device,rdevice": "VLAN → device → device it talks to",
-  "device,port,rdevice": "device → port → device it talks to",
+  "device,svcport,rdevice": "device → service port → device it talks to",
   "service,device": "service → device",
   "vlan,device,org": "VLAN → device → network",
   "vlan,device,domain": "VLAN → device → domain",
@@ -36,7 +36,8 @@ function readState() {
     from: +u.get("from") || 0, to: +u.get("to") || 0,
     scope: u.get("scope") || "internet",
     f: u.getAll("f"),
-    levels: u.get("levels") || "", // "" = the scope's default (levels())
+    // "" = the scope's default (levels()); device,port,rdevice was renamed to the service-port diagram.
+    levels: (u.get("levels") || "").replace(/^device,port,rdevice$/, "device,svcport,rdevice"),
     top: +u.get("top") || 15,
     by: u.get("by") || "ip",
     hunt: u.get("hunt") || "",
@@ -92,12 +93,12 @@ function ent(key, value, label, cls = "", proto = "") {
   if (value === null || value === undefined || value === "") return '<span class="dim">—</span>';
   const t = INFO[key];
   let title = "Click: filter · Alt-click: exclude", suffix = "";
-  if (key === "port" || key === "lport") {
+  if (key === "port" || key === "lport" || key === "svcport") {
     const lbl = String(label ?? value), m = lbl.match(/^([A-Za-z0-9-]+)\/(\d+)$/);
     const tip = portTip(proto || (m ? m[1] : ""), m ? m[2] : value);
     if (tip) {
       title = `${tip.name}: ${tip.desc}${tip.watch ? " (worth a look on a home network)" : ""}\n\n${title}`;
-      if (key === "port") suffix = ` <span class="pname ${tip.watch ? "watch" : ""}">${esc(tip.name)}</span>`;
+      if (key !== "lport") suffix = ` <span class="pname ${tip.watch ? "watch" : ""}">${esc(tip.name)}</span>`;
     }
   }
   return `<a class="ent ${cls}" data-k="${key}" data-v="${esc(value)}" title="${esc(title)}">${esc(label ?? value)}</a>` + suffix +
@@ -218,7 +219,7 @@ function panel(title, ctl = "") { return `<div class="panel"><h3>${title}${ctl ?
 
 const TOPS = [["org", "Top networks"], ["domain", "Top domains"], ["port", "Top ports"], ["cc", "Top countries"]];
 // Between home devices there are no networks, domains or countries: who sends, who receives, over what.
-const TOPS_INTERNAL = [["device", "Top senders"], ["rdevice", "Top receivers"], ["port", "Top ports"], ["vlan", "Top sender VLANs"]];
+const TOPS_INTERNAL = [["device", "Top senders"], ["rdevice", "Top receivers"], ["svcport", "Top service ports"], ["vlan", "Top sender VLANs"]];
 // What a Top list's device count means: nothing for a list of devices, the senders for the rest of Between devices.
 const devCount = (by, n) => (by === "device" ? "" : ` · ${n} ${S.scope === "internal" ? (n === 1 ? "sender" : "senders") : "dev"}`);
 const tops = () => (S.scope === "internal" ? TOPS_INTERNAL : TOPS);
@@ -242,7 +243,7 @@ async function viewOverview(m) {
     const kpis = S.scope === "internal" ? [
       ["Transferred", bytes(s.up), "up", { tab: "connections" }], ["Senders", num(s.devices), "", { tab: "devices" }],
       ["Receivers", num(s.receivers), "", { tab: "remotes", by: "rdevice" }],
-      ["Cross-VLAN", bytes(s.cross_vlan), "", null], ["Ports", num(s.ports), "", { tab: "remotes", by: "port" }],
+      ["Cross-VLAN", bytes(s.cross_vlan), "", null], ["Service ports", num(s.ports), "", { tab: "remotes", by: "svcport" }],
       ["Flow records", num(s.records), "", { tab: "connections" }]] : [
       ["Downloaded", bytes(s.down), "down", { tab: "remotes", by: "ip" }], ["Uploaded", bytes(s.up), "up", { tab: "devices" }],
       ["Devices", num(s.devices), "", { tab: "devices" }], ["Remote IPs", num(s.remotes), "", { tab: "remotes", by: "ip" }],
@@ -292,7 +293,8 @@ const emptyKey = (by, r) => `<span class="dim">${by === "rdevice" ? esc(r.label)
 async function viewRemotes(m, byDefault) {
   const by = byDefault || S.by;
   const opts = { service: "service (your labels)", ip: "IP address", host: "hostname", domain: "domain", org: "network (ASN)", cc: "country", port: "port",
-    ...(S.scope !== "internet" || by === "rdevice" ? { rdevice: "device it talks to" } : {}) };
+    ...(S.scope !== "internet" || by === "rdevice" ? { rdevice: "device it talks to" } : {}),
+    ...(S.scope !== "internet" || by === "svcport" ? { svcport: "service port (lower of the two)" } : {}) };
   const isDev = by === "device";
   m.innerHTML = panel(isDev ? "Devices" : "Remotes",
     isDev ? "" : `group by <select id="by">${Object.entries(opts).map(([k, v]) => `<option value="${k}" ${k === by ? "selected" : ""}>${v}</option>`).join("")}</select>`);
@@ -307,7 +309,8 @@ async function viewRemotes(m, byDefault) {
   if (!isDev) cols.push({ h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) }, { h: "Which", f: (r) => `<div class="list">${r.macs.map((mac, i) => devEnt(mac, r.device_names[i])).join("")}</div>` });
   if (isDev) cols.push({ h: "Remotes", k: "remotes", cls: "num", f: (r) => num(r.remotes) });
   if (by !== "host") cols.push({ h: "Hostnames", f: (r) => `<div class="list">${r.names.map((n) => ent("host", n)).join("")}</div>` });
-  if (by !== "port") cols.push({ h: "Ports", f: (r) => `<div class="list">${r.ports.map((p) => ent("port", p.split("/")[1], p)).join("")}</div>` });
+  // Not when grouping by a port: and for service ports these would mostly be the clients' ephemeral ports.
+  if (by !== "port" && by !== "svcport") cols.push({ h: "Ports", f: (r) => `<div class="list">${r.ports.map((p) => ent("port", p.split("/")[1], p)).join("")}</div>` });
   if (by !== "org" && !isDev) cols.push(C.org);
   if (by !== "cc" && !isDev) cols.push(C.cc);
   cols.push(C.down, C.up, C.records, C.first, C.last,

@@ -139,6 +139,9 @@ FILTERS = {
     "host":    ("rname", "String", "sub"),
     "port":    ("rport", "UInt16", "eq"),
     "lport":   ("local_port", "UInt16", "eq"),
+    # The listening side of a connection, guessed as the lower of its two ports: pflow reports both
+    # directions, so half of all records have the client's ephemeral port as rport.
+    "svcport": ("least(rport, local_port)", "UInt16", "eq"),
     "cc":      ("cc", "String", "eq"),
     "proto":   ("proto", "String", "eq"),
     "dir":     ("direction", "String", "eq"),
@@ -158,6 +161,8 @@ DIMS = {
     "cc":     ("cc", "cc", "cc"),
     "port":   ("concat(proto, '/', toString(rport))", "concat(proto, '/', toString(rport))", "port"),
     "dir":    ("direction", "direction", "dir"),
+    "svcport": ("concat(proto, '/', toString(least(rport, local_port)))",
+                "concat(proto, '/', toString(least(rport, local_port)))", "svcport"),
     "service": ("{service}", "{service}", "service"),
     # The home device on the other end of internal traffic; internet traffic has none.
     "rdevice": ("rdevice", "if(any(rdevice) != '', any(rname), if(countIf(direction = 'internal') = count(), "
@@ -233,6 +238,8 @@ class Q:
             key, op, val = parts
             if key == "asn":
                 val = val.upper().removeprefix("AS")
+            if key in ("port", "lport", "svcport") and "/" in val:
+                val = val.rsplit("/", 1)[1]  # a grouped port ("TCP/445") clicked in a list or diagram
             if FILTERS[key][1].startswith("UInt") and not val.isdigit():
                 raise BadRequest(f"{key} must be a number")
             if key == "cc":
@@ -331,7 +338,7 @@ def api_summary(qs):
                -- Between home devices: who received, which services, and what crossed VLANs (an
                -- internal row's domain is 'home/<receiver VLAN>', its vlan the sender's).
                uniqExactIf(rdevice, direction = 'internal') AS receivers__,
-               uniqExact(proto, rport) AS ports__,
+               uniqExact(proto, least(rport, local_port)) AS ports__,
                sumIf(up, direction = 'internal' AND domain != concat('home/', vlan)) AS cross_vlan__,
                toUnixTimestamp(min(ts)) AS first__, toUnixTimestamp(max(ts)) AS last__
         FROM netsight.conn WHERE {q.where(extra=scope_extra(qs))}""", q.params)
@@ -414,7 +421,7 @@ def api_group(qs):
         GROUP BY key ORDER BY {sort} DESC LIMIT {limit}""", q.params)
     # "New": the key's first appearance anywhere in retained history falls inside this window.
     # Not "service": its expr holds q's parameter names, which q2 below doesn't have.
-    if rows and by in ("ip", "domain", "host", "org", "cc", "port", "device", "rdevice"):
+    if rows and by in ("ip", "domain", "host", "org", "cc", "port", "svcport", "device", "rdevice"):
         q2 = Q(qs)
         keys = [r["key"] for r in rows]
         firsts = ch(f"""
