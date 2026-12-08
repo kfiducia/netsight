@@ -103,6 +103,13 @@ tr:hover td { background: var(--sunk); }
 td.num { font-family: var(--f-mono); text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 td.t { font-family: var(--f-mono); color: var(--muted); white-space: nowrap; }
 td .down { color: var(--down); } td .up { color: var(--up); }
+/* Expandable rows (Connections grouped into conversations): ▸ opens the row's own connections beneath it. */
+td.exp { width: 1%; padding-right: 0; }
+button.exp { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 12px; padding: 0 2px; line-height: 1; }
+button.exp:hover, button.exp[aria-expanded="true"] { color: var(--fg); }
+tr.detail > td { background: var(--sunk); padding: 6px 8px 10px 22px; }
+tr.detail:hover > td { background: var(--sunk); }
+tr.detail th { position: static; background: var(--sunk); }
 .badge { display: inline-block; font: 600 10px var(--f-mono); letter-spacing: .05em; padding: 1px 5px; border-radius: 4px; vertical-align: 1px; }
 .badge.new { color: var(--new); border: 1px solid var(--new); }
 .badge.bad { color: var(--bad); border: 1px solid var(--bad); }
