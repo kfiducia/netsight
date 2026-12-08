@@ -457,6 +457,18 @@ class TestSnortAppIdFile(Captured):
         self.assertEqual(sorted(r["app"] for r in rows), ["DNS", "HTTPS"])  # the older period was stored
         self.assertTrue(all(t == "netsight.appid_stats" for t, _ in self.inserts))
 
+    def test_record_time_t_wins_over_forwarder_ts(self):
+        # Cyros forwarder shape: {source, host, event, ts: <ship time RFC3339>, ...the converter's fields}
+        line = json.dumps({"source": "network", "host": "fw", "event": "snort_appid", "ts": "2026-12-08T02:10:03Z",
+                           "t": 1796694315.5, "src": "10.0.0.1", "dst": "1.1.1.1", "sport": 1, "dport": 443,
+                           "proto": 6, "app": "HTTPS"})
+        self.assertEqual(dp.PARSERS["snort_appid"]("a").feed(line)[0]["ts"], "2026-12-08 01:45:15.500")
+        stats = json.dumps({"ts": "2026-12-08T02:10:03Z", "t": 1796694300, "app": "DNS", "tx": 1, "rx": 2})
+        self.assertEqual(dp.PARSERS["snort_appstats"]("s").feed(stats)[0]["ts"], "2026-12-08 01:45:00")
+        with self.assertRaises(ValueError):  # only the forwarder's string ts: no record time
+            dp.PARSERS["snort_appid"]("a").feed(json.dumps({"ts": "2026-12-08T02:10:03Z", "src": "10.0.0.1",
+                                                           "dst": "1.1.1.1", "app": "X"}))
+
     def test_bad_values_are_skipped_not_sent(self):
         p = dp.PARSERS["snort_appid"]("snort_appid")
         good = {"ts": 1796694315, "src": "10.0.0.1", "dst": "fd00::1", "sport": 1, "dport": 2, "proto": 58, "app": "X"}
