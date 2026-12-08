@@ -1030,9 +1030,12 @@ def unlisted_networks(block=False):
 def _refresh_unlisted():
     rows = _unlisted_cache["rows"]
     try:
+        # Only subnets that also SEND: an address that just receives a few packets is someone else's
+        # (e.g. Tailscale probing a peer's home-network address, which leaves through the router).
         rows = ch("""SELECT substring(vlan, 10) AS net, sum(flows) AS flows__ FROM netsight.flows_1h
                      WHERE hour >= now() - INTERVAL 1 DAY AND startsWith(vlan, 'unlisted ')
-                     GROUP BY net ORDER BY flows__ DESC LIMIT 20""", timeout=10, max_time=5, wait=0)
+                     GROUP BY net HAVING sum(bytes_up) > 0 ORDER BY flows__ DESC LIMIT 20""",
+                  timeout=10, max_time=5, wait=0)
     except Exception as e:  # advice only: never let it take the page down
         log("unlisted networks check failed:", repr(e))
     _unlisted_cache.update(at=time.time(), rows=rows, busy=False)
