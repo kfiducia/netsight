@@ -4,7 +4,7 @@
 // ── state ──────────────────────────────────────────────────────────────────────────────────
 const RANGES = { "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800, "30d": 2592000 };
 const LABELS = { device: "device", name: "name~", vlan: "vlan", ip: "ip", lip: "local ip", asn: "asn", org: "network~",
-  domain: "domain", host: "host~", port: "port", lport: "local port", cc: "country", proto: "proto", dir: "dir", rdevice: "to device", svcport: "service port", service: "service", app: "app" };
+  domain: "domain", host: "host~", port: "port", lport: "local port", cc: "country", proto: "proto", dir: "dir", rdevice: "to device", svcport: "service port", service: "service", app: "app", resolver: "DNS server" };
 // "service" = your traffic label if one matches, else the domain, else the network.
 const DEFAULT_LEVELS = "vlan,device,service";
 // "Between devices" defaults to who talks to whom: the internet-side columns are all "home network" there.
@@ -446,10 +446,40 @@ async function viewRemotes(m, byDefault) {
   firstSeen(by, d.rows, from).then((ok) => ok && body.isConnected && redraw()).catch(() => {});
 }
 
+// What kind of DNS server a device asked (schema.sql netsight_dns_server_kind); yours get no badge.
+const DNS_KIND = { local: ["another device", "Another device on your networks: a device answering DNS, or one being asked to"],
+  unlisted: ["not your network", "A private address on no network in site.toml, often the DNS server of a network the device was on before"],
+  public: ["internet resolver", "A public DNS service, which bypasses your resolver and its blocking"] };
+function dnsServer(server, kind) {
+  if (!server || server === "::") return '<span class="dim">—</span>';
+  const k = DNS_KIND[kind];
+  return ent("resolver", server) + (k ? ` <span class="badge bad" title="${esc(k[1])}">${esc(k[0])}</span>` : "");
+}
 async function viewDNS(m) {
-  m.innerHTML = panel("DNS lookups");
-  const body = m.querySelector(".body");
-  const d = await api("dns");
+  m.innerHTML = '<div id="dnso"></div>' + panel("DNS lookups");
+  const body = m.querySelector(".panel .body");
+  const [d, o] = await Promise.all([api("dns"), api("dns_servers").catch(() => null)]);
+  if (o && (o.lookups.length || o.tls.length)) {
+    const box = m.querySelector("#dnso");
+    box.innerHTML = panel("Lookups sent to DNS servers that aren't yours") + (o.tls.length ? panel("Encrypted DNS (DNS-over-TLS) to servers that aren't yours <span class='dim'>(names not visible)</span>") : "");
+    const [lb, tb] = box.querySelectorAll(".body");
+    lb.innerHTML = '<p class="dim">Plain DNS that went past your resolvers. Your router may answer in their place (a DNS redirect), but the device still chose that server. Click a server to see every name it was asked.</p><div id="dnsot"></div>';
+    table(lb.querySelector("#dnsot"), o.lookups, [
+      C.dev, C.vlan,
+      { h: "Server", k: "server", f: (r) => dnsServer(r.server, r.kind) },
+      { h: "Lookups", k: "lookups", cls: "num", f: (r) => num(r.lookups) },
+      { h: "Names", k: "names", cls: "num", f: (r) => num(r.names) },
+      { h: "Answered", k: "answered", cls: "num", f: (r) => num(r.answered) },
+      { h: "Most asked", f: (r) => `<div class="list">${r.top.map((n) => ent("host", n)).join("")}</div>` },
+      C.first, C.last,
+    ], "lookups");
+    if (tb) table(tb, o.tls, [
+      C.dev, C.vlan,
+      { h: "Server", k: "server", f: (r) => dnsServer(r.server, r.kind) },
+      { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) },
+      C.bytes, C.first, C.last,
+    ], "conns");
+  }
   const note = d.ignored.length ? `<p class="dim">Not applied to DNS: ${d.ignored.map(esc).join(", ")}.</p>` : "";
   body.innerHTML = note + '<div id="dnst"></div>';
   table(m.querySelector("#dnst"), d.rows, [
@@ -458,6 +488,7 @@ async function viewDNS(m) {
     { h: "Query", k: "query", f: (r) => ent("host", r.query) + (r.blocked ? ' <span class="badge bad">BLOCKED</span>' : "") },
     { h: "Type", k: "qtype", f: (r) => esc(r.qtype) },
     { h: "Result", k: "rcode", f: (r) => esc(r.rcode || "—") },
+    { h: "Server", k: "server", f: (r) => dnsServer(r.server, r.kind) },
     { h: "Lookups", k: "lookups", cls: "num", f: (r) => num(r.lookups) },
     { h: "Answers", f: (r) => `<div class="list">${r.answers.map((a) => (/^[0-9a-f:.]+$/i.test(a) ? ent("ip", a) : `<span class="dim">${esc(a)}</span>`)).join("")}</div>` },
     { h: "First", k: "first", cls: "t", f: (r) => when(r.first) },
@@ -841,6 +872,7 @@ async function render() {
 }
 
 document.addEventListener("click", (e) => {
+  if (e.target.closest("#dnsother-go")) { e.preventDefault(); S.tab = "dns"; return addFilter("resolver", "=", "other"); }
   const en = e.target.closest(".ent");
   if (en) {
     e.preventDefault();
@@ -896,6 +928,15 @@ fetch("api").then((r) => r.json()).then((u) => {
   if (un.length) {
     ub.innerHTML = `Traffic from network${un.length === 1 ? "" : "s"} not in your site.toml in the last day: ${un.map((r) => `${ent("vlan", "unlisted " + r.net, r.net)} <span class="dim">(${num(r.flows)} flow${r.flows === 1 ? "" : "s"})</span>`).join(", ")}. It's shown as “unlisted”; add ${un.length === 1 ? "it" : "them"} to <code>networks</code> in site.toml to give ${un.length === 1 ? "it a name" : "them names"}.`;
     ub.hidden = false;
+  }
+  // Devices that sent DNS lookups past your resolvers in the last day: always worth a look.
+  const dk = (SITE.dns_other || {}).kinds || {}, db = document.getElementById("dnsother");
+  const parts = [["public", "internet resolvers"], ["unlisted", "private addresses on no listed network"], ["local", "other devices on your networks"]]
+    .filter(([k]) => dk[k]).map(([k, label]) => `${num(dk[k].lookups)} to ${label} (${num(dk[k].servers)} server${dk[k].servers === 1 ? "" : "s"})`);
+  if (parts.length) {
+    const n = SITE.dns_other.devices;
+    db.innerHTML = `${num(n)} device${n === 1 ? "" : "s"} sent DNS lookups to servers that aren't yours in the last day: ${parts.join(", ")}. <a href="#" id="dnsother-go">Show them</a>`;
+    db.hidden = false;
   }
   // A deep link may have opened the drawer before SITE arrived; redraw it so site links (Grafana) appear.
   if ((SITE.grafana_url || intelOn()) && !document.getElementById("drawer").hidden) render();

@@ -7,6 +7,8 @@ CREATE DATABASE IF NOT EXISTS netsight;
 CREATE OR REPLACE FUNCTION netsight_short_host AS (name) -> replaceRegexpOne(name, '(?i)[.](home\\.example\\.com)[.]?$', '');
 -- True when the DNS blocker answered the lookup with a sinkhole address.
 CREATE OR REPLACE FUNCTION netsight_dns_blocked AS (answers) -> hasAny(answers, CAST(['0.0.0.0', '::'], 'Array(String)'));
+-- True for a DNS server devices are meant to use (dns.resolvers, dns.resolver_iids, each network's router).
+CREATE OR REPLACE FUNCTION netsight_dns_resolver AS (ip) -> has([toIPv6('192.168.1.1'), toIPv6('192.168.20.1'), toIPv6('192.168.30.254')], ip) OR dictGetOrDefault('netsight.vlan_dict', 'vlan_name', tuple(ip), '') != '';
 -- True for the router's own addresses (devices with no MAC are identified as 'ip:<addr>').
 CREATE OR REPLACE FUNCTION netsight_is_router AS (device_id) -> has(CAST(['ip:192.168.1.1', 'ip:192.168.20.1', 'ip:192.168.30.254'], 'Array(String)'), device_id);
 -- Friendly label for a device id: router name, else hand-set/DHCP/DNS name, else the id itself.

@@ -101,6 +101,22 @@ CREATE OR REPLACE FUNCTION netsight_vlan_of AS (ip) -> multiIf(
     dictGetOrDefault('netsight.vlan_dict', 'vlan_name', tuple(ip), '') != '',
         dictGetOrDefault('netsight.vlan_dict', 'vlan_name', tuple(ip), ''),
     netsight_unlisted(ip));
+-- What kind of DNS server a lookup or connection went to, for spotting devices that don't use yours:
+--   'resolver'  one devices are meant to use (site.sql netsight_dns_resolver: routers, dns.resolvers)
+--   'local'     another address on your networks (a device answering DNS, or asked to: lateral movement)
+--   'unlisted'  a private address on no listed network (often the DNS server of a network the device
+--               was on before; the router's DNS redirect, if any, answers in its place)
+--   'public'    an internet resolver (8.8.8.8, 1.1.1.1, a VPN's or ISP's DNS)
+--   ''          not recorded (DNS sources that log no server address store ::)
+-- Link-local and multicast/broadcast count as 'local'.
+CREATE OR REPLACE FUNCTION netsight_dns_server_kind AS (ip) -> multiIf(
+    ip = toIPv6('::'), '',
+    netsight_dns_resolver(ip), 'resolver',
+    startsWith(netsight_vlan_of(ip), 'unlisted '), 'unlisted',
+    netsight_vlan_of(ip) != '' OR isIPAddressInRange(toString(ip), 'fe80::/10')
+        OR isIPAddressInRange(toString(ip), 'ff00::/8') OR isIPAddressInRange(toString(ip), '::ffff:224.0.0.0/100')
+        OR ip = toIPv6('255.255.255.255'), 'local',
+    'public');
 
 -- ── DNS ───────────────────────────────────────────────────────────────────────────────────
 

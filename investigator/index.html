@@ -28,6 +28,7 @@
 </header>
 
 <div class="unlisted warn" id="unlisted" hidden></div>
+<div class="unlisted warn dnsother" id="dnsother" hidden></div>
 
 <section class="filters">
   <div class="chips" id="chips"></div>
@@ -41,6 +42,7 @@
       <option value="cc">country</option><option value="proto">protocol</option>
       <option value="service">service (label, else domain)</option>
       <option value="app">app (Snort AppID, last 2 days)</option>
+      <option value="resolver">DNS server (address, or other / public / unlisted / local)</option>
     </select>
     <select id="fop" aria-label="Match"><option value="=">is</option><option value="!=">is not</option></select>
     <input id="fval" list="fsugg" placeholder="value…" aria-label="Filter value">

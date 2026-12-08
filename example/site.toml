@@ -36,6 +36,15 @@ grafana_url = ""
 # Answers your DNS blocker returns for a blocked name (Pi-hole/AdGuard often answer 0.0.0.0;
 # pfBlockerNG answers its DNSBL VIP). A lookup with any of these in its answers counts as blocked.
 sinkhole_answers = ["0.0.0.0", "::"]
+# The DNS servers your devices are meant to use. Lookups sent anywhere else are highlighted (banner,
+# DNS tab): to internet resolvers, to private addresses on no listed network (often a previous
+# network's DNS server), or to other devices on your networks. Each network's router is always one.
+# Leave both unset and any address on a listed network counts as a resolver (no lateral checks).
+# resolvers = ["192.168.1.53", "2001:db8:0:1::53"]   # addresses or networks (a Pi-hole, AdGuard...)
+# The router's IPv6 interface IDs (last 64 bits; e.g. its EUI-64 SLAAC addresses), matched under any of
+# your networks' /64s, so they survive the ISP changing your delegated prefix. Setting either list also
+# turns on the lateral check: a lookup to any other device on your networks is flagged.
+# resolver_iids = ["0211:22ff:fe33:4455"]
 
 # Hand-set names for devices that never announce one (static IPs, infrastructure). MAC = name.
 [devices]
