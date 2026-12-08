@@ -84,6 +84,13 @@ class TestSql(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(server.BadRequest):
                 server.Q({"f": [bad]})
 
+    def test_app_dimension_and_filter(self):
+        q = server.Q({"f": ["app:=:Netflix"]})
+        self.assertIn("app = {p2:String}", q.where())
+        key, label, filt = server.DIMS["app"]
+        self.assertEqual((key, filt), ("app", "app"))
+        self.assertIn("any(app)", label)  # labels are aggregates: group-by and sankey select them unaggregated
+
     def test_no_rules_means_empty_label(self):
         q = server.Q({})
         self.assertEqual(q.label(), "''")

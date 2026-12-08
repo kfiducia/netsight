@@ -442,6 +442,76 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.device_1d_mv TO netsight.device_
 SELECT toDate(hour) AS day, vlan, mac, host, bytes_up, bytes_down, flows
 FROM netsight.flows_1h;
 
+-- ── Snort OpenAppID (optional) ────────────────────────────────────────────────────────────────
+-- Which application a connection was, as Snort 2's OpenAppID identified it on the router. Fed by ingest
+-- (parser snort_appid) from lines a converter on the router writes from Snort's unified2 AppID alerts:
+-- one row per connection 5-tuple, app and minute, with how many alerting packets it covered. Join to
+-- flows_raw on the 5-tuple (either orientation) and time.
+CREATE TABLE IF NOT EXISTS netsight.appid_raw
+(
+    ts        DateTime64(3, 'UTC') CODEC(Delta, ZSTD(3)),
+    src_ip    IPv6,
+    dst_ip    IPv6,
+    src_port  UInt16,
+    dst_port  UInt16,
+    proto     LowCardinality(String),
+    app       LowCardinality(String),
+    events    UInt32,
+    sensor    LowCardinality(String)
+)
+ENGINE = ReplacingMergeTree
+PARTITION BY toDate(ts)
+ORDER BY (sensor, ts, src_ip, dst_ip, src_port, dst_port, proto, app)
+TTL toDateTime(ts) + INTERVAL 45 DAY DELETE
+SETTINGS ttl_only_drop_parts = 1;
+
+-- OpenAppID's own per-app totals for each stats period (5 min by default; parser snort_appstats, from
+-- u2openappid's output). Whole-sensor totals: Snort 2 doesn't break them down by client. Snort writes
+-- several records for one app in one period, so query with sum(); `rec` (a hash of the source line)
+-- keeps them apart while a re-read of the same line collapses, but only once ClickHouse merges: read
+-- with FINAL (or GROUP BY ts, app, rec first) so a recent re-read isn't summed twice. Same for
+-- appid_raw's `events`.
+CREATE TABLE IF NOT EXISTS netsight.appid_stats
+(
+    ts        DateTime('UTC'),
+    app       LowCardinality(String),
+    tx_bytes  UInt64,
+    rx_bytes  UInt64,
+    rec       String,
+    sensor    LowCardinality(String)
+)
+ENGINE = ReplacingMergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (sensor, ts, app, rec)
+TTL ts + INTERVAL 400 DAY DELETE;
+
+-- A connection's endpoints in a fixed order, so a record and its reply (and Snort's view of either)
+-- give the same key: proto|lower ip#port|higher ip#port, IPv4 without the ::ffff: prefix.
+CREATE OR REPLACE FUNCTION netsight_conn_key AS (proto, ip1, port1, ip2, port2) -> concat(upper(proto), '|',
+    least(concat(replaceOne(toString(ip1), '::ffff:', ''), '#', toString(port1)),
+          concat(replaceOne(toString(ip2), '::ffff:', ''), '#', toString(port2))), '|',
+    greatest(concat(replaceOne(toString(ip1), '::ffff:', ''), '#', toString(port1)),
+             concat(replaceOne(toString(ip2), '::ffff:', ''), '#', toString(port2))));
+
+-- Snort OpenAppID's app per connection (appid_raw, above; optional), for conn.app. One name per
+-- connection: OpenAppID often reports a protocol (HTTPS, SSH) and an application (GitHub, OpenSSH) for
+-- the same one, so the non-generic name with the most events (summed over the connection) wins and the
+-- protocol is the fallback. The last 2 days only, to keep the dictionary small: older connections show
+-- no app.
+CREATE OR REPLACE DICTIONARY netsight.appid_conn
+(
+    key String,
+    app String
+)
+PRIMARY KEY key
+SOURCE(CLICKHOUSE(QUERY '
+    SELECT key, argMax(app, (app NOT IN (\'HTTPS\', \'HTTP\', \'SSL\', \'SSL client\', \'TLS\', \'SSH\', \'DNS\', \'QUIC\', \'TCP\', \'UDP\'), ev)) AS app
+    FROM (SELECT netsight_conn_key(proto, src_ip, src_port, dst_ip, dst_port) AS key, app, sum(events) AS ev
+          FROM netsight.appid_raw WHERE ts > now() - INTERVAL 2 DAY GROUP BY key, app)
+    GROUP BY key'))
+LAYOUT(COMPLEX_KEY_HASHED())
+LIFETIME(MIN 60 MAX 120);
+
 -- ── Investigator (manifests/netsight/investigator) ───────────────────────────────────────────
 -- One row per flow record, normalised to "local device <-> remote" so every investigation query
 -- sees the same columns. Internet records (in/out) put the home device on the local side; internal
@@ -467,7 +537,8 @@ SELECT
     if(direction = 'in', bytes, 0) AS down,
     if(direction = 'out', bytes, 0) AS up,
     packets,
-    '' AS rdevice
+    '' AS rdevice,
+    dictGetOrDefault('netsight.appid_conn', 'app', tuple(netsight_conn_key(proto, src_ip, src_port, dst_ip, dst_port)), '') AS app
 FROM netsight.flows_raw
 WHERE direction IN ('in', 'out')
 UNION ALL
@@ -489,7 +560,8 @@ SELECT
     toUInt64(0) AS down,
     bytes AS up,
     packets,
-    dst_mac AS rdevice
+    dst_mac AS rdevice,
+    dictGetOrDefault('netsight.appid_conn', 'app', tuple(netsight_conn_key(proto, src_ip, src_port, dst_ip, dst_port)), '') AS app
 FROM netsight.flows_raw
 WHERE direction = 'internal';
 
@@ -534,46 +606,3 @@ SOURCE(CLICKHOUSE(QUERY '
        AND (argMax(v, checked) = \'malicious\' OR argMax(r, checked) >= 50)'))
 LAYOUT(COMPLEX_KEY_HASHED())
 LIFETIME(MIN 120 MAX 300);
-
--- ── Snort OpenAppID (optional) ────────────────────────────────────────────────────────────────
--- Which application a connection was, as Snort 2's OpenAppID identified it on the router. Fed by ingest
--- (parser snort_appid) from lines a converter on the router writes from Snort's unified2 AppID alerts:
--- one row per connection 5-tuple, app and minute, with how many alerting packets it covered. Join to
--- flows_raw on the 5-tuple (either orientation) and time.
-CREATE TABLE IF NOT EXISTS netsight.appid_raw
-(
-    ts        DateTime64(3, 'UTC') CODEC(Delta, ZSTD(3)),
-    src_ip    IPv6,
-    dst_ip    IPv6,
-    src_port  UInt16,
-    dst_port  UInt16,
-    proto     LowCardinality(String),
-    app       LowCardinality(String),
-    events    UInt32,
-    sensor    LowCardinality(String)
-)
-ENGINE = ReplacingMergeTree
-PARTITION BY toDate(ts)
-ORDER BY (sensor, ts, src_ip, dst_ip, src_port, dst_port, proto, app)
-TTL toDateTime(ts) + INTERVAL 45 DAY DELETE
-SETTINGS ttl_only_drop_parts = 1;
-
--- OpenAppID's own per-app totals for each stats period (5 min by default; parser snort_appstats, from
--- u2openappid's output). Whole-sensor totals: Snort 2 doesn't break them down by client. Snort writes
--- several records for one app in one period, so query with sum(); `rec` (a hash of the source line)
--- keeps them apart while a re-read of the same line collapses, but only once ClickHouse merges: read
--- with FINAL (or GROUP BY ts, app, rec first) so a recent re-read isn't summed twice. Same for
--- appid_raw's `events`.
-CREATE TABLE IF NOT EXISTS netsight.appid_stats
-(
-    ts        DateTime('UTC'),
-    app       LowCardinality(String),
-    tx_bytes  UInt64,
-    rx_bytes  UInt64,
-    rec       String,
-    sensor    LowCardinality(String)
-)
-ENGINE = ReplacingMergeTree
-PARTITION BY toYYYYMM(ts)
-ORDER BY (sensor, ts, app, rec)
-TTL ts + INTERVAL 400 DAY DELETE;

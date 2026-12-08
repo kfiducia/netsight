@@ -154,6 +154,8 @@ FILTERS = {
     "proto":   ("proto", "String", "eq"),
     "dir":     ("direction", "String", "eq"),
     "rdevice": ("rdevice", "String", "eq"),
+    # Snort OpenAppID's name for the connection ('' = not identified; schema.sql netsight.appid_conn).
+    "app":     ("app", "String", "eq"),
     # "{service}" is filled in per request from the label rules (Q.service()).
     "service": ("{service}", "String", "eq"),
 }
@@ -172,6 +174,7 @@ DIMS = {
     "svcport": ("concat(proto, '/', toString(least(rport, local_port)))",
                 "concat(proto, '/', toString(least(rport, local_port)))", "svcport"),
     "service": ("{service}", "{service}", "service"),
+    "app":    ("app", "if(any(app) = '', '(not identified)', any(app))", "app"),
     # The home device on the other end of internal traffic; internet traffic has none.
     "rdevice": ("rdevice", "if(any(rdevice) != '', any(rname), if(countIf(direction = 'internal') = count(), "
                           "'(unknown device)', 'internet'))", "rdevice"),
@@ -454,6 +457,7 @@ def api_connections(qs):
         SELECT mac, any(device) AS device__, any(vlan) AS vlan__, local_ip, local_port, rip, rport, proto,
                any(rname) AS rname__, any(domain) AS domain__, any(asn) AS asn__, any(org) AS org__, any(cc) AS cc__,
                any(direction) AS direction__, any(rdevice) AS rdevice__, any({q.label()}) AS traffic_label__,
+               anyIf(app, app != '') AS app__,
                any({intel_sql('rip')}) AS ip_intel, any(if({intel_sql('rname')} != '', {intel_sql('rname')}, {intel_sql('domain')})) AS name_intel,
                toUnixTimestamp64Milli(min(ts)) AS first__, toUnixTimestamp64Milli(max(ts_end)) AS last__,
                sum(down) AS down__, sum(up) AS up__, sum(packets) AS packets__, count() AS records__
@@ -788,6 +792,11 @@ def api_suggest(qs):
         vals = [{"value": n, "label": names.get(n, "")} for n in site_vlans() + ["unlisted " + r["net"] for r in unlisted_networks()]
                 if text.lower() in n.lower() or text.lower() in names.get(n, "").lower()]
         return {"values": vals[:15]}
+    if key == "app":  # straight from the AppID table: conn.app would be a dictionary lookup per row
+        rows = ch("""SELECT app AS value, '' AS label, sum(events) AS events__ FROM netsight.appid_raw
+                     WHERE ts > now() - INTERVAL 2 DAY AND positionCaseInsensitive(app, {t:String}) > 0
+                     GROUP BY app ORDER BY events__ DESC LIMIT 15""", {"t": text})
+        return {"values": [{"value": r["value"], "label": ""} for r in rows]}
     col = FILTERS[key][0]
     label = {"device": "any(device)", "asn": "any(org)"}.get(key, "''")
     rows = ch(f"""

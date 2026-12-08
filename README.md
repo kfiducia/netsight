@@ -214,6 +214,10 @@ forwarders such as Cyros take a numeric `ts` as the line's time (a numeric `ts` 
 forwarders that don't). Emit in time order. Both tables
 collapse re-reads only when ClickHouse merges, so query them with `FINAL` before summing.
 
+In the Investigator, each connection Snort identified in the last 2 days shows its app (the
+`netsight.appid_conn` dictionary on the `conn` view: the specific name, such as GitHub, over the protocol,
+such as HTTPS). You can group and filter by `app`, and pick the "VLAN → device → app" diagram.
+
 **Threat intel** is `[intel]` in `site.toml`, and is off unless you set it:
 - `provider = "lists"` downloads the plain-text lists you name (`[[intel.lists]]`: FireHOL netsets,
   abuse.ch host files, adblock `||name^` lists) each run and matches them in the cluster, so nothing about

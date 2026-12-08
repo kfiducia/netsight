@@ -4,7 +4,7 @@
 // ── state ──────────────────────────────────────────────────────────────────────────────────
 const RANGES = { "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800, "30d": 2592000 };
 const LABELS = { device: "device", name: "name~", vlan: "vlan", ip: "ip", lip: "local ip", asn: "asn", org: "network~",
-  domain: "domain", host: "host~", port: "port", lport: "local port", cc: "country", proto: "proto", dir: "dir", rdevice: "to device", svcport: "service port", service: "service" };
+  domain: "domain", host: "host~", port: "port", lport: "local port", cc: "country", proto: "proto", dir: "dir", rdevice: "to device", svcport: "service port", service: "service", app: "app" };
 // "service" = your traffic label if one matches, else the domain, else the network.
 const DEFAULT_LEVELS = "vlan,device,service";
 // "Between devices" defaults to who talks to whom: the internet-side columns are all "home network" there.
@@ -19,6 +19,7 @@ const SANKEYS = {
   "service,device": "service → device",
   "vlan,device,org": "VLAN → device → network",
   "vlan,device,domain": "VLAN → device → domain",
+  "vlan,device,app": "VLAN → device → app (Snort AppID, last 2 days)",
   "device,domain,port": "device → domain → port",
   "org,domain,device": "network → domain → device",
   "cc,org,device": "country → network → device",
@@ -293,6 +294,7 @@ async function viewConnections(m) {
     { h: "", f: (r) => (r.direction === "internal" ? "⇄" : r.down > r.up * 4 ? "⇠" : r.up > r.down * 4 ? "⇢" : "⇄") },
     { h: "Remote", k: "rip", f: (r) => `${r.rdevice ? devEnt(r.rdevice, r.rname) : ent("ip", r.rip) + intelBadge(r.ip_intel)}<span class="dim">:</span>${ent("port", r.rport, `${r.rport}`, "", r.proto)} <span class="dim">${esc(r.proto)}</span>` },
     { h: "Looked up as", k: "rname", f: (r) => (r.rdevice ? '<span class="dim">home device</span>' : r.rname ? ent("host", r.rname) + intelBadge(r.name_intel) : '<span class="badge mut">no DNS</span>') + labelChips([r.traffic_label]) },
+    { h: "App", k: "app", f: (r) => (r.app ? ent("app", r.app, r.app, "app") : "") },
     C.org, C.cc, C.down, C.up,
     { h: "Pkts", k: "packets", cls: "num", f: (r) => num(r.packets) },
     { h: "Length", k: "len", cls: "num", v: (r) => r.last - r.first, f: (r) => dur((r.last - r.first) / 1000) },
@@ -300,11 +302,12 @@ async function viewConnections(m) {
 }
 
 // A group with an empty key: no DNS name, or (device it talks to) internet traffic / an unidentified receiver.
-const emptyKey = (by, r) => `<span class="dim">${by === "rdevice" ? esc(r.label) : "(no DNS name)"}</span>`;
+const emptyKey = (by, r) => `<span class="dim">${by === "rdevice" || by === "app" ? esc(r.label) : "(no DNS name)"}</span>`;
 
 async function viewRemotes(m, byDefault) {
   const by = byDefault || S.by;
   const opts = { service: "service (your labels)", ip: "IP address", host: "hostname", domain: "domain", org: "network (ASN)", cc: "country", port: "port",
+    app: "app (Snort AppID, last 2 days)",
     ...(S.scope !== "internet" || by === "rdevice" ? { rdevice: "device it talks to" } : {}),
     ...(S.scope !== "internet" || by === "svcport" ? { svcport: "service port (lower of the two)" } : {}) };
   const isDev = by === "device";
