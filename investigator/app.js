@@ -846,7 +846,8 @@ document.addEventListener("click", (e) => {
     e.preventDefault();
     // The unlisted-networks banner counts every flow, internet and between devices alike, so its links
     // open the "All" scope: under "Internet" a network seen only between devices would show nothing.
-    if (en.closest("#unlisted") && S.scope !== "all") { S.scope = "all"; S.levels = ""; }
+    // (Alt-click only hides that network, which needs no wider view.)
+    if (!e.altKey && en.closest("#unlisted") && S.scope !== "all") { S.scope = "all"; S.levels = ""; }
     return addFilter(en.dataset.k, e.altKey ? "!=" : "=", en.dataset.v);
   }
   const inf = e.target.closest(".info");
