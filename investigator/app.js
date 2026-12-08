@@ -19,7 +19,7 @@ const SANKEYS = {
   "service,device": "service → device",
   "vlan,device,org": "VLAN → device → network",
   "vlan,device,domain": "VLAN → device → domain",
-  "vlan,device,app": "VLAN → device → app (Snort AppID)",
+  "vlan,device,app": "VLAN → device → app (Snort AppID, last 2 days)",
   "device,domain,port": "device → domain → port",
   "org,domain,device": "network → domain → device",
   "cc,org,device": "country → network → device",

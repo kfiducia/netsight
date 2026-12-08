@@ -792,6 +792,11 @@ def api_suggest(qs):
         vals = [{"value": n, "label": names.get(n, "")} for n in site_vlans() + ["unlisted " + r["net"] for r in unlisted_networks()]
                 if text.lower() in n.lower() or text.lower() in names.get(n, "").lower()]
         return {"values": vals[:15]}
+    if key == "app":  # straight from the AppID table: conn.app would be a dictionary lookup per row
+        rows = ch("""SELECT app AS value, '' AS label, sum(events) AS events__ FROM netsight.appid_raw
+                     WHERE ts > now() - INTERVAL 2 DAY AND positionCaseInsensitive(app, {t:String}) > 0
+                     GROUP BY app ORDER BY events__ DESC LIMIT 15""", {"t": text})
+        return {"values": [{"value": r["value"], "label": ""} for r in rows]}
     col = FILTERS[key][0]
     label = {"device": "any(device)", "asn": "any(org)"}.get(key, "''")
     rows = ch(f"""
