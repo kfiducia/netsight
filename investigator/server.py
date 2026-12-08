@@ -484,7 +484,7 @@ def conv_extra(q, qs):
     vals = [qs.get(k, [None])[0] for k in keys]
     if all(v is None for v in vals):
         return None
-    if any(v is None for v in vals) or not vals[3].isdigit():
+    if any(v is None for v in vals) or not (vals[3].isascii() and vals[3].isdigit() and int(vals[3]) <= 65535):
         raise BadRequest("a conversation needs c_mac, c_remote, c_proto and a numeric c_port")
     mac, remote, proto, port = vals
     return (f"mac = {q.p(mac)} AND {CONV_REMOTE} = {q.p(remote)} AND proto = {q.p(proto)} "
@@ -501,12 +501,12 @@ def api_conversations(qs):
                {CONV_REMOTE} AS remote__, proto, {CONV_PORT} AS port__,
                any(rdevice) AS rdevice__, anyIf(rname, rname != '') AS rname__, any(rip) AS rip__,
                uniq(rip) AS rips__, any(domain) AS domain__,
-               any(asn) AS asn__, any(org) AS org__, any(cc) AS cc__, any(direction) AS direction__,
+               any(asn) AS asn__, any(org) AS org__, any(cc) AS cc__, uniq(asn) AS asns__, any(direction) AS direction__,
                any({q.label()}) AS traffic_label__,
                argMaxIf(app, NOT has({generic}, app), app != '') AS app__,
                any({intel_sql('rip')}) AS ip_intel,
                any(if({intel_sql('rname')} != '', {intel_sql('rname')}, {intel_sql('domain')})) AS name_intel,
-               uniq(local_ip, local_port, rip, rport) AS conns__, count() AS records__,
+               uniqExact(local_ip, local_port, rip, rport) AS conns__, count() AS records__,
                toUnixTimestamp64Milli(min(ts)) AS first__, toUnixTimestamp64Milli(max(ts_end)) AS last__,
                sum(down) AS down__, sum(up) AS up__, sum(packets) AS packets__
         FROM netsight.conn WHERE {q.where(extra=scope_extra(qs))}

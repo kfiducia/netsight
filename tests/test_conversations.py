@@ -100,8 +100,9 @@ class TestOneConversation(unittest.TestCase):
     def test_needs_all_four_keys_and_a_numeric_port(self):
         with self.assertRaises(server.BadRequest):
             server.api_connections(qs(c_mac="02:00:00:00:00:01"))
-        with self.assertRaises(server.BadRequest):
-            server.api_connections(self.conv(c_port="https"))
+        for bad in ("https", "²", "70000"):
+            with self.assertRaises(server.BadRequest, msg=bad):
+                server.api_connections(self.conv(c_port=bad))
 
 
 if __name__ == "__main__":

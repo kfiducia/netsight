@@ -344,7 +344,9 @@ async function viewConnections(m) {
   if (grouped) m.querySelector("#csort").onchange = (e) => { S.csort = e.target.value; writeState(); render(); };
   const body = m.querySelector(".body");
   if (!grouped) { table(body, (await api("connections", { limit: 800 })).rows, connCols(), "last"); return; }
-  const d = await api("conversations", { limit: 800, sort: S.csort });
+  // The rows are counted over this window; expanding one uses the same window, not a later "last hour".
+  const [from, to] = timeRange();
+  const d = await api("conversations", { limit: 800, sort: S.csort, from, to });
   table(body, d.rows, [
     { h: "Last", k: "last", cls: "t", f: (r) => when(r.last, true) },
     C.dev, C.vlan,
@@ -352,14 +354,16 @@ async function viewConnections(m) {
     { h: "Remote", k: "remote", f: remoteCell },
     { h: "Port", k: "port", f: (r) => ent("svcport", r.port, `${r.proto}/${r.port}`, "", r.proto) },
     { h: "App", k: "app", f: appCell },
-    C.org, C.cc,
+    // A name spanning several networks (a CDN): one of them would mislead, and clicking it would filter to part.
+    { h: "Network", k: "org", f: (r) => (r.asns > 1 ? `<span class="dim">${num(r.asns)} networks</span>` : orgEnt(r.asn, r.org)) },
+    { h: "CC", k: "cc", f: (r) => (r.asns > 1 ? "" : ent("cc", r.cc)) },
     { h: "Conns", k: "conns", cls: "num", f: (r) => num(r.conns) },
     C.down, C.up,
     { h: "Total", k: "bytes", cls: "num", v: (r) => r.down + r.up, f: (r) => bytes(r.down + r.up) },
     { h: "First", k: "first", cls: "t", f: (r) => when(r.first, true) },
   ], S.csort, async (r, td) => {
     try {
-      const c = await api("connections", { limit: 300, c_mac: r.mac, c_remote: r.remote, c_proto: r.proto, c_port: r.port });
+      const c = await api("connections", { limit: 300, from, to, c_mac: r.mac, c_remote: r.remote, c_proto: r.proto, c_port: r.port });
       td.innerHTML = c.rows.length >= 300 ? '<p class="dim small">The 300 most recent connections.</p>' : "";
       const box = document.createElement("div");
       td.appendChild(box);
