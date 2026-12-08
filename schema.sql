@@ -447,6 +447,33 @@ FROM netsight.flows_1h;
 -- sees the same columns. Internet records (in/out) put the home device on the local side; internal
 -- (inter-VLAN) records put the sender on the local side and the receiving device as the remote
 -- (rdevice = its MAC, rname = its friendly name). Names come from the live dictionaries.
+-- A connection's endpoints in a fixed order, so a record and its reply (and Snort's view of either)
+-- give the same key: proto|lower ip#port|higher ip#port, IPv4 without the ::ffff: prefix.
+CREATE OR REPLACE FUNCTION netsight_conn_key AS (proto, ip1, port1, ip2, port2) -> concat(upper(proto), '|',
+    least(concat(replaceOne(toString(ip1), '::ffff:', ''), '#', toString(port1)),
+          concat(replaceOne(toString(ip2), '::ffff:', ''), '#', toString(port2))), '|',
+    greatest(concat(replaceOne(toString(ip1), '::ffff:', ''), '#', toString(port1)),
+             concat(replaceOne(toString(ip2), '::ffff:', ''), '#', toString(port2))));
+
+-- Snort OpenAppID's app per connection (appid_raw, below; optional), for conn.app. One name per
+-- connection: OpenAppID often reports a protocol (HTTPS, SSH) and an application (GitHub, OpenSSH) for
+-- the same one, so the most-seen non-generic name wins and the protocol is the fallback. The last 2 days
+-- only, to keep the dictionary small: older connections show no app.
+CREATE OR REPLACE DICTIONARY netsight.appid_conn
+(
+    key String,
+    app String
+)
+PRIMARY KEY key
+SOURCE(CLICKHOUSE(QUERY '
+    SELECT netsight_conn_key(proto, src_ip, src_port, dst_ip, dst_port) AS key,
+           argMax(app, (app NOT IN (\'HTTPS\', \'HTTP\', \'SSL\', \'SSL client\', \'TLS\', \'SSH\', \'DNS\', \'QUIC\', \'TCP\', \'UDP\'), events)) AS app
+    FROM netsight.appid_raw
+    WHERE ts > now() - INTERVAL 2 DAY
+    GROUP BY key'))
+LAYOUT(COMPLEX_KEY_HASHED())
+LIFETIME(MIN 60 MAX 120);
+
 CREATE OR REPLACE VIEW netsight.conn AS
 SELECT
     ts, ts_end, direction,
@@ -467,7 +494,8 @@ SELECT
     if(direction = 'in', bytes, 0) AS down,
     if(direction = 'out', bytes, 0) AS up,
     packets,
-    '' AS rdevice
+    '' AS rdevice,
+    dictGetOrDefault('netsight.appid_conn', 'app', tuple(netsight_conn_key(proto, src_ip, src_port, dst_ip, dst_port)), '') AS app
 FROM netsight.flows_raw
 WHERE direction IN ('in', 'out')
 UNION ALL
@@ -489,7 +517,8 @@ SELECT
     toUInt64(0) AS down,
     bytes AS up,
     packets,
-    dst_mac AS rdevice
+    dst_mac AS rdevice,
+    dictGetOrDefault('netsight.appid_conn', 'app', tuple(netsight_conn_key(proto, src_ip, src_port, dst_ip, dst_port)), '') AS app
 FROM netsight.flows_raw
 WHERE direction = 'internal';
 
