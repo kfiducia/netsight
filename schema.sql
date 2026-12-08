@@ -565,6 +565,47 @@ SELECT
 FROM netsight.flows_raw
 WHERE direction = 'internal';
 
+-- ── First seen (the Investigator's NEW badges and "First ever") ─────────────────────────────────
+-- When each remote IP, domain, hostname, network, country, port, service port and device first and
+-- last appeared, keyed the way the Investigator groups them (investigator/server.py DIMS). Looking this up
+-- for a list of keys is a primary-key read; the alternative, min(ts) over every retained connection,
+-- reads all of netsight.conn (whose domain and hostname come from dictionaries at query time, so no
+-- insert-time materialized view can key on them).
+CREATE TABLE IF NOT EXISTS netsight.first_seen
+(
+    dim   LowCardinality(String),
+    key   String,
+    first SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
+    last  SimpleAggregateFunction(max, DateTime64(3, 'UTC'))
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (dim, key)
+TTL toDateTime(last) + INTERVAL 400 DAY DELETE;
+
+-- One-off fill from the connections already kept: only while the table has no history (a new table, or
+-- one whose fill never finished), so later schema runs skip it. min/max make a repeat harmless.
+INSERT INTO netsight.first_seen
+SELECT d.1 AS dim, d.2 AS key, min(ts) AS first, max(ts) AS last
+FROM netsight.conn
+ARRAY JOIN [('ip', rip), ('domain', domain), ('host', rname), ('org', if(asn = 0, '', toString(asn))), ('cc', cc),
+            ('port', concat(proto, '/', toString(rport))), ('svcport', concat(proto, '/', toString(least(rport, local_port)))),
+            ('device', mac), ('rdevice', rdevice)] AS d
+WHERE d.2 != '' AND (SELECT count() FROM netsight.first_seen WHERE first < now() - INTERVAL 1 DAY) = 0
+GROUP BY dim, key;
+
+-- Then keep it current: every hour, the last 3 hours (overlapping, so a late or skipped refresh loses
+-- nothing). Keys seen since the last refresh aren't in the table yet; the Investigator treats a missing
+-- key as first seen in the window it is showing, which is then true.
+CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.first_seen_mv
+REFRESH EVERY 1 HOUR APPEND TO netsight.first_seen AS
+SELECT d.1 AS dim, d.2 AS key, min(ts) AS first, max(ts) AS last
+FROM netsight.conn
+ARRAY JOIN [('ip', rip), ('domain', domain), ('host', rname), ('org', if(asn = 0, '', toString(asn))), ('cc', cc),
+            ('port', concat(proto, '/', toString(rport))), ('svcport', concat(proto, '/', toString(least(rport, local_port)))),
+            ('device', mac), ('rdevice', rdevice)] AS d
+WHERE ts > now() - INTERVAL 3 HOUR AND d.2 != ''
+GROUP BY dim, key;
+
 -- ── Threat intel (cytr.io) ───────────────────────────────────────────────────────────────────
 -- intel-sync (CronJob) checks every remote IPv4 and DNS name Netsight sees against the public cytr.io
 -- API (POST /v1/bulk, then /v1/{ip,domain}/X for detail on listed ones) and caches the verdicts here.

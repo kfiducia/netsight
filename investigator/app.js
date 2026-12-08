@@ -230,6 +230,7 @@ function table(el, rows, cols, defaultSort, expand) {
     }));
   }
   draw();
+  return draw; // redraw with the same sort, e.g. after rows gained data
 }
 const C = {
   dev: { h: "Device", k: "device", f: (r) => devEnt(r.mac, r.device) },
@@ -297,13 +298,17 @@ async function viewOverview(m) {
   if (ser.status === "fulfilled") timeline(m.querySelector("#tl"), ser.value.rows, ser.value.bucket); else m.querySelector("#tl").innerHTML = err(ser.reason);
   if (sk.status === "fulfilled") { if (sk.value.links.length) sankey(m.querySelector("#sk"), sk.value); else m.querySelector("#sk").innerHTML = '<div class="empty">No traffic matches</div>'; }
   else m.querySelector("#sk").innerHTML = err(sk.reason);
+  const [from] = timeRange();
   tops().forEach(async ([by]) => {
     const el = m.querySelector("#top-" + by);
-    try {
-      const g = await api("group", { by, limit: 10 });
+    let g;
+    const draw = () => {
       const max = Math.max(1, ...g.rows.map((r) => r.down + r.up));
       el.innerHTML = g.rows.map((r) => `<li><span>${r.key === "" ? emptyKey(by, r) : ent(g.filter, r.key, r.label)}${labelChips(r.traffic_labels)} ${r.new ? '<span class="badge new">NEW</span>' : ""}</span><span class="n">${bytes(r.down + r.up)}${devCount(by, r.devices)}</span><i class="bar" style="width:${(100 * (r.down + r.up)) / max}%"></i></li>`).join("") || '<li class="dim">none</li>';
-    } catch (e) { el.innerHTML = err(e); }
+    };
+    try { g = await api("group", { by, limit: 10 }); draw(); } catch (e) { el.innerHTML = err(e); return; }
+    // NEW badges arrive after the list: best-effort, a failed lookup just leaves them off.
+    firstSeen(by, g.rows, from).then((ok) => ok && el.isConnected && draw()).catch(() => {});
   });
 }
 
@@ -375,6 +380,31 @@ async function viewConnections(m) {
 // A group with an empty key: no DNS name, or (device it talks to) internet traffic / an unidentified receiver.
 const emptyKey = (by, r) => `<span class="dim">${by === "rdevice" || by === "app" ? esc(r.label) : "(no DNS name)"}</span>`;
 
+// When each key of a group list was first seen ("NEW", "First ever"): netsight.first_seen, looked up
+// after the list is drawn. Sets r.first_ever and r.new on the rows; false when `by` has no such data.
+const FIRST_SEEN = new Set(["ip", "domain", "host", "org", "cc", "port", "svcport", "device", "rdevice"]);
+async function firstSeen(by, rows, from) {
+  // "" (no DNS name, internet) and network 0 (unknown) aren't things that can be new.
+  const known = (r) => r.key !== "" && !(by === "org" && r.key === "0");
+  const keys = rows.filter(known).map((r) => r.key);
+  if (!FIRST_SEEN.has(by) || !keys.length) return false;
+  // Batches of up to 100 keys stay under the server's limits (200 keys, a 16 KB body).
+  const batches = [[]]; let size = 0;
+  for (const k of keys) {
+    if (batches.at(-1).length >= 100 || size + k.length > 12000) { batches.push([]); size = 0; }
+    batches.at(-1).push(k); size += k.length + 4;
+  }
+  const ever = {};
+  for (const b of batches) Object.assign(ever, (await apiPost("firstseen", { by, keys: b })).ever);
+  for (const r of rows) {
+    if (!known(r)) { r.first_ever = null; r.new = false; continue; }
+    // Not in the table yet = first seen since its last (hourly) refresh: within this window.
+    r.first_ever = Math.min(ever[r.key] ?? Infinity, r.first);
+    r.new = r.first_ever >= from;
+  }
+  return true;
+}
+
 async function viewRemotes(m, byDefault) {
   const by = byDefault || S.by;
   const opts = { service: "service (your labels)", ip: "IP address", host: "hostname", domain: "domain", org: "network (ASN)", cc: "country", port: "port",
@@ -386,6 +416,7 @@ async function viewRemotes(m, byDefault) {
     isDev ? "" : `group by <select id="by">${Object.entries(opts).map(([k, v]) => `<option value="${k}" ${k === by ? "selected" : ""}>${v}</option>`).join("")}</select>`);
   if (!isDev) m.querySelector("#by").onchange = (e) => { S.by = e.target.value; writeState(); render(); };
   const body = m.querySelector(".body");
+  const [from] = timeRange();
   const d = await api("group", { by, limit: 500 });
   const keyCol = { h: isDev ? "Device" : opts[by], k: "label", f: (r) => (isDev ? devEnt(r.key, r.label) : by === "org" ? orgEnt(r.asn, r.org) : r.key === "" ? emptyKey(by, r) : ent(d.filter, r.key, r.label) + intelBadge(r.intel)) +
     (by !== "service" && !isDev ? labelChips(r.traffic_labels) : "") +
@@ -401,7 +432,9 @@ async function viewRemotes(m, byDefault) {
   if (by !== "cc" && !isDev) cols.push(C.cc);
   cols.push(C.down, C.up, C.records, C.first, C.last,
     { h: "First ever", k: "first_ever", cls: "t", f: (r) => (r.first_ever ? ago(r.first_ever) : "") });
-  table(body, d.rows, cols);
+  const redraw = table(body, d.rows, cols);
+  // "NEW" and "First ever" fill in after the table is drawn (best-effort).
+  firstSeen(by, d.rows, from).then((ok) => ok && body.isConnected && redraw()).catch(() => {});
 }
 
 async function viewDNS(m) {

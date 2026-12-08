@@ -434,20 +434,32 @@ def api_group(qs):
                {intel_sql('toString(' + expr + ')') if by in ('ip', 'host', 'domain') else "''"} AS intel
         FROM netsight.conn WHERE {q.where(extra=scope_extra(qs))}
         GROUP BY key ORDER BY {sort} DESC LIMIT {limit}""", q.params)
-    # "New": the key's first appearance anywhere in retained history falls inside this window.
-    # Not "service": its expr holds q's parameter names, which q2 below doesn't have.
-    if rows and by in ("ip", "domain", "host", "org", "cc", "port", "svcport", "device", "rdevice"):
-        q2 = Q(qs)
-        keys = [r["key"] for r in rows]
-        firsts = ch(f"""
-            SELECT toString({expr}) AS key, toUnixTimestamp(min(ts)) AS ever
-            FROM netsight.conn WHERE ts > now() - INTERVAL 45 DAY AND toString({expr}) IN {q2.p(keys, 'Array(String)')}
-            GROUP BY key""", q2.params)
-        ever = {f["key"]: f["ever"] for f in firsts}
-        for r in rows:
-            r["first_ever"] = ever.get(r["key"])
-            r["new"] = bool(r["first_ever"] and r["first_ever"] >= q.t_from)
+    # When each key was first seen ("NEW", "First ever") comes from POST /api/firstseen, after the list is
+    # drawn, so that lookup never holds the list up.
     return {"by": by, "filter": fkey, "rows": rows}
+
+
+# Dimensions netsight.first_seen keys (schema.sql), with keys spelled as api_group returns them.
+FIRST_SEEN_DIMS = ("ip", "domain", "host", "org", "cc", "port", "svcport", "device", "rdevice")
+FIRST_SEEN_MAX_KEYS = 200
+
+
+def api_firstseen(user, body):
+    """{"by": dim, "keys": [...]} -> {"ever": {key: unix time first seen}}. Keys not in the table yet (first
+    seen since its last hourly refresh) are left out; the caller treats them as first seen in its window."""
+    by, keys = body.get("by"), body.get("keys")
+    if by not in FIRST_SEEN_DIMS:
+        raise BadRequest("bad group")
+    if not isinstance(keys, list) or len(keys) > FIRST_SEEN_MAX_KEYS or not all(isinstance(k, str) for k in keys):
+        raise BadRequest(f"keys must be a list of at most {FIRST_SEEN_MAX_KEYS} strings")
+    if not keys:
+        return {"by": by, "ever": {}}
+    q = Q({})
+    rows = ch(f"""
+        SELECT key, toUnixTimestamp(min(first)) AS ever
+        FROM netsight.first_seen WHERE dim = {q.p(by)} AND key IN {q.p(keys, 'Array(String)')}
+        GROUP BY key""", q.params)
+    return {"by": by, "ever": {r["key"]: r["ever"] for r in rows}}
 
 
 def api_connections(qs):
@@ -1635,7 +1647,9 @@ ROUTES = {"/api/summary": api_summary, "/api/series": api_series, "/api/sankey":
 # the CSRF check in do_POST.
 USER_GET_ROUTES = {"/api/settings": api_settings_get, "/api/labels": api_labels_get, "/api/vlans": api_vlans_get}
 POST_ROUTES = {"/api/settings": api_settings_save, "/api/settings/test": api_settings_test, "/api/explain": api_explain,
-               "/api/labels": api_labels_save, "/api/labels/delete": api_labels_delete, "/api/vlans": api_vlans_save}
+               "/api/labels": api_labels_save, "/api/labels/delete": api_labels_delete, "/api/vlans": api_vlans_save,
+               # A read, but a POST: a long key list doesn't fit in a URL.
+               "/api/firstseen": api_firstseen}
 
 
 # Sent with every page and API response. Everything the page loads is served from here (ECharts and the
