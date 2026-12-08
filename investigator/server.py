@@ -453,6 +453,7 @@ def api_group(qs):
 def api_connections(qs):
     q = Q(qs)
     limit = max(10, min(int(qs.get("limit", ["300"])[0]), 2000))
+    extra = " AND ".join(x for x in (scope_extra(qs), conv_extra(q, qs)) if x) or None
     rows = ch(f"""
         SELECT mac, any(device) AS device__, any(vlan) AS vlan__, local_ip, local_port, rip, rport, proto,
                any(rname) AS rname__, any(domain) AS domain__, any(asn) AS asn__, any(org) AS org__, any(cc) AS cc__,
@@ -461,9 +462,56 @@ def api_connections(qs):
                any({intel_sql('rip')}) AS ip_intel, any(if({intel_sql('rname')} != '', {intel_sql('rname')}, {intel_sql('domain')})) AS name_intel,
                toUnixTimestamp64Milli(min(ts)) AS first__, toUnixTimestamp64Milli(max(ts_end)) AS last__,
                sum(down) AS down__, sum(up) AS up__, sum(packets) AS packets__, count() AS records__
-        FROM netsight.conn WHERE {q.where(extra=scope_extra(qs))}
+        FROM netsight.conn WHERE {q.where(extra=extra)}
         GROUP BY mac, local_ip, local_port, rip, rport, proto
         ORDER BY last__ DESC LIMIT {limit}""", q.params)
+    return {"rows": rows}
+
+
+# A conversation: one device, one remote, one service. The remote is the home device it talks to
+# (Between devices), else the name it was looked up as, else its IP; so a service behind many IPs
+# (a CDN) is one conversation. The service port is the lower of the two ports, as for svcport.
+CONV_REMOTE = "if(rdevice != '', rdevice, if(rname != '', rname, rip))"
+CONV_PORT = "least(rport, local_port)"
+# Names OpenAppID gives a protocol rather than an application (schema.sql netsight.appid_conn uses the
+# same list): a conversation shows an application if any of its connections had one.
+GENERIC_APPS = ["HTTPS", "HTTP", "SSL", "SSL client", "TLS", "SSH", "DNS", "QUIC", "TCP", "UDP"]
+
+
+def conv_extra(q, qs):
+    """WHERE clause for one conversation's connections (c_mac, c_remote, c_proto, c_port), or None."""
+    keys = ("c_mac", "c_remote", "c_proto", "c_port")
+    vals = [qs.get(k, [None])[0] for k in keys]
+    if all(v is None for v in vals):
+        return None
+    if any(v is None for v in vals) or not (vals[3].isascii() and vals[3].isdigit() and int(vals[3]) <= 65535):
+        raise BadRequest("a conversation needs c_mac, c_remote, c_proto and a numeric c_port")
+    mac, remote, proto, port = vals
+    return (f"mac = {q.p(mac)} AND {CONV_REMOTE} = {q.p(remote)} AND proto = {q.p(proto)} "
+            f"AND {CONV_PORT} = {q.p(int(port), 'UInt16')}")
+
+
+def api_conversations(qs):
+    q = Q(qs)
+    limit = max(10, min(int(qs.get("limit", ["800"])[0]), 2000))
+    sort = {"bytes": "down__ + up__", "last": "last__", "conns": "conns__"}.get(qs.get("sort", ["last"])[0], "last__")
+    generic = q.p(GENERIC_APPS, "Array(String)")
+    rows = ch(f"""
+        SELECT mac, any(device) AS device__, any(vlan) AS vlan__,
+               {CONV_REMOTE} AS remote__, proto, {CONV_PORT} AS port__,
+               any(rdevice) AS rdevice__, anyIf(rname, rname != '') AS rname__, any(rip) AS rip__,
+               uniq(rip) AS rips__, any(domain) AS domain__,
+               any(asn) AS asn__, any(org) AS org__, any(cc) AS cc__, uniq(asn) AS asns__, any(direction) AS direction__,
+               any({q.label()}) AS traffic_label__,
+               argMaxIf(app, NOT has({generic}, app), app != '') AS app__,
+               any({intel_sql('rip')}) AS ip_intel,
+               any(if({intel_sql('rname')} != '', {intel_sql('rname')}, {intel_sql('domain')})) AS name_intel,
+               uniqExact(local_ip, local_port, rip, rport) AS conns__, count() AS records__,
+               toUnixTimestamp64Milli(min(ts)) AS first__, toUnixTimestamp64Milli(max(ts_end)) AS last__,
+               sum(down) AS down__, sum(up) AS up__, sum(packets) AS packets__
+        FROM netsight.conn WHERE {q.where(extra=scope_extra(qs))}
+        GROUP BY mac, remote__, proto, port__
+        ORDER BY {sort} DESC LIMIT {limit}""", q.params)
     return {"rows": rows}
 
 
@@ -1579,7 +1627,8 @@ def api_explain(user, body):
 
 
 ROUTES = {"/api/summary": api_summary, "/api/series": api_series, "/api/sankey": api_sankey,
-          "/api/group": api_group, "/api/connections": api_connections, "/api/dns": api_dns,
+          "/api/group": api_group, "/api/connections": api_connections,
+          "/api/conversations": api_conversations, "/api/dns": api_dns,
           "/api/alerts": api_alerts, "/api/entity": api_entity, "/api/hunt": api_hunt,
           "/api/suggest": api_suggest, "/api/intel": api_intel}
 # Per-user handlers: fn(user, json_body). POSTs change state or spend LLM tokens, so they also get

@@ -47,6 +47,9 @@ function readState() {
     top: +u.get("top") || 15,
     by: u.get("by") || "ip",
     hunt: u.get("hunt") || "",
+    // Connections tab: "" = grouped into conversations, "all" = every connection; and the grouped sort.
+    cview: u.get("cview") === "all" ? "all" : "",
+    csort: ["bytes", "conns"].includes(u.get("csort")) ? u.get("csort") : "last",
   };
 }
 function writeState(push = true) {
@@ -59,6 +62,8 @@ function writeState(push = true) {
   if (S.top !== 15) u.set("top", S.top);
   if (S.by !== "ip") u.set("by", S.by);
   if (S.hunt) u.set("hunt", S.hunt);
+  if (S.cview) u.set("cview", S.cview);
+  if (S.csort !== "last") u.set("csort", S.csort);
   const url = location.pathname + "?" + u.toString();
   push ? history.pushState(null, "", url) : history.replaceState(null, "", url);
 }
@@ -206,14 +211,23 @@ function sankey(el, data) {
 
 // ── tables ─────────────────────────────────────────────────────────────────────────────────
 // cols: [{h, k (sort key), f (row -> html), num?}]
-function table(el, rows, cols, defaultSort) {
+// expand (optional): (row, td) => fill td, a full-width cell opened under the row by its ▸ button.
+function table(el, rows, cols, defaultSort, expand) {
   let sort = defaultSort || null, asc = false;
+  const span = cols.length + (expand ? 1 : 0);
   function draw() {
     const data = rows.slice();
     if (sort) { const col = cols.find((c) => c.k === sort); data.sort((a, b) => { const x = col.v ? col.v(a) : a[sort], y = col.v ? col.v(b) : b[sort]; return (x > y ? 1 : x < y ? -1 : 0) * (asc ? 1 : -1); }); }
-    el.innerHTML = `<div class="tablewrap"><table><thead><tr>${cols.map((c) => `<th data-s="${c.k || ""}" class="${c.k && c.k === sort ? "sorted" + (asc ? " asc" : "") : ""}">${c.h}</th>`).join("")}</tr></thead><tbody>${
-      data.map((r) => `<tr>${cols.map((c) => `<td class="${c.cls || ""}">${c.f(r)}</td>`).join("")}</tr>`).join("") || `<tr><td colspan="${cols.length}" class="empty">Nothing matches</td></tr>`}</tbody></table></div>`;
+    el.innerHTML = `<div class="tablewrap"><table><thead><tr>${expand ? "<th></th>" : ""}${cols.map((c) => `<th data-s="${c.k || ""}" class="${c.k && c.k === sort ? "sorted" + (asc ? " asc" : "") : ""}">${c.h}</th>`).join("")}</tr></thead><tbody>${
+      data.map((r, i) => `<tr>${expand ? `<td class="exp"><button class="exp" data-i="${i}" aria-expanded="false" title="Show each connection">▸</button></td>` : ""}${cols.map((c) => `<td class="${c.cls || ""}">${c.f(r)}</td>`).join("")}</tr>`).join("") || `<tr><td colspan="${span}" class="empty">Nothing matches</td></tr>`}</tbody></table></div>`;
     el.querySelectorAll("th[data-s]").forEach((th) => th.addEventListener("click", () => { const k = th.dataset.s; if (!k) return; if (sort === k) asc = !asc; else { sort = k; asc = false; } draw(); }));
+    if (expand) el.querySelectorAll("button.exp").forEach((b) => b.addEventListener("click", () => {
+      const tr = b.closest("tr"), open = b.getAttribute("aria-expanded") === "true";
+      b.setAttribute("aria-expanded", String(!open)); b.textContent = open ? "▸" : "▾";
+      if (open) { if (tr.nextElementSibling?.classList.contains("detail")) tr.nextElementSibling.remove(); return; }
+      tr.insertAdjacentHTML("afterend", `<tr class="detail"><td colspan="${span}">${LOADING}</td></tr>`);
+      expand(data[+b.dataset.i], tr.nextElementSibling.firstElementChild);
+    }));
   }
   draw();
 }
@@ -293,22 +307,69 @@ async function viewOverview(m) {
   });
 }
 
+const appCell = (r) => (r.app ? ent("app", r.app, r.app, "app") : "");
+const dirArrow = (r) => (r.direction === "internal" ? "⇄" : r.down > r.up * 4 ? "⇠" : r.up > r.down * 4 ? "⇢" : "⇄");
+// One row per connection (both directions merged). `inGroup` drops the columns its conversation already shows.
+function connCols(inGroup = false) {
+  return [
+    { h: "Last", k: "last", cls: "t", f: (r) => when(r.last, true) },
+    ...(inGroup ? [] : [C.dev, C.vlan]),
+    { h: "Local", k: "local_port", f: (r) => `${ent("lip", r.local_ip)}<span class="dim">:</span>${ent("lport", r.local_port, null, "", r.proto)}` },
+    { h: "", f: dirArrow },
+    { h: "Remote", k: "rip", f: (r) => `${r.rdevice ? devEnt(r.rdevice, r.rname) : ent("ip", r.rip) + intelBadge(r.ip_intel)}<span class="dim">:</span>${ent("port", r.rport, `${r.rport}`, "", r.proto)} <span class="dim">${esc(r.proto)}</span>` },
+    ...(inGroup ? [] : [{ h: "Looked up as", k: "rname", f: (r) => (r.rdevice ? '<span class="dim">home device</span>' : r.rname ? ent("host", r.rname) + intelBadge(r.name_intel) : '<span class="badge mut">no DNS</span>') + labelChips([r.traffic_label]) }]),
+    { h: "App", k: "app", f: appCell },
+    ...(inGroup ? [] : [C.org, C.cc]), C.down, C.up,
+    { h: "Pkts", k: "packets", cls: "num", f: (r) => num(r.packets) },
+    { h: "Length", k: "len", cls: "num", v: (r) => r.last - r.first, f: (r) => dur((r.last - r.first) / 1000) },
+  ];
+}
+
+// A conversation: one device talking to one remote (home device, else hostname, else IP) on one service port.
+function remoteCell(r) {
+  const who = r.rdevice ? devEnt(r.rdevice, r.rname) : r.rname ? ent("host", r.rname) + intelBadge(r.name_intel) : ent("ip", r.rip) + intelBadge(r.ip_intel);
+  const ips = !r.rdevice && r.rips > 1 ? ` <span class="badge mut" title="Different remote IPs in this conversation">${num(r.rips)} IPs</span>` : "";
+  return who + ips + labelChips([r.traffic_label]);
+}
+const CONV_SORTS = { last: "most recent", bytes: "most data", conns: "most connections" };
+
 async function viewConnections(m) {
-  m.innerHTML = panel("Connections <span class='dim'>(both directions merged per connection, newest first)</span>");
+  const grouped = S.cview !== "all";
+  const ctl = `<select id="cview" aria-label="Show"><option value="">grouped into conversations</option><option value="all" ${grouped ? "" : "selected"}>every connection</option></select>` +
+    (grouped ? ` <select id="csort" aria-label="Which conversations">${Object.entries(CONV_SORTS).map(([k, v]) => `<option value="${k}" ${k === S.csort ? "selected" : ""}>${v}</option>`).join("")}</select>` : "");
+  m.innerHTML = panel(grouped
+    ? "Connections <span class='dim'>(one row per device, remote and service port; ▸ shows each connection)</span>"
+    : "Connections <span class='dim'>(both directions merged per connection, newest first)</span>", ctl);
+  m.querySelector("#cview").onchange = (e) => { S.cview = e.target.value; writeState(); render(); };
+  if (grouped) m.querySelector("#csort").onchange = (e) => { S.csort = e.target.value; writeState(); render(); };
   const body = m.querySelector(".body");
-  const d = await api("connections", { limit: 800 });
+  if (!grouped) { table(body, (await api("connections", { limit: 800 })).rows, connCols(), "last"); return; }
+  // The rows are counted over this window; expanding one uses the same window, not a later "last hour".
+  const [from, to] = timeRange();
+  const d = await api("conversations", { limit: 800, sort: S.csort, from, to });
   table(body, d.rows, [
     { h: "Last", k: "last", cls: "t", f: (r) => when(r.last, true) },
     C.dev, C.vlan,
-    { h: "Local", k: "local_port", f: (r) => `${ent("lip", r.local_ip)}<span class="dim">:</span>${ent("lport", r.local_port, null, "", r.proto)}` },
-    { h: "", f: (r) => (r.direction === "internal" ? "⇄" : r.down > r.up * 4 ? "⇠" : r.up > r.down * 4 ? "⇢" : "⇄") },
-    { h: "Remote", k: "rip", f: (r) => `${r.rdevice ? devEnt(r.rdevice, r.rname) : ent("ip", r.rip) + intelBadge(r.ip_intel)}<span class="dim">:</span>${ent("port", r.rport, `${r.rport}`, "", r.proto)} <span class="dim">${esc(r.proto)}</span>` },
-    { h: "Looked up as", k: "rname", f: (r) => (r.rdevice ? '<span class="dim">home device</span>' : r.rname ? ent("host", r.rname) + intelBadge(r.name_intel) : '<span class="badge mut">no DNS</span>') + labelChips([r.traffic_label]) },
-    { h: "App", k: "app", f: (r) => (r.app ? ent("app", r.app, r.app, "app") : "") },
-    C.org, C.cc, C.down, C.up,
-    { h: "Pkts", k: "packets", cls: "num", f: (r) => num(r.packets) },
-    { h: "Length", k: "len", cls: "num", v: (r) => r.last - r.first, f: (r) => dur((r.last - r.first) / 1000) },
-  ], "last");
+    { h: "", f: dirArrow },
+    { h: "Remote", k: "remote", f: remoteCell },
+    { h: "Port", k: "port", f: (r) => ent("svcport", r.port, `${r.proto}/${r.port}`, "", r.proto) },
+    { h: "App", k: "app", f: appCell },
+    // A name spanning several networks (a CDN): one of them would mislead, and clicking it would filter to part.
+    { h: "Network", k: "org", f: (r) => (r.asns > 1 ? `<span class="dim">${num(r.asns)} networks</span>` : orgEnt(r.asn, r.org)) },
+    { h: "CC", k: "cc", f: (r) => (r.asns > 1 ? "" : ent("cc", r.cc)) },
+    { h: "Conns", k: "conns", cls: "num", f: (r) => num(r.conns) },
+    C.down, C.up,
+    { h: "Total", k: "bytes", cls: "num", v: (r) => r.down + r.up, f: (r) => bytes(r.down + r.up) },
+    { h: "First", k: "first", cls: "t", f: (r) => when(r.first, true) },
+  ], S.csort, async (r, td) => {
+    try {
+      const c = await api("connections", { limit: 300, from, to, c_mac: r.mac, c_remote: r.remote, c_proto: r.proto, c_port: r.port });
+      td.innerHTML = c.rows.length >= 300 ? '<p class="dim small">The 300 most recent connections.</p>' : "";
+      const box = document.createElement("div");
+      td.appendChild(box);
+      table(box, c.rows, connCols(true), "last");
+    } catch (e) { td.innerHTML = err(e); }
+  });
 }
 
 // A group with an empty key: no DNS name, or (device it talks to) internet traffic / an unidentified receiver.
