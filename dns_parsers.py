@@ -1,7 +1,8 @@
-"""Parsers: turn one source's lines into Netsight rows (dns_raw or hostmap_raw).
+"""Parsers: turn one source's lines into Netsight rows (dns_raw, hostmap_raw, or the Snort AppID tables).
 
 Each parser is a class with:
-    table      "dns" (-> netsight.dns_raw) or "hostmap" (-> netsight.hostmap_raw)
+    table      "dns" (-> netsight.dns_raw), "hostmap" (-> netsight.hostmap_raw), "appid" (-> netsight.appid_raw)
+               or "appstats" (-> netsight.appid_stats)
     feed(line) -> list of rows (may be empty: stateful parsers wait for the reply); the HTTP API parsers
                   (adguard_api, pihole_api) take one decoded JSON item (a dict) instead of a line
     flush()    -> rows still pending (called when a source goes quiet, and before exit)
@@ -437,6 +438,56 @@ class DnsmasqLeases(Parser):
                  "host": "" if parts[3] == "*" else parts[3]}]
 
 
+# ── Snort OpenAppID ───────────────────────────────────────────────────────────────────────────
+# Lines a converter on the router writes from Snort 2's binary logs (see the README's "Snort OpenAppID").
+
+IP_PROTOS = {1: "ICMP", 6: "TCP", 17: "UDP", 58: "ICMPv6"}
+_KV = re.compile(r'(\w+)="([^"]*)"')
+
+
+def _proto(p):
+    """Protocol number or name -> the name flows_raw uses (TCP, UDP...)."""
+    s = str(p if p is not None else "").strip()
+    return IP_PROTOS.get(int(s), s) if s.isdigit() else s.upper()
+
+
+class SnortAppId(Parser):
+    """Per-connection app names: JSON lines {"ts", "src", "dst", "sport", "dport", "proto", "app",
+    "events"?}, one per connection 5-tuple, app and minute (events = the alerting packets it covers)."""
+    table = "appid"
+
+    def feed(self, line):
+        d = json.loads(line)
+        app = str(d.get("app") or "").strip()
+        if not app or not d.get("src") or not d.get("dst"):
+            return []
+        return [{"ts": ts_str(float(d["ts"])), "src_ip": as_v6(str(d["src"])), "dst_ip": as_v6(str(d["dst"])),
+                 "src_port": int(d.get("sport") or 0), "dst_port": int(d.get("dport") or 0),
+                 "proto": _proto(d.get("proto")), "app": app[:100], "events": int(d.get("events") or 1),
+                 "sensor": self.sensor}]
+
+
+class SnortAppStats(Parser):
+    """OpenAppID per-app totals per stats period (several records per app and period: they add up):
+    u2openappid's output as-is
+    (statTime="1796694300",appName="HTTPS",txBytes="732803",rxBytes="1447511"), or the same as JSON
+    {"ts", "app", "tx", "rx"}."""
+    table = "appstats"
+
+    def feed(self, line):
+        line = line.strip()
+        if line.startswith("{"):
+            d = json.loads(line)
+            ts, app, tx, rx = d.get("ts"), d.get("app"), d.get("tx"), d.get("rx")
+        else:
+            d = dict(_KV.findall(line))
+            ts, app, tx, rx = d.get("statTime"), d.get("appName"), d.get("txBytes"), d.get("rxBytes")
+        if not ts or not app:
+            return []
+        return [{"ts": ts_str(float(ts))[:19], "app": str(app)[:100], "tx_bytes": int(tx or 0),
+                 "rx_bytes": int(rx or 0), "rec": synth_uid(self.sensor, line), "sensor": self.sensor}]
+
+
 PARSERS = {
     "zeek_dns": ZeekDNS,
     "net_hostmap": NetHostmap,
@@ -446,4 +497,6 @@ PARSERS = {
     "dnsmasq": Dnsmasq,
     "pihole": Dnsmasq,
     "dnsmasq_leases": DnsmasqLeases,
+    "snort_appid": SnortAppId,
+    "snort_appstats": SnortAppStats,
 }

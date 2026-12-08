@@ -75,7 +75,8 @@ url = "https://urlhaus.abuse.ch/downloads/hostfile/"
 # Where DNS lookups and IP -> MAC data come from (ingest.py). One [[ingest]] table per source.
 #   source:  loki (read a Loki stream) | file (tail a log; follows rotation) | snapshot (re-read a file)
 #            | adguard_api / pihole_api (poll the blocker's HTTP API: nothing to mount; see the end)
-#   parser:  zeek_dns, net_hostmap, adguard, pihole (= dnsmasq), dnsmasq_leases (API sources need none)
+#   parser:  zeek_dns, net_hostmap, adguard, pihole (= dnsmasq), dnsmasq_leases (API sources need none),
+#            snort_appid, snort_appstats (Snort OpenAppID, see the end)
 # Lookups from IP-only sources (AdGuard, Pi-hole) get their device's MAC from the DHCP leases below,
 # so add a leases snapshot if your blocker is also your DHCP server. Blocked lookups from AdGuard and
 # Pi-hole are recorded with the answer 0.0.0.0 (see dns.sinkhole_answers above).
@@ -117,3 +118,15 @@ interval = 300
 # source = "pihole_api"                  # Pi-hole v6 only: GET /api/queries, session login
 # url = "http://pihole.example.lan"      # https with Pi-hole's self-signed cert needs verify_tls = false
 # password_env = "PIHOLE_PASSWORD"       # with 2FA on, use a Pi-hole app password
+
+# Snort OpenAppID (optional; README "Snort OpenAppID"): app names per connection and per-app totals,
+# from lines a converter on the router ships to Loki.
+# [[ingest]]
+# name = "snort_appid"
+# source = "loki"                       # {logtype="snort_appid"}
+# parser = "snort_appid"
+#
+# [[ingest]]
+# name = "snort_appstats"
+# source = "loki"
+# parser = "snort_appstats"

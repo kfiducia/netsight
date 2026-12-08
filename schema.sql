@@ -534,3 +534,44 @@ SOURCE(CLICKHOUSE(QUERY '
        AND (argMax(v, checked) = \'malicious\' OR argMax(r, checked) >= 50)'))
 LAYOUT(COMPLEX_KEY_HASHED())
 LIFETIME(MIN 120 MAX 300);
+
+-- ── Snort OpenAppID (optional) ────────────────────────────────────────────────────────────────
+-- Which application a connection was, as Snort 2's OpenAppID identified it on the router. Fed by ingest
+-- (parser snort_appid) from lines a converter on the router writes from Snort's unified2 AppID alerts:
+-- one row per connection 5-tuple, app and minute, with how many alerting packets it covered. Join to
+-- flows_raw on the 5-tuple (either orientation) and time.
+CREATE TABLE IF NOT EXISTS netsight.appid_raw
+(
+    ts        DateTime64(3, 'UTC') CODEC(Delta, ZSTD(3)),
+    src_ip    IPv6,
+    dst_ip    IPv6,
+    src_port  UInt16,
+    dst_port  UInt16,
+    proto     LowCardinality(String),
+    app       LowCardinality(String),
+    events    UInt32,
+    sensor    LowCardinality(String)
+)
+ENGINE = ReplacingMergeTree
+PARTITION BY toDate(ts)
+ORDER BY (sensor, ts, src_ip, dst_ip, src_port, dst_port, proto, app)
+TTL toDateTime(ts) + INTERVAL 45 DAY DELETE
+SETTINGS ttl_only_drop_parts = 1;
+
+-- OpenAppID's own per-app totals for each stats period (5 min by default; parser snort_appstats, from
+-- u2openappid's output). Whole-sensor totals: Snort 2 doesn't break them down by client. Snort writes
+-- several records for one app in one period, so query with sum(); `rec` (a hash of the source line)
+-- keeps them apart while a re-read of the same line collapses.
+CREATE TABLE IF NOT EXISTS netsight.appid_stats
+(
+    ts        DateTime('UTC'),
+    app       LowCardinality(String),
+    tx_bytes  UInt64,
+    rx_bytes  UInt64,
+    rec       String,
+    sensor    LowCardinality(String)
+)
+ENGINE = ReplacingMergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (sensor, ts, app, rec)
+TTL ts + INTERVAL 400 DAY DELETE;
