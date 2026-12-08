@@ -441,14 +441,29 @@ class DnsmasqLeases(Parser):
 # ── Snort OpenAppID ───────────────────────────────────────────────────────────────────────────
 # Lines a converter on the router writes from Snort 2's binary logs (see the README's "Snort OpenAppID").
 
-IP_PROTOS = {1: "ICMP", 6: "TCP", 17: "UDP", 58: "ICMPv6"}
+# The names goflow2 writes into flows_raw.proto, so a join on the 5-tuple can include the protocol.
+IP_PROTOS = {1: "ICMP", 2: "IGMP", 6: "TCP", 17: "UDP", 58: "IPv6-ICMP"}
+_PROTO_NAMES = {"ICMPV6": "IPv6-ICMP", "IPV6-ICMP": "IPv6-ICMP"}
 _KV = re.compile(r'(\w+)="([^"]*)"')
 
 
 def _proto(p):
     """Protocol number or name -> the name flows_raw uses (TCP, UDP...)."""
     s = str(p if p is not None else "").strip()
-    return IP_PROTOS.get(int(s), s) if s.isdigit() else s.upper()
+    return IP_PROTOS.get(int(s), s) if s.isdigit() else _PROTO_NAMES.get(s.upper(), s.upper())
+
+
+def _u(v, top):
+    """An unsigned value that ClickHouse will take: one out-of-range number would make it refuse the
+    whole batch, and the source would then retry that batch forever."""
+    n = int(v or 0)
+    if not 0 <= n <= top:
+        raise ValueError(f"{n} out of range")
+    return n
+
+
+def _ip(v):
+    return as_v6(str(ipaddress.ip_address(str(v).strip())))
 
 
 class SnortAppId(Parser):
@@ -457,13 +472,18 @@ class SnortAppId(Parser):
     table = "appid"
 
     def feed(self, line):
+        if not line.strip():
+            return []
         d = json.loads(line)
         app = str(d.get("app") or "").strip()
         if not app or not d.get("src") or not d.get("dst"):
             return []
-        return [{"ts": ts_str(float(d["ts"])), "src_ip": as_v6(str(d["src"])), "dst_ip": as_v6(str(d["dst"])),
-                 "src_port": int(d.get("sport") or 0), "dst_port": int(d.get("dport") or 0),
-                 "proto": _proto(d.get("proto")), "app": app[:100], "events": int(d.get("events") or 1),
+        ts = float(d["ts"])
+        if not 0 < ts < 4e9:
+            raise ValueError(f"ts {ts} out of range")
+        return [{"ts": ts_str(ts), "src_ip": _ip(d["src"]), "dst_ip": _ip(d["dst"]),
+                 "src_port": _u(d.get("sport"), 65535), "dst_port": _u(d.get("dport"), 65535),
+                 "proto": _proto(d.get("proto")), "app": app[:100], "events": _u(d.get("events") or 1, 2**32 - 1),
                  "sensor": self.sensor}]
 
 
@@ -484,8 +504,11 @@ class SnortAppStats(Parser):
             ts, app, tx, rx = d.get("statTime"), d.get("appName"), d.get("txBytes"), d.get("rxBytes")
         if not ts or not app:
             return []
-        return [{"ts": ts_str(float(ts))[:19], "app": str(app)[:100], "tx_bytes": int(tx or 0),
-                 "rx_bytes": int(rx or 0), "rec": synth_uid(self.sensor, line), "sensor": self.sensor}]
+        ts = float(ts)
+        if not 0 < ts < 4e9:
+            raise ValueError(f"ts {ts} out of range")
+        return [{"ts": ts_str(ts)[:19], "app": str(app)[:100], "tx_bytes": _u(tx, 2**64 - 1),
+                 "rx_bytes": _u(rx, 2**64 - 1), "rec": synth_uid(self.sensor, line), "sensor": self.sensor}]
 
 
 PARSERS = {

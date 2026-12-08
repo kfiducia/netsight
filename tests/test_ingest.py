@@ -440,5 +440,34 @@ class TestSnortAppId(unittest.TestCase):
             ingest.validate([{"name": "x", "source": "snapshot", "parser": "snort_appstats", "path": "/x"}])
 
 
+class TestSnortAppIdFile(Captured):
+    def test_restart_keeps_the_rest_of_a_partly_stored_period(self):
+        lines = ['statTime="1796694300",appName="HTTPS",txBytes="1",rxBytes="2"\n',
+                 'statTime="1796694300",appName="DNS",txBytes="3",rxBytes="4"\n',
+                 'statTime="1796694000",appName="SSH",txBytes="5",rxBytes="6"\n']
+        self.cursor_ms = 1796694300 * 1000  # the newest stored period: maybe only partly stored
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "stats.log")
+            with open(path, "w") as fh:
+                fh.writelines(lines)
+            src = ingest.FileSource({"name": "snort_appstats", "source": "file", "parser": "snort_appstats", "path": path})
+            src.step()
+            src.close()
+        rows = [r for _, rs in self.inserts for r in rs]
+        self.assertEqual(sorted(r["app"] for r in rows), ["DNS", "HTTPS"])  # the older period was stored
+        self.assertTrue(all(t == "netsight.appid_stats" for t, _ in self.inserts))
+
+    def test_bad_values_are_skipped_not_sent(self):
+        p = dp.PARSERS["snort_appid"]("snort_appid")
+        good = {"ts": 1796694315, "src": "10.0.0.1", "dst": "fd00::1", "sport": 1, "dport": 2, "proto": 58, "app": "X"}
+        self.assertEqual(p.feed(json.dumps(good))[0]["proto"], "IPv6-ICMP")
+        self.assertEqual(p.feed("  \n"), [])
+        for bad in ({"sport": 70000}, {"events": -1}, {"src": "10.0.0.999"}, {"ts": 9e12}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                p.feed(json.dumps(dict(good, **bad)))
+        with self.assertRaises(ValueError):
+            dp.PARSERS["snort_appstats"]("s").feed('statTime="1796694300",appName="X",txBytes="-5",rxBytes="0"')
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -207,7 +207,10 @@ converter on the router turns them into lines for your log forwarder; two `[[ing
   per-app totals for the whole sensor per stats period; Snort 2 doesn't split them by client.
 
 AppID only covers traffic Snort inspects (an interface, possibly a VLAN filter), so an app name is
-missing for connections it didn't see.
+missing for connections it didn't see. The forwarder must stamp each line with the time it ships it,
+not the record's own `ts`: a Loki source reads up to `LAG_SECONDS` (45 s) ago and never looks back, so a
+line stamped with a 5-minute-old period start would land behind it. Emit in time order. Both tables
+collapse re-reads only when ClickHouse merges, so query them with `FINAL` before summing.
 
 **Threat intel** is `[intel]` in `site.toml`, and is off unless you set it:
 - `provider = "lists"` downloads the plain-text lists you name (`[[intel.lists]]`: FireHOL netsets,

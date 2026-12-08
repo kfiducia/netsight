@@ -306,12 +306,16 @@ class FileSource(Source):
         return rows
 
     def _new(self, rows):
-        """Drop rows already stored. Strictly after the cursor: a re-inserted row would collapse in
-        dns_raw but be counted twice by the dns_1d rollup."""
+        """Drop rows already stored. DNS: strictly after the cursor, since a re-inserted row would collapse in
+        dns_raw but be counted twice by the dns_1d rollup. AppID: from the cursor on, since rows sharing the
+        newest timestamp (a whole stats period) may be only partly stored; re-inserts there collapse."""
         if self.parser.table == "hostmap":
             return rows
         cut = ms_cut(round(self.since * 1000))  # exact: ts_str() truncates, and a float can land 1 ms low
-        return [r for r in rows if r["ts"] > cut]
+        if self.parser.table == "dns":
+            return [r for r in rows if r["ts"] > cut]
+        cut = cut[:19]  # appid_stats ts is whole seconds
+        return [r for r in rows if r["ts"] >= cut]
 
 
 class SnapshotSource(Source):

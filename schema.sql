@@ -561,7 +561,9 @@ SETTINGS ttl_only_drop_parts = 1;
 -- OpenAppID's own per-app totals for each stats period (5 min by default; parser snort_appstats, from
 -- u2openappid's output). Whole-sensor totals: Snort 2 doesn't break them down by client. Snort writes
 -- several records for one app in one period, so query with sum(); `rec` (a hash of the source line)
--- keeps them apart while a re-read of the same line collapses.
+-- keeps them apart while a re-read of the same line collapses, but only once ClickHouse merges: read
+-- with FINAL (or GROUP BY ts, app, rec first) so a recent re-read isn't summed twice. Same for
+-- appid_raw's `events`.
 CREATE TABLE IF NOT EXISTS netsight.appid_stats
 (
     ts        DateTime('UTC'),
