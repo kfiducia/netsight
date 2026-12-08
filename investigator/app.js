@@ -150,7 +150,14 @@ function renderChips() {
 const charts = [];
 // An element can already hold a chart (a redraw): dispose it first, or echarts.init hands back that old
 // instance, whose canvas the innerHTML reset just removed, and the chart draws to nowhere.
-function chart(el) { echarts.getInstanceByDom(el)?.dispose(); el.innerHTML = ""; const c = echarts.init(el, null, { renderer: "canvas" }); charts.push(c); return c; }
+function chart(el) {
+  const old = echarts.getInstanceByDom(el);
+  if (old) { old.dispose(); const i = charts.indexOf(old); if (i >= 0) charts.splice(i, 1); }
+  el.innerHTML = "";
+  const c = echarts.init(el, null, { renderer: "canvas" });
+  charts.push(c);
+  return c;
+}
 function disposeCharts() { while (charts.length) charts.pop().dispose(); }
 window.addEventListener("resize", () => charts.forEach((c) => c.resize()));
 function axisStyle() { return { axisLine: { lineStyle: { color: css("--line-2") } }, axisLabel: { color: css("--muted"), fontSize: 11 }, splitLine: { lineStyle: { color: css("--line") } } }; }
