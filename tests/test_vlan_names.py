@@ -21,7 +21,17 @@ spec.loader.exec_module(server)
 # The site's networks as site_networks() would read them from ClickHouse.
 NETS = [{"name": "LAN", "vlan": 0, "prefixes": ["192.168.1.0/24"]},
         {"name": "GUESTWIFI", "vlan": 11, "prefixes": ["10.32.32.0/24", "IPv6 ID 11"]}]
-server.ch = lambda sql, params=None, **kw: [dict(n) for n in NETS]
+STORED = [{"vlan": "LAN"}, {"vlan": "GUESTWIFI"}, {"vlan": "OLDNET"}]
+CH_DOWN = []
+
+
+def fake_ch(sql, params=None, **kw):
+    if CH_DOWN:
+        raise server.BadRequest("query failed")
+    return [dict(r) for r in (STORED if "device_1d" in sql else NETS)]
+
+
+server.ch = fake_ch
 
 
 def save(name, display, user="kyle"):
@@ -33,6 +43,7 @@ class TestVlanNames(unittest.TestCase):
         if os.path.exists(server.VLAN_NAMES_FILE):
             os.remove(server.VLAN_NAMES_FILE)
         server.LABEL_EDITORS = set()
+        CH_DOWN.clear()
 
     def test_file_sits_next_to_labels(self):
         self.assertEqual(server.VLAN_NAMES_FILE, os.path.join(_TMP, "vlan_names.json"))
@@ -48,9 +59,21 @@ class TestVlanNames(unittest.TestCase):
 
     def test_rejects_duplicates_and_bad_names(self):
         save("GUESTWIFI", "Guest")
-        for name, display in (("LAN", "guest"), ("LAN", "GUESTWIFI"), ("LAN", "x" * 41), ("LAN", "a\nb"), ("", "x")):
+        for name, display in (("LAN", "guest"), ("LAN", "GUESTWIFI"), ("LAN", "oldnet"), ("LAN", "x" * 41), ("LAN", "a\nb"),
+                              ("LAN", "Kids — Wi-Fi"), ("", "x")):
             with self.subTest(display=display), self.assertRaises(server.BadRequest):
                 save(name, display)
+
+    def test_refuses_when_clickhouse_is_down_but_clearing_works(self):
+        save("LAN", "Home")
+        CH_DOWN.append(1)
+        with self.assertRaises(server.BadRequest):
+            save("GUESTWIFI", "LAN")
+        self.assertEqual(save("LAN", "")["names"], {})
+
+    def test_home_domain_filter_takes_display_name(self):
+        save("GUESTWIFI", "Guest Wi-Fi")
+        self.assertEqual(server.Q({"f": ["domain:=:home/guest wi-fi"]}).filters, [("domain", "=", "home/GUESTWIFI")])
 
     def test_editors_only(self):
         server.LABEL_EDITORS = {"kyle"}

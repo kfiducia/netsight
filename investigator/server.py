@@ -253,6 +253,8 @@ class Q:
                 val = val.upper()
             if key == "vlan":
                 val = vlan_key(val)  # a display name typed in the filter box means its network
+            if key == "domain" and val.startswith("home/"):
+                val = "home/" + vlan_key(val[5:])  # Between devices: the receiver's network
             self.filters.append((key, op, val))
 
     def p(self, value, typ="String"):
@@ -909,7 +911,7 @@ def api_labels_get(user, body):
 
 def _require_label_editor(user):
     if LABEL_EDITORS and user not in LABEL_EDITORS:
-        raise BadRequest("only " + ", ".join(sorted(LABEL_EDITORS)) + " can change labels (LABEL_EDITORS)")
+        raise BadRequest("only " + ", ".join(sorted(LABEL_EDITORS)) + " can change labels and network names (LABEL_EDITORS)")
 
 
 def api_labels_save(user, body):
@@ -1006,6 +1008,11 @@ def site_vlans():
     return [r["name"] for r in site_networks()]
 
 
+def stored_vlans():
+    """Network names in the kept daily totals: includes networks since dropped from site.toml."""
+    return {r["vlan"] for r in ch("SELECT DISTINCT vlan FROM netsight.device_1d", timeout=10, max_time=5)}
+
+
 def api_vlans_get(user, body):
     names = load_vlan_names()
     try:
@@ -1028,17 +1035,23 @@ def api_vlans_save(user, body):
     display = str(body.get("display", "")).strip()
     if not name or len(name) > 200:
         raise BadRequest("which network?")
-    if display and not _VLAN_NAME_RE.match(display):
-        raise BadRequest("a network name must be 1-40 characters")
+    if display and (not _VLAN_NAME_RE.match(display) or " — " in display):
+        raise BadRequest("a network name must be 1-40 characters (and no ' — ')")
+    stored = set()
+    if display and display != name:
+        # Every stored name, so a display name can't shadow one in filters (vlan_key). Fetched before
+        # taking the lock (it can wait on a busy ClickHouse), and a failure refuses the save: skipping the
+        # check would let a duplicate in.
+        try:
+            stored = set(site_vlans()) | stored_vlans()
+        except BadRequest:
+            raise BadRequest("can't check the name against your networks right now; try again")
     with _vlan_lock:
         names = _read_vlan_names()
         if display and display != name:
             # Two networks that look the same would make every chart ambiguous.
             taken = {v.lower() for k, v in names.items() if k != name} | {k.lower() for k in names if k != name}
-            try:
-                taken |= {n.lower() for n in site_vlans() if n != name}
-            except BadRequest:
-                pass
+            taken |= {n.lower() for n in stored if n != name}
             if display.lower() in taken:
                 raise BadRequest(f"another network is already called {display!r}")
             if name not in names and len(names) >= MAX_VLAN_NAMES:

@@ -28,6 +28,7 @@ let S = readState();
 let SITE = {}; // site settings from GET /api (site.toml): grafana_url, llm_presets, intel {provider, label}, vlan_names
 // A network's display name (Networks settings), else the name it's stored under (site.toml).
 const vlanName = (v) => (SITE.vlan_names || {})[v] || v;
+const vlanKey = (v) => { const n = SITE.vlan_names || {}; if (n[v]) return v; const hit = Object.keys(n).filter((k) => n[k].toLowerCase() === String(v).toLowerCase()); return hit.length === 1 ? hit[0] : v; };
 // Between devices, the receiving side's "domain" is home/<its VLAN>.
 const homeName = (v) => (/^home\//.test(v) ? "home/" + vlanName(v.slice(5)) : v);
 const intelOn = () => !!SITE.intel && SITE.intel.provider !== "none";
@@ -129,6 +130,7 @@ function intelBadge(intel) {
 
 // ── filters ────────────────────────────────────────────────────────────────────────────────
 function addFilter(k, op, v) {
+  if (k === "vlan") v = vlanKey(v); // keep the stored name in the URL, so links survive a rename
   const f = `${k}:${op}:${v}`;
   const opposite = `${k}:${op === "=" ? "!=" : "="}:${v}`;
   S.f = S.f.filter((x) => x !== opposite);
@@ -460,7 +462,7 @@ async function openEntity(t, v) {
     if (r.error) throw new Error(r.error);
     const s = r.summary;
     const key = { ip: "ip", domain: "domain", host: "host", asn: "asn", device: "device" }[t];
-    body.innerHTML = `<div class="kind">${esc(t)}</div><h2>${esc(t === "device" ? s.device_names?.[0] || v : t === "asn" ? `AS${v} ${s.org || ""}` : v)}</h2>
+    body.innerHTML = `<div class="kind">${esc(t)}</div><h2>${esc(t === "device" ? s.device_names?.[0] || v : t === "asn" ? `AS${v} ${s.org || ""}` : t === "domain" ? homeName(v) : v)}</h2>
       <div class="actions"><button class="ghost" data-k="${key}" data-v="${esc(v)}" id="f-in">Filter to this</button><button class="ghost" id="f-out">Exclude this</button><button class="ghost what" id="explain-btn" title="Ask your configured LLM to explain this, from the facts Netsight has">What is it?</button>${LABEL_FROM[t] ? '<button class="ghost" id="label-btn" title="Give this traffic a friendly name, e.g. Speedtest">Label this…</button>' : ""}</div>
       <div id="label-box" class="panel" hidden></div>
       <div id="explain" class="panel explain" hidden></div>
