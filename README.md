@@ -199,15 +199,21 @@ enable goflow2's sFlow listener); note that
 where Snort 2 runs on the router with the AppID preprocessor. Snort writes binary (unified2) logs, so a
 converter on the router turns them into lines for your log forwarder; two `[[ingest]]` sources read them:
 - `parser = "snort_appid"` → `netsight.appid_raw`: one JSON line per connection 5-tuple, app and minute,
-  from the AppID alert log (`u2spewfoo appid.alerts` prints one event per alerting packet; collapse them):
+  from the AppID alert log (`u2spewfoo appid.alerts` prints one event per alert; collapse them):
   `{"t": 1796694315.29, "src": "192.168.1.14", "dst": "104.18.10.47", "sport": 51888, "dport": 443,
-  "proto": 6, "app": "HTTPS", "events": 12}` (`t` = the first packet, `events` = packets covered).
+  "proto": 6, "app": "HTTPS", "events": 12}` (`t` = the first alert, `events` = alerts covered,
+  usually one per matching packet; about one per connection if your rules use flowbits to fire once per flow).
 - `parser = "snort_appstats"` → `netsight.appid_stats`: `u2openappid app-stats.log.*` output as-is
   (`statTime="…",appName="…",txBytes="…",rxBytes="…"`), or `{"t", "app", "tx", "rx"}`. These are
   per-app totals for the whole sensor per stats period; Snort 2 doesn't split them by client.
 
 AppID only covers traffic Snort inspects (an interface, possibly a VLAN filter), so an app name is
-missing for connections it didn't see.
+missing for connections it didn't see. Within that, a connection only gets an app name when an AppID
+**rule** fires for it: the alert log holds rule matches, not everything the preprocessor recognises
+(`appid_stats` does count everything). Rules written as `alert tcp $HOME_NET any -> $EXTERNAL_NET any`
+label only outbound TCP, so UDP apps (QUIC, STUN, DNS) and traffic between your own networks stay
+unlabelled. For those, add matching `udp` rules and write them `any -> any`. Connections
+of a packet or two often can't be identified at all.
 
 **Snort on a VLAN trunk:** traffic the router routes between two VLANs on that trunk crosses it twice
 (once per VLAN), so Snort sees it twice. The app shown for each connection is unaffected (both copies
