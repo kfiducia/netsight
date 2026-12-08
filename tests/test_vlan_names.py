@@ -37,7 +37,7 @@ def fake_ch(sql, params=None, **kw):
 server.ch = fake_ch
 
 
-def save(name, display, user="kyle"):
+def save(name, display, user="alice"):
     return server.api_vlans_save(user, {"name": name, "display": display})
 
 
@@ -53,7 +53,7 @@ class TestVlanNames(unittest.TestCase):
 
     def test_save_list_and_clear(self):
         self.assertEqual(save("GUEST_NET", "  Guest Wi-Fi ")["names"], {"GUEST_NET": "Guest Wi-Fi"})
-        nets = server.api_vlans_get("kyle", {})["networks"]
+        nets = server.api_vlans_get("alice", {})["networks"]
         self.assertEqual([(n["name"], n["display"]) for n in nets], [("LAN", ""), ("GUEST_NET", "Guest Wi-Fi")])
         self.assertEqual(oct(os.stat(server.VLAN_NAMES_FILE).st_mode & 0o777), "0o600")
         self.assertEqual(save("GUEST_NET", "")["names"], {})
@@ -79,14 +79,14 @@ class TestVlanNames(unittest.TestCase):
         self.assertEqual(server.Q({"f": ["domain:=:home/guest wi-fi"]}).filters, [("domain", "=", "home/GUEST_NET")])
 
     def test_editors_only(self):
-        server.LABEL_EDITORS = {"kyle"}
+        server.LABEL_EDITORS = {"alice"}
         with self.assertRaises(server.BadRequest):
             save("LAN", "Home", user="guest")
 
     def test_renamed_network_gone_from_site_stays_listed(self):
         with open(server.VLAN_NAMES_FILE, "w") as fh:
             json.dump({"names": {"OLDNET": "Old", "bad": 3}}, fh)
-        nets = server.api_vlans_get("kyle", {})["networks"]
+        nets = server.api_vlans_get("alice", {})["networks"]
         self.assertEqual([(n["name"], n.get("gone", False)) for n in nets], [("LAN", False), ("GUEST_NET", False), ("OLDNET", True)])
 
     def test_bad_file_is_ignored(self):

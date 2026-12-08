@@ -32,7 +32,7 @@ class TestCleanMatch(unittest.TestCase):
         self.assertEqual(m, {"host": "speedtest", "asn": 46844, "port": 8080, "ip": "1.2.3.4"})
 
     def test_ipv6_compressed(self):
-        self.assertEqual(server.clean_match({"ip": "2610:0150:0042:0002:0000:0000:0001:FD02"})["ip"], "2610:150:42:2::1:fd02")
+        self.assertEqual(server.clean_match({"ip": "2001:0DB8:0042:0002:0000:0000:0001:FD02"})["ip"], "2001:db8:42:2::1:fd02")
 
     def test_rejects(self):
         for bad in ({}, {"port": "443"}, {"host": "a'b"}, {"host": "x y"}, {"asn": "ASx"}, {"port": "70000", "asn": "1"},
