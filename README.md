@@ -200,7 +200,7 @@ where Snort 2 runs on the router with the AppID preprocessor. Snort writes binar
 converter on the router turns them into lines for your log forwarder; two `[[ingest]]` sources read them:
 - `parser = "snort_appid"` → `netsight.appid_raw`: one JSON line per connection 5-tuple, app and minute,
   from the AppID alert log (`u2spewfoo appid.alerts` prints one event per alerting packet; collapse them):
-  `{"t": 1796694315.29, "src": "10.99.10.14", "dst": "104.18.10.47", "sport": 51888, "dport": 443,
+  `{"t": 1796694315.29, "src": "192.168.1.14", "dst": "104.18.10.47", "sport": 51888, "dport": 443,
   "proto": 6, "app": "HTTPS", "events": 12}` (`t` = the first packet, `events` = packets covered).
 - `parser = "snort_appstats"` → `netsight.appid_stats`: `u2openappid app-stats.log.*` output as-is
   (`statTime="…",appName="…",txBytes="…",rxBytes="…"`), or `{"t", "app", "tx", "rx"}`. These are

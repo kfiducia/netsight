@@ -405,15 +405,15 @@ class TestConfig(unittest.TestCase):
 class TestSnortAppId(unittest.TestCase):
     def test_appid_line(self):
         rows = feed_all(dp.PARSERS["snort_appid"]("snort_appid"), [
-            '{"ts": 1796694315.290424, "src": "10.99.10.14", "dst": "104.18.10.47", "sport": 51888, "dport": 443, '
+            '{"ts": 1796694315.290424, "src": "192.168.1.14", "dst": "104.18.10.47", "sport": 51888, "dport": 443, '
             '"proto": 6, "app": "HTTPS", "events": 12}',
-            '{"ts": 1796694316, "src": "2606:4700::1", "dst": "10.99.10.14", "sport": 53, "dport": 5000, "proto": "udp", "app": "DNS"}',
-            '{"ts": 1796694317, "src": "10.99.10.14", "dst": "1.1.1.1", "app": ""}',
+            '{"ts": 1796694316, "src": "2606:4700::1", "dst": "192.168.1.14", "sport": 53, "dport": 5000, "proto": "udp", "app": "DNS"}',
+            '{"ts": 1796694317, "src": "192.168.1.14", "dst": "1.1.1.1", "app": ""}',
         ])
         self.assertEqual(rows, [
-            {"ts": "2026-12-08 01:45:15.290", "src_ip": "::ffff:10.99.10.14", "dst_ip": "::ffff:104.18.10.47",
+            {"ts": "2026-12-08 01:45:15.290", "src_ip": "::ffff:192.168.1.14", "dst_ip": "::ffff:104.18.10.47",
              "src_port": 51888, "dst_port": 443, "proto": "TCP", "app": "HTTPS", "events": 12, "sensor": "snort_appid"},
-            {"ts": "2026-12-08 01:45:16.000", "src_ip": "2606:4700::1", "dst_ip": "::ffff:10.99.10.14",
+            {"ts": "2026-12-08 01:45:16.000", "src_ip": "2606:4700::1", "dst_ip": "::ffff:192.168.1.14",
              "src_port": 53, "dst_port": 5000, "proto": "UDP", "app": "DNS", "events": 1, "sensor": "snort_appid"},
         ])
 

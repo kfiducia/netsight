@@ -19,7 +19,7 @@ Traffic labels: owner-written rules ("hostname contains speedtest" -> "Speedtest
 shared by every user. They become the `service` dimension/filter (label, else domain, else network) and
 are matched in SQL as a multiIf over typed parameters, so rule text never becomes SQL.
 
-Network names: display names for the VLANs ("GUESTWIFI" -> "Guest Wi-Fi") saved to VLAN_NAMES_FILE. The
+Network names: display names for the VLANs ("GUEST_NET" -> "Guest Wi-Fi") saved to VLAN_NAMES_FILE. The
 stored name (site.toml `networks[].name`, written into every record at ingest) stays the key everywhere;
 the UI shows the display name in its place, so a rename covers all history and changes no data.
 """

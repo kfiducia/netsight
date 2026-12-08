@@ -21,8 +21,8 @@ server = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(server)
 # The site's networks as site_networks() would read them from ClickHouse.
 NETS = [{"name": "LAN", "vlan": 0, "prefixes": ["192.168.1.0/24"]},
-        {"name": "GUESTWIFI", "vlan": 11, "prefixes": ["10.32.32.0/24", "IPv6 ID 11"]}]
-STORED = [{"vlan": "LAN"}, {"vlan": "GUESTWIFI"}, {"vlan": "OLDNET"}]
+        {"name": "GUEST_NET", "vlan": 30, "prefixes": ["192.168.30.0/24", "IPv6 ID 1e"]}]
+STORED = [{"vlan": "LAN"}, {"vlan": "GUEST_NET"}, {"vlan": "OLDNET"}]
 CH_DOWN = []
 
 
@@ -37,7 +37,7 @@ def fake_ch(sql, params=None, **kw):
 server.ch = fake_ch
 
 
-def save(name, display, user="kyle"):
+def save(name, display, user="alice"):
     return server.api_vlans_save(user, {"name": name, "display": display})
 
 
@@ -52,17 +52,17 @@ class TestVlanNames(unittest.TestCase):
         self.assertEqual(server.VLAN_NAMES_FILE, os.path.join(_TMP, "vlan_names.json"))
 
     def test_save_list_and_clear(self):
-        self.assertEqual(save("GUESTWIFI", "  Guest Wi-Fi ")["names"], {"GUESTWIFI": "Guest Wi-Fi"})
-        nets = server.api_vlans_get("kyle", {})["networks"]
-        self.assertEqual([(n["name"], n["display"]) for n in nets], [("LAN", ""), ("GUESTWIFI", "Guest Wi-Fi")])
+        self.assertEqual(save("GUEST_NET", "  Guest Wi-Fi ")["names"], {"GUEST_NET": "Guest Wi-Fi"})
+        nets = server.api_vlans_get("alice", {})["networks"]
+        self.assertEqual([(n["name"], n["display"]) for n in nets], [("LAN", ""), ("GUEST_NET", "Guest Wi-Fi")])
         self.assertEqual(oct(os.stat(server.VLAN_NAMES_FILE).st_mode & 0o777), "0o600")
-        self.assertEqual(save("GUESTWIFI", "")["names"], {})
+        self.assertEqual(save("GUEST_NET", "")["names"], {})
         save("LAN", "Home")
         self.assertEqual(save("LAN", "LAN")["names"], {})  # renamed back to itself = no rename
 
     def test_rejects_duplicates_and_bad_names(self):
-        save("GUESTWIFI", "Guest")
-        for name, display in (("LAN", "guest"), ("LAN", "GUESTWIFI"), ("LAN", "oldnet"), ("LAN", "x" * 41), ("LAN", "a\nb"),
+        save("GUEST_NET", "Guest")
+        for name, display in (("LAN", "guest"), ("LAN", "GUEST_NET"), ("LAN", "oldnet"), ("LAN", "x" * 41), ("LAN", "a\nb"),
                               ("LAN", "Kids — Wi-Fi"), ("", "x")):
             with self.subTest(display=display), self.assertRaises(server.BadRequest):
                 save(name, display)
@@ -71,23 +71,23 @@ class TestVlanNames(unittest.TestCase):
         save("LAN", "Home")
         CH_DOWN.append(1)
         with self.assertRaises(server.BadRequest):
-            save("GUESTWIFI", "LAN")
+            save("GUEST_NET", "LAN")
         self.assertEqual(save("LAN", "")["names"], {})
 
     def test_home_domain_filter_takes_display_name(self):
-        save("GUESTWIFI", "Guest Wi-Fi")
-        self.assertEqual(server.Q({"f": ["domain:=:home/guest wi-fi"]}).filters, [("domain", "=", "home/GUESTWIFI")])
+        save("GUEST_NET", "Guest Wi-Fi")
+        self.assertEqual(server.Q({"f": ["domain:=:home/guest wi-fi"]}).filters, [("domain", "=", "home/GUEST_NET")])
 
     def test_editors_only(self):
-        server.LABEL_EDITORS = {"kyle"}
+        server.LABEL_EDITORS = {"alice"}
         with self.assertRaises(server.BadRequest):
             save("LAN", "Home", user="guest")
 
     def test_renamed_network_gone_from_site_stays_listed(self):
         with open(server.VLAN_NAMES_FILE, "w") as fh:
             json.dump({"names": {"OLDNET": "Old", "bad": 3}}, fh)
-        nets = server.api_vlans_get("kyle", {})["networks"]
-        self.assertEqual([(n["name"], n.get("gone", False)) for n in nets], [("LAN", False), ("GUESTWIFI", False), ("OLDNET", True)])
+        nets = server.api_vlans_get("alice", {})["networks"]
+        self.assertEqual([(n["name"], n.get("gone", False)) for n in nets], [("LAN", False), ("GUEST_NET", False), ("OLDNET", True)])
 
     def test_bad_file_is_ignored(self):
         with open(server.VLAN_NAMES_FILE, "w") as fh:
@@ -96,14 +96,14 @@ class TestVlanNames(unittest.TestCase):
         self.assertEqual(save("LAN", "Home")["names"], {"LAN": "Home"})
 
     def test_filter_takes_display_name(self):
-        save("GUESTWIFI", "Guest Wi-Fi")
+        save("GUEST_NET", "Guest Wi-Fi")
         q = server.Q({"f": ["vlan:=:guest wi-fi", "vlan:!=:LAN"]})
-        self.assertEqual(q.filters, [("vlan", "=", "GUESTWIFI"), ("vlan", "!=", "LAN")])
+        self.assertEqual(q.filters, [("vlan", "=", "GUEST_NET"), ("vlan", "!=", "LAN")])
 
     def test_suggest_matches_either_name(self):
-        save("GUESTWIFI", "Guest Wi-Fi")
+        save("GUEST_NET", "Guest Wi-Fi")
         vals = server.api_suggest({"key": ["vlan"], "q": ["wi-fi"]})["values"]
-        self.assertEqual(vals, [{"value": "GUESTWIFI", "label": "Guest Wi-Fi"}])
+        self.assertEqual(vals, [{"value": "GUEST_NET", "label": "Guest Wi-Fi"}])
         server._unlisted_cache.update(at=time.time(), rows=[])
         self.assertEqual(len(server.api_suggest({"key": ["vlan"], "q": [""]})["values"]), 2)
 
@@ -124,8 +124,8 @@ class TestVlanNames(unittest.TestCase):
         self.assertEqual(sugg, [{"value": "unlisted 192.168.99.0/24", "label": ""}])
 
     def test_fact_sheet_uses_display_name(self):
-        save("GUESTWIFI", "Guest Wi-Fi")
-        self.assertEqual(server.vlan_display("GUESTWIFI"), "Guest Wi-Fi")
+        save("GUEST_NET", "Guest Wi-Fi")
+        self.assertEqual(server.vlan_display("GUEST_NET"), "Guest Wi-Fi")
         self.assertEqual(server.vlan_display("LAN"), "LAN")
 
 
