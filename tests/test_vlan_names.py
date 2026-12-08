@@ -103,6 +103,15 @@ class TestVlanNames(unittest.TestCase):
         self.assertEqual(vals, [{"value": "GUESTWIFI", "label": "Guest Wi-Fi"}])
         self.assertEqual(len(server.api_suggest({"key": ["vlan"], "q": [""]})["values"]), 2)
 
+    def test_unlisted_networks_cached_and_never_raises(self):
+        server._unlisted_cache.update(at=0, rows=[])
+        CH_DOWN.append(1)
+        self.assertEqual(server.unlisted_networks(), [])
+        CH_DOWN.clear()
+        self.assertEqual(server.unlisted_networks(), [])  # cached for 10 minutes
+        server._unlisted_cache.update(at=0)
+        self.assertEqual(len(server.unlisted_networks()), len(NETS))
+
     def test_fact_sheet_uses_display_name(self):
         save("GUESTWIFI", "Guest Wi-Fi")
         self.assertEqual(server.vlan_display("GUESTWIFI"), "Guest Wi-Fi")

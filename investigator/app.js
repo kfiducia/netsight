@@ -764,6 +764,12 @@ window.addEventListener("popstate", () => { S = readState(); render(); });
 fetch("api").then((r) => r.json()).then((u) => {
   if (u.user) document.getElementById("who").textContent = u.user;
   SITE = u.site || {};
+  // Traffic from private networks that site.toml doesn't list: counted (as "unlisted <subnet>"), but nameless.
+  const un = SITE.unlisted || [], ub = document.getElementById("unlisted");
+  if (un.length) {
+    ub.innerHTML = `Traffic from network${un.length === 1 ? "" : "s"} not in your site.toml in the last day: ${un.map((r) => `${ent("vlan", "unlisted " + r.net, r.net)} <span class="dim">(${num(r.flows)} flow${r.flows === 1 ? "" : "s"})</span>`).join(", ")}. It's shown as “unlisted”; add ${un.length === 1 ? "it" : "them"} to <code>networks</code> in site.toml to give ${un.length === 1 ? "it a name" : "them names"}.`;
+    ub.hidden = false;
+  }
   // A deep link may have opened the drawer before SITE arrived; redraw it so site links (Grafana) appear.
   if ((SITE.grafana_url || intelOn()) && !document.getElementById("drawer").hidden) render();
   // The first render ran before the network names arrived.

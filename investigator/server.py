@@ -997,6 +997,25 @@ def vlan_display(val):
     return load_vlan_names().get(val, val) if val else val
 
 
+_unlisted_cache = {"at": 0, "rows": []}
+
+
+def unlisted_networks():
+    """Private subnets with traffic in the last day that no site.toml network covers (schema.sql
+    netsight_unlisted), so the UI can say which to add. Cached; [] if ClickHouse can't say."""
+    if time.time() - _unlisted_cache["at"] < 600:
+        return _unlisted_cache["rows"]
+    try:
+        rows = ch("""SELECT substring(vlan, 10) AS net, sum(flows) AS flows__ FROM netsight.flows_1h
+                     WHERE hour >= now() - INTERVAL 1 DAY AND startsWith(vlan, 'unlisted ')
+                     GROUP BY net ORDER BY flows__ DESC LIMIT 20""", timeout=10, max_time=5, wait=0)
+    except Exception as e:  # advice only: never let it take the page down
+        log("unlisted networks check failed:", repr(e))
+        rows = _unlisted_cache["rows"]
+    _unlisted_cache.update(at=time.time(), rows=rows)
+    return rows
+
+
 def site_networks():
     """The site's networks (site.toml, as seeded into ClickHouse by site.sql): name, VLAN ID, subnets."""
     return ch("""SELECT vlan_name AS name, any(vlan_id) AS vlan__, arraySort(groupUniqArray(prefix)) AS prefixes__ FROM (
@@ -1654,7 +1673,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api":
             return self.send(200, {"user": user, "site": {"grafana_url": GRAFANA_URL, "llm_presets": LLM_PRESETS,
                                                          "intel": {"provider": INTEL_PROVIDER, "label": INTEL_LABEL},
-                                                         "vlan_names": load_vlan_names()}})
+                                                         "vlan_names": load_vlan_names(),
+                                                         "unlisted": unlisted_networks()}})
         # Static files; anything unknown falls back to the app shell (client-side routing).
         # vendor/ holds third-party files whose names carry their version (a new version is a new URL, so
         # the day-long cache can't serve a stale file against a new SRI hash); X.gz serves X gzipped.
