@@ -6,9 +6,9 @@ Please report security problems privately, not in a public issue:
 [Report a vulnerability](https://github.com/kfiducia/netsight/security/advisories/new) (GitHub private
 vulnerability reporting). Include what you found, how to reproduce it, and which commit you tested.
 
-Netsight is a personal project maintained on a best-effort basis. Expect an acknowledgement within a
-week; a fix depends on the problem. Once it's fixed, the advisory is published with credit unless you'd
-rather not be named.
+Netsight is a personal project maintained on a best-effort basis. I aim to acknowledge reports within a
+week; how soon a fix lands depends on the problem. When an advisory is published for it, it credits you
+unless you'd rather not be named.
 
 ## Supported versions
 
@@ -22,5 +22,7 @@ authentication (the trusted user header and `AUTH_PROXY_SECRET`), the ClickHouse
 NetworkPolicies, and the ingest and flow workers.
 
 Out of scope: your own auth proxy, Kubernetes cluster, router, and the third-party services Netsight can
-talk to (cytr.io, an LLM API you configure). The README's "Security" section explains which parts of a
+talk to (cytr.io, an LLM API you configure). The README's demo setup (`REQUIRE_USER=0`, ClickHouse's
+passwordless `default` user) is deliberately unauthenticated and only listens on 127.0.0.1. Bugs in
+the bundled third-party files under `investigator/vendor/` belong with their upstream projects. The README's "Security" section explains which parts of a
 deployment Netsight relies on you to secure.
