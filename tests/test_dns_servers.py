@@ -47,8 +47,8 @@ def load_text(extra=""):
         os.remove(fh.name)
 
 
-def resolver_fn(s):
-    line = next(x for x in rs.render_sql(s).splitlines() if "FUNCTION netsight_dns_resolver" in x)
+def resolver_fn(s, name="netsight_dns_resolver"):
+    line = next(x for x in rs.render_sql(s).splitlines() if f"FUNCTION {name} AS" in x)
     return line.split("-> ", 1)[1].rstrip(";")
 
 
@@ -61,6 +61,9 @@ class TestSettings(unittest.TestCase):
         self.assertIn("has([toIPv6('192.168.1.1'), toIPv6('192.168.20.254')], ip)", fn)
         # Nothing configured: no telling a resolver from another device, so no lateral flagging.
         self.assertTrue(fn.endswith(ON_SITE), fn)
+        # ...but only listed resolvers/routers are left out as clients (else every device would be).
+        listed = resolver_fn(load_text(), "netsight_dns_listed_resolver")
+        self.assertEqual(listed, "has([toIPv6('192.168.1.1'), toIPv6('192.168.20.254')], ip)")
 
     def test_resolvers_turn_on_the_lateral_check(self):
         s = load_text('resolvers = ["192.168.1.53", "2001:db8:0:1::53", "198.51.100.0/30", "2001:db8:5::/64"]\n')
@@ -88,18 +91,24 @@ class TestSettings(unittest.TestCase):
             "iid not hex": 'resolver_iids = ["0211:22ff:fe33:44zz"]\n',
             "full address as iid": 'resolver_iids = ["2001:db8::211:22ff:fe33:4455"]\n',
             "quote break-out": "resolver_iids = [\"0211:22ff:fe33:4455'\"]\n",
+            "trailing newline": 'resolver_iids = ["0211:22ff:fe33:4455\\n"]\n',
+            "odd grouping": 'resolver_iids = ["021122ff:fe33:4455"]\n',
+            "scoped address": 'resolvers = ["fe80::1%eth0"]\n',
         }.items():
             with self.subTest(why), self.assertRaises(rs.SiteError):
                 load_text(extra)
 
 
 CALLS = []
+ROLLUP = []
 
 
 def fake_ch(sql, params=None, **kw):
     CALLS.append((sql, params or {}))
-    if "count() AS n__" in sql:
+    if "n AS n__" in sql:
         return [{"value": "198.51.100.7", "label": "public"}]
+    if "WITH ROLLUP" in sql:
+        return [dict(r) for r in ROLLUP]
     return []
 
 
@@ -114,7 +123,7 @@ class TestResolverFilter(unittest.TestCase):
         q = server.Q({"f": ["resolver:=:Other", "resolver:!=:2001:DB8::53", "resolver:=:public"]})
         self.assertEqual(q.filters, [("resolver", "=", "other"), ("resolver", "!=", "2001:db8::53"),
                                      ("resolver", "=", "public")])
-        for bad in ("resolver:=:google", "resolver:=:1.2.3", "resolver:=:'; DROP"):
+        for bad in ("resolver:=:google", "resolver:=:1.2.3", "resolver:=:'; DROP", "resolver:=:fe80::1%en0"):
             with self.subTest(bad), self.assertRaises(server.BadRequest):
                 server.Q({"f": [bad]})
 
@@ -141,11 +150,29 @@ class TestResolverFilter(unittest.TestCase):
         self.assertEqual(d["ignored"], ["port"])
         dns_sql, tls_sql = CALLS[0][0], CALLS[1][0]
         self.assertIn("FROM netsight.dns_raw", dns_sql)
-        self.assertIn("netsight_dns_server_kind(server_ip) IN ('local', 'unlisted', 'public')", dns_sql)
+        self.assertIn("WHERE kind__ IN ('local', 'unlisted', 'public')", dns_sql)
+        self.assertIn("AND NOT netsight_dns_listed_resolver(client_ip)", dns_sql)  # resolvers' upstreams
+        # Classified once per distinct server, outside the per-row aggregation.
+        self.assertLess(dns_sql.index("netsight_dns_server_kind"), dns_sql.index("FROM netsight.dns_raw"))
         self.assertIn("FROM netsight.conn", tls_sql)
         self.assertIn("rport = 853", tls_sql)
-        self.assertIn("HAVING kind__ != 'resolver'", tls_sql)
+        self.assertIn("NOT netsight_dns_listed_resolver(toIPv6OrDefault(local_ip))", tls_sql)
+        self.assertIn("WHERE kind__ != 'resolver'", tls_sql)
         self.assertNotIn("rport = {", tls_sql)  # the port filter isn't applied to the DoT list
+
+    def test_banner_summary(self):
+        global ROLLUP
+        ROLLUP = [{"kind": "public", "lookups": 5, "devices": 2, "servers": 1},
+                  {"kind": "local", "lookups": 1, "devices": 1, "servers": 1},
+                  {"kind": "", "lookups": 6, "devices": 2, "servers": 2}]
+        try:
+            server._refresh_dns_other()
+        finally:
+            ROLLUP = []
+        s = server._dns_other_cache["summary"]
+        self.assertEqual(s["devices"], 2)  # the ROLLUP total, not a sum over kinds
+        self.assertEqual(sorted(s["kinds"]), ["local", "public"])
+        self.assertIn("WITH ROLLUP", CALLS[-1][0])
 
     def test_suggest(self):
         vals = server.api_suggest({"key": ["resolver"], "q": [""]})["values"]

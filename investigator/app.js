@@ -458,9 +458,11 @@ function dnsServer(server, kind) {
 async function viewDNS(m) {
   m.innerHTML = '<div id="dnso"></div>' + panel("DNS lookups");
   const body = m.querySelector(".panel .body");
-  const [d, o] = await Promise.all([api("dns"), api("dns_servers").catch(() => null)]);
-  if (o && (o.lookups.length || o.tls.length)) {
-    const box = m.querySelector("#dnso");
+  const [d, o] = await Promise.all([api("dns"), api("dns_servers").catch((e) => ({ error: e }))]);
+  if (!m.isConnected) return; // another view replaced this one while it loaded
+  const box = m.querySelector("#dnso");
+  if (o.error) box.innerHTML = `<div class="panel"><div class="body">${err(o.error)}</div></div>`;
+  else if (o.lookups.length || o.tls.length) {
     box.innerHTML = panel("Lookups sent to DNS servers that aren't yours") + (o.tls.length ? panel("Encrypted DNS (DNS-over-TLS) to servers that aren't yours <span class='dim'>(names not visible)</span>") : "");
     const [lb, tb] = box.querySelectorAll(".body");
     lb.innerHTML = '<p class="dim">Plain DNS that went past your resolvers. Your router may answer in their place (a DNS redirect), but the device still chose that server. Click a server to see every name it was asked.</p><div id="dnsot"></div>';

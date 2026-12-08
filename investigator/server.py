@@ -165,6 +165,7 @@ FILTERS = {
 }
 DNS_KINDS = ("resolver", "local", "unlisted", "public")
 DNS_OTHER = ("local", "unlisted", "public")
+DNS_OTHER_SQL = ", ".join(f"'{k}'" for k in DNS_OTHER)
 
 # Grouping dimensions: key -> (expression, label expression, filter key a click should add)
 DIMS = {
@@ -267,6 +268,8 @@ class Q:
                 val = val.strip().lower()
                 if val not in DNS_KINDS + ("other",):
                     try:
+                        if "%" in val:  # a scoped address (fe80::1%en0): ClickHouse can't parse it
+                            raise ValueError(val)
                         val = str(ipaddress.ip_address(val))
                     except ValueError:
                         raise BadRequest("resolver must be an IP address or one of: other, " + ", ".join(DNS_KINDS))
@@ -599,23 +602,32 @@ def api_dns_servers(qs):
     hidden; to your own resolvers they're left out."""
     q = Q(qs)
     parts, ignored = dns_where(q)
+    # Aggregate per device and server first, then classify the few distinct servers. Your own resolvers
+    # and routers asking their upstreams are left out as clients (netsight_dns_listed_resolver).
     lookups = ch(f"""
-        SELECT client_mac AS mac, {DNS_DEVICE} AS device__, any(vlan) AS vlan__,
-               {DNS_SERVER} AS server, any(netsight_dns_server_kind(server_ip)) AS kind__,
-               count() AS lookups, uniqExact(query) AS names, arraySlice(topK(8)(query), 1, 8) AS top__,
-               countIf(rcode = 'NOERROR') AS answered,
-               toUnixTimestamp(min(ts)) AS first__, toUnixTimestamp(max(ts)) AS last__
-        FROM netsight.dns_raw
-        WHERE {' AND '.join(parts)} AND netsight_dns_server_kind(server_ip) IN ({', '.join(repr(k) for k in DNS_OTHER)})
-        GROUP BY mac, server_ip ORDER BY lookups DESC LIMIT 300""", q.params)
+        SELECT mac, device__, vlan__, {DNS_SERVER.replace('server_ip', 'sip')} AS server,
+               netsight_dns_server_kind(sip) AS kind__, lookups, names, top__, answered, first__, last__
+        FROM (
+            SELECT client_mac AS mac, {DNS_DEVICE} AS device__, any(vlan) AS vlan__, server_ip AS sip,
+                   count() AS lookups, uniqExact(query) AS names, arraySlice(topK(8)(query), 1, 8) AS top__,
+                   countIf(rcode = 'NOERROR') AS answered,
+                   toUnixTimestamp(min(ts)) AS first__, toUnixTimestamp(max(ts)) AS last__
+            FROM netsight.dns_raw
+            WHERE {' AND '.join(parts)} AND NOT netsight_dns_listed_resolver(client_ip)
+            GROUP BY mac, server_ip)
+        WHERE kind__ IN ({DNS_OTHER_SQL}) ORDER BY lookups DESC LIMIT 300""", q.params)
     tls = ch(f"""
-        SELECT mac, any(device) AS device__, any(vlan) AS vlan__, rip AS server,
-               any(netsight_dns_server_kind(toIPv6OrDefault(rip))) AS kind__,
-               uniqExact(local_ip, local_port, rip, rport) AS conns, sum(down + up) AS bytes,
-               toUnixTimestamp(toDateTime(min(ts))) AS first__, toUnixTimestamp(toDateTime(max(ts_end))) AS last__
-        FROM netsight.conn
-        WHERE {q.where(keys=('device', 'vlan', 'resolver'))} AND rport = 853
-        GROUP BY mac, rip HAVING kind__ != 'resolver' ORDER BY conns DESC LIMIT 300""", q.params)
+        SELECT mac, device__, vlan__, rip AS server, netsight_dns_server_kind(toIPv6OrDefault(rip)) AS kind__,
+               conns, bytes, first__, last__
+        FROM (
+            SELECT mac, any(device) AS device__, any(vlan) AS vlan__, rip,
+                   uniqExact(local_ip, local_port, rip, rport) AS conns, sum(down + up) AS bytes,
+                   toUnixTimestamp(toDateTime(min(ts))) AS first__, toUnixTimestamp(toDateTime(max(ts_end))) AS last__
+            FROM netsight.conn
+            WHERE {q.where(keys=('device', 'vlan', 'resolver'))} AND rport = 853
+              AND NOT netsight_dns_listed_resolver(toIPv6OrDefault(local_ip))
+            GROUP BY mac, rip)
+        WHERE kind__ != 'resolver' ORDER BY conns DESC LIMIT 300""", q.params)
     return {"lookups": lookups, "tls": tls, "ignored": ignored}
 
 
@@ -918,11 +930,11 @@ def api_suggest(qs):
                  "unlisted": "private addresses on no listed network", "local": "other devices on your networks",
                  "resolver": "your own resolvers"}
         vals = [{"value": k, "label": v} for k, v in kinds.items() if text.lower() in k or text.lower() in v]
-        rows = ch(f"""SELECT {DNS_SERVER} AS value, any(netsight_dns_server_kind(server_ip)) AS label, count() AS n__
-                      FROM netsight.dns_raw WHERE ts > now() - INTERVAL 7 DAY
-                        AND netsight_dns_server_kind(server_ip) IN ({', '.join(repr(k) for k in DNS_OTHER)})
-                        AND positionCaseInsensitive({DNS_SERVER}, {{t:String}}) > 0
-                      GROUP BY server_ip ORDER BY n__ DESC LIMIT 12""", {"t": text})
+        rows = ch(f"""SELECT value, netsight_dns_server_kind(sip) AS label, n AS n__ FROM (
+                          SELECT server_ip AS sip, {DNS_SERVER} AS value, count() AS n FROM netsight.dns_raw
+                          WHERE ts > now() - INTERVAL 7 DAY AND positionCaseInsensitive({DNS_SERVER}, {{t:String}}) > 0
+                          GROUP BY server_ip)
+                      WHERE label IN ({DNS_OTHER_SQL}) ORDER BY n__ DESC LIMIT 12""", {"t": text})
         return {"values": vals + [{"value": r["value"], "label": r["label"]} for r in rows]}
     if key == "app":  # straight from the AppID table: conn.app would be a dictionary lookup per row
         rows = ch("""SELECT app AS value, '' AS label, sum(events) AS events__ FROM netsight.appid_raw
@@ -1193,15 +1205,18 @@ def dns_other_summary():
 def _refresh_dns_other():
     summary = _dns_other_cache["summary"]
     try:
-        rows = ch(f"""SELECT netsight_dns_server_kind(server_ip) AS kind, count() AS lookups__,
-                             uniqExact(client_mac) AS devices__, uniqExact(server_ip) AS servers__
-                      FROM netsight.dns_raw WHERE ts > now() - INTERVAL 1 DAY
-                        AND netsight_dns_server_kind(server_ip) IN ({', '.join(repr(k) for k in DNS_OTHER)})
-                      GROUP BY kind""", timeout=10, max_time=8, wait=0)
-        devs = ch(f"""SELECT uniqExact(client_mac) AS n__ FROM netsight.dns_raw WHERE ts > now() - INTERVAL 1 DAY
-                        AND netsight_dns_server_kind(server_ip) IN ({', '.join(repr(k) for k in DNS_OTHER)})""",
-                  timeout=10, max_time=8, wait=0)
-        summary = {"devices": devs[0]["n"] if devs else 0, "kinds": {r["kind"]: r for r in rows}}
+        # One pass: per device and server, then classify the distinct servers; ROLLUP's row (kind '')
+        # is the total, so the device count can't disagree with the per-kind ones.
+        rows = ch(f"""SELECT kind, sum(n) AS lookups__, uniqExact(mac) AS devices__, uniqExact(sip) AS servers__
+                      FROM (SELECT mac, sip, n, netsight_dns_server_kind(sip) AS kind FROM (
+                          SELECT client_mac AS mac, server_ip AS sip, count() AS n FROM netsight.dns_raw
+                          WHERE ts > now() - INTERVAL 1 DAY AND NOT netsight_dns_listed_resolver(client_ip)
+                          GROUP BY mac, sip))
+                      WHERE kind IN ({DNS_OTHER_SQL})
+                      GROUP BY kind WITH ROLLUP""", timeout=10, max_time=8, wait=0)
+        total = next((r for r in rows if r["kind"] == ""), None)
+        summary = {"devices": total["devices"] if total else 0,
+                   "kinds": {r["kind"]: r for r in rows if r["kind"]}}
     except Exception as e:  # advice only: never let it take the page down
         log("dns-other check failed:", repr(e))
     _dns_other_cache.update(at=time.time(), summary=summary, busy=False)

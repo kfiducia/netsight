@@ -9,6 +9,9 @@ CREATE OR REPLACE FUNCTION netsight_short_host AS (name) -> replaceRegexpOne(nam
 CREATE OR REPLACE FUNCTION netsight_dns_blocked AS (answers) -> hasAny(answers, CAST(['0.0.0.0', '::'], 'Array(String)'));
 -- True for a DNS server devices are meant to use (dns.resolvers, dns.resolver_iids, each network's router).
 CREATE OR REPLACE FUNCTION netsight_dns_resolver AS (ip) -> has([toIPv6('192.168.1.1'), toIPv6('192.168.20.1'), toIPv6('192.168.30.254')], ip) OR dictGetOrDefault('netsight.vlan_dict', 'vlan_name', tuple(ip), '') != '';
+-- Only the ones actually listed (no 'any address on a network' fallback): a resolver or router asking
+-- its upstreams isn't a device going past your resolvers.
+CREATE OR REPLACE FUNCTION netsight_dns_listed_resolver AS (ip) -> has([toIPv6('192.168.1.1'), toIPv6('192.168.20.1'), toIPv6('192.168.30.254')], ip);
 -- True for the router's own addresses (devices with no MAC are identified as 'ip:<addr>').
 CREATE OR REPLACE FUNCTION netsight_is_router AS (device_id) -> has(CAST(['ip:192.168.1.1', 'ip:192.168.20.1', 'ip:192.168.30.254'], 'Array(String)'), device_id);
 -- Friendly label for a device id: router name, else hand-set/DHCP/DNS name, else the id itself.

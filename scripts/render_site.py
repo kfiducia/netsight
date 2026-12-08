@@ -84,13 +84,15 @@ def load(path):
     resolvers = []
     for a in _list(dns, "resolvers"):
         try:
+            if "%" in a:  # a scoped address (fe80::1%eth0) isn't something ClickHouse can parse
+                raise ValueError("scope id")
             resolvers.append(str(ipaddress.ip_network(a, strict=True)))
         except ValueError:
             raise SiteError(f"dns.resolvers: {a!r} is not an IP address or network")
     iids = []
     for a in _list(dns, "resolver_iids"):
         h = a.replace(":", "").lower()
-        if not re.match(r"^[0-9a-f]{16}$", h) or a.count(":") not in (0, 3):
+        if not re.fullmatch(r"[0-9a-f]{16}", h) or not re.fullmatch(r"[0-9a-fA-F]{16}|([0-9a-fA-F]{4}:){3}[0-9a-fA-F]{4}", a):
             raise SiteError(f"dns.resolver_iids: {a!r} is not a 64-bit interface ID like 0211:22ff:fe33:4455")
         iids.append(h)
 
@@ -219,7 +221,7 @@ def load_intel(cfg):
     return {"provider": "none", **cfg}
 
 
-def dns_resolver_sql(s):
+def dns_resolver_sql(s, lenient=True):
     """netsight_dns_resolver(ip): the routers, dns.resolvers (addresses or networks), and any address under
     one of the site's networks (or link-local) ending in a dns.resolver_iids interface ID, so a router's
     IPv6 addresses keep matching when the ISP changes the delegated prefix. With neither setting, any
@@ -238,7 +240,7 @@ def dns_resolver_sql(s):
     if s["resolver_iids"]:
         ors.append(f"(has({sql_str_array(s['resolver_iids'])}, lower(substring(hex(ip), 17, 16)))"
                    f" AND ({on_site} OR isIPAddressInRange(toString(ip), 'fe80::/10')))")
-    if not s["resolvers"] and not s["resolver_iids"]:
+    if lenient and not s["resolvers"] and not s["resolver_iids"]:
         ors.append(on_site)
     return " OR ".join(ors)
 
@@ -262,6 +264,9 @@ def render_sql(s):
         f"CREATE OR REPLACE FUNCTION netsight_dns_blocked AS (answers) -> hasAny(answers, {sql_str_array(s['sinkholes'])});",
         "-- True for a DNS server devices are meant to use (dns.resolvers, dns.resolver_iids, each network's router).",
         f"CREATE OR REPLACE FUNCTION netsight_dns_resolver AS (ip) -> {dns_resolver_sql(s)};",
+        "-- Only the ones actually listed (no 'any address on a network' fallback): a resolver or router asking",
+        "-- its upstreams isn't a device going past your resolvers.",
+        f"CREATE OR REPLACE FUNCTION netsight_dns_listed_resolver AS (ip) -> {dns_resolver_sql(s, lenient=False)};",
         "-- True for the router's own addresses (devices with no MAC are identified as 'ip:<addr>').",
         f"CREATE OR REPLACE FUNCTION netsight_is_router AS (device_id) -> has({sql_str_array(routers)}, device_id);",
         "-- Friendly label for a device id: router name, else hand-set/DHCP/DNS name, else the id itself.",

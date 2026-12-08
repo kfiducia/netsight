@@ -108,14 +108,16 @@ CREATE OR REPLACE FUNCTION netsight_vlan_of AS (ip) -> multiIf(
 --               was on before; the router's DNS redirect, if any, answers in its place)
 --   'public'    an internet resolver (8.8.8.8, 1.1.1.1, a VPN's or ISP's DNS)
 --   ''          not recorded (DNS sources that log no server address store ::)
--- Link-local and multicast/broadcast count as 'local'.
+-- Link-local, loopback, multicast and broadcast count as 'local'. Classify distinct servers (after a
+-- GROUP BY), not every row: it does several dictionary lookups.
 CREATE OR REPLACE FUNCTION netsight_dns_server_kind AS (ip) -> multiIf(
     ip = toIPv6('::'), '',
     netsight_dns_resolver(ip), 'resolver',
     startsWith(netsight_vlan_of(ip), 'unlisted '), 'unlisted',
     netsight_vlan_of(ip) != '' OR isIPAddressInRange(toString(ip), 'fe80::/10')
         OR isIPAddressInRange(toString(ip), 'ff00::/8') OR isIPAddressInRange(toString(ip), '::ffff:224.0.0.0/100')
-        OR ip = toIPv6('255.255.255.255'), 'local',
+        OR isIPAddressInRange(toString(ip), '::ffff:169.254.0.0/112') OR isIPAddressInRange(toString(ip), '::ffff:127.0.0.0/104')
+        OR ip = toIPv6('::1') OR ip = toIPv6('255.255.255.255') OR ip = toIPv6('0.0.0.0'), 'local',
     'public');
 
 -- ── DNS ───────────────────────────────────────────────────────────────────────────────────
