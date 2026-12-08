@@ -18,6 +18,10 @@ SETTINGS_FILE on the pod's volume; see the "LLM settings" section for the SSRF g
 Traffic labels: owner-written rules ("hostname contains speedtest" -> "Speedtest") saved to LABELS_FILE,
 shared by every user. They become the `service` dimension/filter (label, else domain, else network) and
 are matched in SQL as a multiIf over typed parameters, so rule text never becomes SQL.
+
+Network names: display names for the VLANs ("GUESTWIFI" -> "Guest Wi-Fi") saved to VLAN_NAMES_FILE. The
+stored name (site.toml `networks[].name`, written into every record at ingest) stays the key everywhere;
+the UI shows the display name in its place, so a rename covers all history and changes no data.
 """
 import http.client
 import ipaddress
@@ -58,7 +62,8 @@ AUTH_PROXY_SECRET = os.environ.get("AUTH_PROXY_SECRET", "")
 # Allowed user names (regex, full match). The default fits Authentik/oauth2-proxy logins and emails;
 # widen it with AUTH_USER_PATTERN if yours contain spaces or non-ASCII letters.
 USER_RE = re.compile(os.environ.get("AUTH_USER_PATTERN") or r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}")
-# Who may change the shared traffic labels (comma-separated usernames). Empty = every signed-in user.
+# Who may change the shared traffic labels and network names (comma-separated usernames). Empty = every
+# signed-in user.
 LABEL_EDITORS = {u.strip() for u in os.environ.get("LABEL_EDITORS", "").split(",") if u.strip()}
 # Heavy work at once, across all users: ClickHouse queries (each may use up to the profile's memory cap)
 # and LLM calls. Beyond this, requests wait up to BUSY_WAIT_S and then get a "busy" error.
@@ -125,6 +130,8 @@ LABELS_FILE = os.environ.get("LABELS_FILE", "/data/labels.json")
 # in, 100 rules in a group-by-service query with a service filter come to roughly 180 KB of SQL: under
 # ClickHouse's 256 KiB max_query_size, but not by much, so don't raise this without measuring.
 MAX_LABEL_RULES = 100
+# Network display names (shared by all users), next to LABELS_FILE unless set.
+VLAN_NAMES_FILE = os.environ.get("VLAN_NAMES_FILE") or os.path.join(os.path.dirname(LABELS_FILE), "vlan_names.json")
 
 # key -> (column expression in netsight.conn, ClickHouse param type, match kind)
 FILTERS = {
@@ -244,6 +251,10 @@ class Q:
                 raise BadRequest(f"{key} must be a number")
             if key == "cc":
                 val = val.upper()
+            if key == "vlan":
+                val = vlan_key(val)  # a display name typed in the filter box means its network
+            if key == "domain" and val.startswith("home/"):
+                val = "home/" + vlan_key(val[5:])  # Between devices: the receiver's network
             self.filters.append((key, op, val))
 
     def p(self, value, typ="String"):
@@ -771,6 +782,11 @@ def api_suggest(qs):
     if key == "service":  # suggest the owner's labels (the fallbacks are domains/networks: use those filters)
         names = sorted({r["label"] for r in load_labels() if text.lower() in r["label"].lower()})
         return {"values": [{"value": n, "label": ""} for n in names[:15]]}
+    if key == "vlan":  # display names (and the stored names behind them) from the site's networks
+        names = load_vlan_names()
+        vals = [{"value": n, "label": names.get(n, "")} for n in site_vlans()
+                if text.lower() in n.lower() or text.lower() in names.get(n, "").lower()]
+        return {"values": vals[:15]}
     col = FILTERS[key][0]
     label = {"device": "any(device)", "asn": "any(org)"}.get(key, "''")
     rows = ch(f"""
@@ -789,6 +805,7 @@ _labels_lock = threading.Lock()
 LABEL_MATCH_KEYS = ("host", "domain", "ip", "asn", "port")
 _LABEL_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,60}$")
 _NAME_RE = re.compile(r"^[a-z0-9._*-]{1,253}$")
+_VLAN_NAME_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,40}$")
 
 
 def _read_rules():
@@ -814,14 +831,18 @@ def load_labels():
         return _read_rules()
 
 
-def _write_labels(rules):
-    tmp = LABELS_FILE + ".tmp"
+def _write_json(path, data):
+    tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
-        json.dump({"rules": rules}, fh, indent=1)
+        json.dump(data, fh, indent=1)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, LABELS_FILE)
+    os.replace(tmp, path)
+
+
+def _write_labels(rules):
+    _write_json(LABELS_FILE, {"rules": rules})
 
 
 def rule_sql(q, m):
@@ -890,7 +911,7 @@ def api_labels_get(user, body):
 
 def _require_label_editor(user):
     if LABEL_EDITORS and user not in LABEL_EDITORS:
-        raise BadRequest("only " + ", ".join(sorted(LABEL_EDITORS)) + " can change labels (LABEL_EDITORS)")
+        raise BadRequest("only " + ", ".join(sorted(LABEL_EDITORS)) + " can change labels and network names (LABEL_EDITORS)")
 
 
 def api_labels_save(user, body):
@@ -932,6 +953,116 @@ def rule_matches(m):
     except Exception as e:  # the rule is saved either way; the count is only advice
         log("label match count failed:", repr(e))
         return None
+
+
+# ── Network names (shared, on the pod's volume) ─────────────────────────────────────────────
+# {"names": {"<stored name>": "<display name>"}}. Applied when showing a name, never when storing one.
+
+_vlan_lock = threading.Lock()
+MAX_VLAN_NAMES = 200
+
+
+def _read_vlan_names():
+    """The names file's well-formed entries; never raises on bad content (see _read_rules). Caller locks."""
+    try:
+        with open(VLAN_NAMES_FILE) as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        log("network names file is not valid JSON; ignoring it:", VLAN_NAMES_FILE)
+        return {}
+    names = data.get("names") if isinstance(data, dict) else None
+    if not isinstance(names, dict):
+        return {}
+    return {k: v for k, v in names.items() if isinstance(k, str) and isinstance(v, str) and k and v}
+
+
+def load_vlan_names():
+    with _vlan_lock:
+        return _read_vlan_names()
+
+
+def vlan_key(val):
+    """The stored network name for a filter value: itself, or the network whose display name it is."""
+    names = load_vlan_names()
+    if val in names:
+        return val
+    hit = [k for k, v in names.items() if v.lower() == val.lower()]
+    return hit[0] if len(hit) == 1 else val
+
+
+def vlan_display(val):
+    return load_vlan_names().get(val, val) if val else val
+
+
+def site_networks():
+    """The site's networks (site.toml, as seeded into ClickHouse by site.sql): name, VLAN ID, subnets."""
+    return ch("""SELECT vlan_name AS name, any(vlan_id) AS vlan__, arraySort(groupUniqArray(prefix)) AS prefixes__ FROM (
+                     SELECT vlan_name, vlan_id, toString(prefix) AS prefix FROM netsight.vlan_subnets
+                     UNION ALL SELECT vlan_name, vlan_id, concat('IPv6 ID ', prefix_id) FROM netsight.vlan_v6_ids)
+                 GROUP BY name ORDER BY vlan__, name""", timeout=10, max_time=5)
+
+
+def site_vlans():
+    return [r["name"] for r in site_networks()]
+
+
+def stored_vlans():
+    """Network names in the kept daily totals: includes networks since dropped from site.toml."""
+    return {r["vlan"] for r in ch("SELECT DISTINCT vlan FROM netsight.device_1d", timeout=10, max_time=5)}
+
+
+def api_vlans_get(user, body):
+    names = load_vlan_names()
+    try:
+        rows = site_networks()
+    except BadRequest:  # still list the saved renames, so they can be edited
+        rows = []
+    nets = [{"name": r["name"], "vlan": r["vlan"], "prefixes": r["prefixes"], "display": names.get(r["name"], "")}
+            for r in rows]
+    known = {n["name"] for n in nets}
+    # A rename for a network that's no longer in site.toml: keep it listed so it can be removed.
+    nets += [{"name": k, "vlan": None, "prefixes": [], "display": v, "gone": True}
+             for k, v in sorted(names.items()) if k not in known]
+    return {"networks": nets, "names": names}
+
+
+def api_vlans_save(user, body):
+    """Set (display) or clear (empty display) one network's display name."""
+    _require_label_editor(user)
+    name = str(body.get("name", ""))
+    display = str(body.get("display", "")).strip()
+    if not name or len(name) > 200:
+        raise BadRequest("which network?")
+    if display and (not _VLAN_NAME_RE.match(display) or " — " in display):
+        raise BadRequest("a network name must be 1-40 characters (and no ' — ')")
+    stored = set()
+    if display and display != name:
+        # Every stored name, so a display name can't shadow one in filters (vlan_key). Fetched before
+        # taking the lock (it can wait on a busy ClickHouse), and a failure refuses the save: skipping the
+        # check would let a duplicate in.
+        try:
+            stored = set(site_vlans()) | stored_vlans()
+        except BadRequest:
+            raise BadRequest("can't check the name against your networks right now; try again")
+    with _vlan_lock:
+        names = _read_vlan_names()
+        if display and display != name:
+            # Two networks that look the same would make every chart ambiguous.
+            taken = {v.lower() for k, v in names.items() if k != name} | {k.lower() for k in names if k != name}
+            taken |= {n.lower() for n in stored if n != name}
+            if display.lower() in taken:
+                raise BadRequest(f"another network is already called {display!r}")
+            if name not in names and len(names) >= MAX_VLAN_NAMES:
+                raise BadRequest(f"at most {MAX_VLAN_NAMES} network names")
+            names[name] = display
+        else:
+            names.pop(name, None)  # empty, or renamed back to itself: show the stored name again
+        _write_json(VLAN_NAMES_FILE, {"names": names})
+    _explain_cache.clear()
+    log(user, "network name:", repr(name), "->", repr(display or name))
+    return {"names": names}
 
 
 def api_labels_delete(user, body):
@@ -1299,7 +1430,7 @@ def explain_facts(kind, val):
     q = Q({"from": [now - 7 * 86400], "to": [now + 60], "f": [f"{kind}:=:{val}"]})
     w = q.where()
     if kind == "device":
-        facts["device"] = {"name": (s.get("device_names") or [val])[0], "mac": val, "vlan": s.get("vlan")}
+        facts["device"] = {"name": (s.get("device_names") or [val])[0], "mac": val, "vlan": vlan_display(s.get("vlan"))}
         facts["top_internet_destinations_7d"] = [
             {"destination": r["dest"], "org": r["org"], "ports": [p.upper() for p in r["ports"]],
              "down": hbytes(r["down"]), "up": hbytes(r["up"]), "flows": r["flows"]}
@@ -1311,7 +1442,7 @@ def explain_facts(kind, val):
                 GROUP BY dest ORDER BY down__ + up__ DESC LIMIT 15""", q.params)]
     else:
         facts["home_devices_7d"] = [
-            {"device": r["device"], "vlan": r["vlan"], "down": hbytes(r["down"]), "up": hbytes(r["up"]),
+            {"device": r["device"], "vlan": vlan_display(r["vlan"]), "down": hbytes(r["down"]), "up": hbytes(r["up"]),
              "flows": r["flows"], "first": iso(r["first"]), "last": iso(r["last"])}
             for r in ch(f"""
                 SELECT any(device) AS device__, any(vlan) AS vlan__, sum(down) AS down__, sum(up) AS up__, count() AS flows__,
@@ -1408,9 +1539,9 @@ ROUTES = {"/api/summary": api_summary, "/api/series": api_series, "/api/sankey":
           "/api/suggest": api_suggest, "/api/intel": api_intel}
 # Per-user handlers: fn(user, json_body). POSTs change state or spend LLM tokens, so they also get
 # the CSRF check in do_POST.
-USER_GET_ROUTES = {"/api/settings": api_settings_get, "/api/labels": api_labels_get}
+USER_GET_ROUTES = {"/api/settings": api_settings_get, "/api/labels": api_labels_get, "/api/vlans": api_vlans_get}
 POST_ROUTES = {"/api/settings": api_settings_save, "/api/settings/test": api_settings_test, "/api/explain": api_explain,
-               "/api/labels": api_labels_save, "/api/labels/delete": api_labels_delete}
+               "/api/labels": api_labels_save, "/api/labels/delete": api_labels_delete, "/api/vlans": api_vlans_save}
 
 
 # Sent with every page and API response. Everything the page loads is served from here (ECharts and the
@@ -1521,7 +1652,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.run(user, url.path, fn, urllib.parse.parse_qs(url.query))
         if url.path == "/api":
             return self.send(200, {"user": user, "site": {"grafana_url": GRAFANA_URL, "llm_presets": LLM_PRESETS,
-                                                         "intel": {"provider": INTEL_PROVIDER, "label": INTEL_LABEL}}})
+                                                         "intel": {"provider": INTEL_PROVIDER, "label": INTEL_LABEL},
+                                                         "vlan_names": load_vlan_names()}})
         # Static files; anything unknown falls back to the app shell (client-side routing).
         # vendor/ holds third-party files whose names carry their version (a new version is a new URL, so
         # the day-long cache can't serve a stale file against a new SRI hash); X.gz serves X gzipped.

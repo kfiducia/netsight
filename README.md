@@ -244,8 +244,8 @@ Read this before exposing the Investigator to anyone.
     refuses requests that carry the header twice.
   - User names must match `AUTH_USER_PATTERN` (default: letters, digits and `. _ @ + -`, up to 128
     characters). Widen it if your logins contain spaces or non-ASCII letters.
-- **`LABEL_EDITORS`** (comma-separated user names) limits who can change the shared traffic labels.
-  Default: every signed-in user.
+- **`LABEL_EDITORS`** (comma-separated user names) limits who can change the shared traffic labels and
+  network names. Default: every signed-in user.
 - **AI settings.** Each user's API key is stored in plain text in `settings.json` (mode 0600) on the
   Investigator's volume, so volume backups contain it. A saved key is only ever sent to the server it was
   saved for: changing the URL's host drops it. User-entered AI URLs can't reach the cluster: loopback,

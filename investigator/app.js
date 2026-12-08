@@ -25,7 +25,12 @@ const SANKEYS = {
   "vlan,device,port,org": "VLAN → device → port → network",
 };
 let S = readState();
-let SITE = {}; // site settings from GET /api (site.toml): grafana_url, llm_presets, intel {provider, label}
+let SITE = {}; // site settings from GET /api (site.toml): grafana_url, llm_presets, intel {provider, label}, vlan_names
+// A network's display name (Networks settings), else the name it's stored under (site.toml).
+const vlanName = (v) => (SITE.vlan_names || {})[v] || v;
+const vlanKey = (v) => { const n = SITE.vlan_names || {}; if (n[v]) return v; const hit = Object.keys(n).filter((k) => n[k].toLowerCase() === String(v).toLowerCase()); return hit.length === 1 ? hit[0] : v; };
+// Between devices, the receiving side's "domain" is home/<its VLAN>.
+const homeName = (v) => (/^home\//.test(v) ? "home/" + vlanName(v.slice(5)) : v);
 const intelOn = () => !!SITE.intel && SITE.intel.provider !== "none";
 
 function readState() {
@@ -93,6 +98,11 @@ function ent(key, value, label, cls = "", proto = "") {
   if (value === null || value === undefined || value === "") return '<span class="dim">—</span>';
   const t = INFO[key];
   let title = "Click: filter · Alt-click: exclude", suffix = "";
+  if (key === "vlan" && (label == null || label === value)) {
+    label = vlanName(value);
+    if (label !== value) title = `Stored as ${value}\n\n${title}`;
+  }
+  if (key === "domain" && (label == null || label === value)) label = homeName(value);
   if (key === "port" || key === "lport" || key === "svcport") {
     const lbl = String(label ?? value), m = lbl.match(/^([A-Za-z0-9-]+)\/(\d+)$/);
     const tip = portTip(proto || (m ? m[1] : ""), m ? m[2] : value);
@@ -120,6 +130,7 @@ function intelBadge(intel) {
 
 // ── filters ────────────────────────────────────────────────────────────────────────────────
 function addFilter(k, op, v) {
+  if (k === "vlan") v = vlanKey(v); // keep the stored name in the URL, so links survive a rename
   const f = `${k}:${op}:${v}`;
   const opposite = `${k}:${op === "=" ? "!=" : "="}:${v}`;
   S.f = S.f.filter((x) => x !== opposite);
@@ -130,7 +141,7 @@ function removeFilter(f) { S.f = S.f.filter((x) => x !== f); writeState(); rende
 function renderChips() {
   document.getElementById("chips").innerHTML = S.f.length ? S.f.map((f) => {
     const [k, op, ...rest] = f.split(":"); const v = rest.join(":");
-    return `<span class="chip ${op === "!=" ? "neg" : ""}"><b>${esc(LABELS[k] || k)} ${op === "!=" ? "≠" : "="}</b>${k === "rdevice" && v === "" ? "(internet)" : esc(v)}<button data-rm="${esc(f)}" aria-label="Remove filter">×</button></span>`;
+    return `<span class="chip ${op === "!=" ? "neg" : ""}"><b>${esc(LABELS[k] || k)} ${op === "!=" ? "≠" : "="}</b>${k === "rdevice" && v === "" ? "(internet)" : esc(k === "vlan" ? vlanName(v) : k === "domain" ? homeName(v) : v)}<button data-rm="${esc(f)}" aria-label="Remove filter">×</button></span>`;
   }).join("") : '<span class="dim">No filters — everything in range</span>';
 }
 
@@ -159,6 +170,7 @@ function timeline(el, rows, bucket) {
 
 function sankey(el, data) {
   const c = chart(el);
+  data.nodes.forEach((n) => { if (n.filter === "vlan") n.label = vlanName(n.value); else if (n.filter === "domain") n.label = homeName(n.label); });
   const pal = ["#4cc3d9", "#f0a35e", "#8fd694", "#c792ea", "#e8c547", "#ef6f6c", "#7aa2f7", "#5fd4b4"];
   const color = {}; let ci = 0;
   data.nodes.forEach((n) => { if (n.level === 0) color[n.id] = n.other ? "#6b7b85" : pal[ci++ % pal.length]; });
@@ -450,7 +462,7 @@ async function openEntity(t, v) {
     if (r.error) throw new Error(r.error);
     const s = r.summary;
     const key = { ip: "ip", domain: "domain", host: "host", asn: "asn", device: "device" }[t];
-    body.innerHTML = `<div class="kind">${esc(t)}</div><h2>${esc(t === "device" ? s.device_names?.[0] || v : t === "asn" ? `AS${v} ${s.org || ""}` : v)}</h2>
+    body.innerHTML = `<div class="kind">${esc(t)}</div><h2>${esc(t === "device" ? s.device_names?.[0] || v : t === "asn" ? `AS${v} ${s.org || ""}` : t === "domain" ? homeName(v) : v)}</h2>
       <div class="actions"><button class="ghost" data-k="${key}" data-v="${esc(v)}" id="f-in">Filter to this</button><button class="ghost" id="f-out">Exclude this</button><button class="ghost what" id="explain-btn" title="Ask your configured LLM to explain this, from the facts Netsight has">What is it?</button>${LABEL_FROM[t] ? '<button class="ghost" id="label-btn" title="Give this traffic a friendly name, e.g. Speedtest">Label this…</button>' : ""}</div>
       <div id="label-box" class="panel" hidden></div>
       <div id="explain" class="panel explain" hidden></div>
@@ -559,6 +571,45 @@ async function openLabels() {
   const edit = (rule) => { box.hidden = false; labelForm(box, rule, openLabels); };
   document.getElementById("label-new").onclick = () => edit({ label: "", match: {} });
   body.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => edit(rules[+b.dataset.edit])));
+}
+
+// ── network names ──────────────────────────────────────────────────────────────────────────
+async function openVlans() {
+  const dr = document.getElementById("drawer"), body = document.getElementById("drawer-body");
+  dr.hidden = false;
+  body.innerHTML = `<div class="kind">settings</div><h2>Network names</h2><div class="loading">Loading…</div>`;
+  let d;
+  try {
+    const r = await fetch("api/vlans");
+    d = await r.json().catch(() => ({ error: "bad response (" + r.status + ")" }));
+    if (!r.ok) throw new Error(d.error || r.statusText);
+  } catch (e) { unload(body); body.innerHTML += err(e); return; }
+  SITE.vlan_names = d.names || {};
+  body.innerHTML = `<div class="kind">settings</div><h2>Network names</h2>
+    <p class="dim">The names Netsight shows for your networks, shared by everyone who uses it. Renaming one changes how it's shown everywhere in this app, for all past traffic too; nothing stored changes. Leave a name blank to show the original again.</p>
+    <p class="dim small">The original names come from <code>networks</code> in your <code>site.toml</code>, and every record keeps them, so Grafana dashboards still show those.</p>
+    ${d.networks.length ? `<form class="settings vlans" autocomplete="off"><table><thead><tr><th>Network</th><th>Show as</th></tr></thead><tbody>${d.networks.map((n, i) => `<tr><td><b>${esc(n.name)}</b><div class="dim small">${n.gone ? "no longer in site.toml" : `${n.vlan ? "VLAN " + n.vlan + " · " : ""}${n.prefixes.map(esc).join(", ")}`}</div></td>
+      <td><input name="v${i}" value="${esc(n.display)}" placeholder="${esc(n.name)}" maxlength="40" spellcheck="false" aria-label="Display name for ${esc(n.name)}"></td></tr>`).join("")}</tbody></table>
+      <div class="actions"><button type="submit">Save names</button></div><div class="small status"></div></form>` : '<div class="empty">No networks found. They come from <code>networks</code> in site.toml.</div>'}`;
+  const f = body.querySelector("form.vlans");
+  if (!f) return;
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = f.querySelector('[type="submit"]'), status = f.querySelector(".status");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    // One request per changed network, so one bad name doesn't block the rest.
+    const changed = d.networks.map((n, i) => [n, f["v" + i].value.trim()]).filter(([n, v]) => v !== n.display);
+    const errors = [];
+    for (const [n, v] of changed) {
+      try { SITE.vlan_names = (await apiPost("vlans", { name: n.name, display: v })).names; }
+      catch (x) { errors.push(`${n.name}: ${x.message}`); }
+    }
+    btn.disabled = false;
+    if (errors.length) { status.innerHTML = errors.map((m) => err(m)).join(""); render(); return; }
+    toast(changed.length ? `Saved ${changed.length} network name${changed.length === 1 ? "" : "s"}` : "Nothing changed");
+    openVlans(); render();
+  };
 }
 
 // ── "What is it?" + AI settings ────────────────────────────────────────────────────────────
@@ -686,6 +737,7 @@ document.addEventListener("click", (e) => {
 });
 document.getElementById("ai-settings").onclick = openSettings;
 document.getElementById("labels-btn").onclick = openLabels;
+document.getElementById("vlans-btn").onclick = openVlans;
 document.getElementById("drawer-close").onclick =() => (document.getElementById("drawer").hidden = true);
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") document.getElementById("drawer").hidden = true; });
 document.getElementById("clear").onclick = () => { S.f = []; writeState(); render(); };
@@ -714,6 +766,8 @@ fetch("api").then((r) => r.json()).then((u) => {
   SITE = u.site || {};
   // A deep link may have opened the drawer before SITE arrived; redraw it so site links (Grafana) appear.
   if ((SITE.grafana_url || intelOn()) && !document.getElementById("drawer").hidden) render();
+  // The first render ran before the network names arrived.
+  else if (Object.keys(SITE.vlan_names || {}).length) render();
 }).catch(() => {});
 writeState(false);
 render();
