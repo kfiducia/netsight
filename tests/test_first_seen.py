@@ -79,6 +79,26 @@ class TestFirstSeenSchema(unittest.TestCase):
         dims = re.findall(r"\('(\w+)', ", fill)
         self.assertEqual(sorted(dims), sorted(server.FIRST_SEEN_DIMS))
 
+    def test_keys_are_spelled_as_the_investigator_groups(self):
+        # Each dim's key expression must be the one api_group groups by, or lookups silently miss.
+        fill = SCHEMA[SCHEMA.index("INSERT INTO netsight.first_seen"):]
+        arr = fill[fill.index("ARRAY JOIN [") + len("ARRAY JOIN ["):fill.index("] AS d")]
+        exprs = dict(re.findall(r"\('(\w+)', (.+?)\)(?=, \(|$)", " ".join(arr.split())))
+        for d in server.FIRST_SEEN_DIMS:
+            want = server.DIMS[d][0]
+            if d == "org":  # network 0 (unknown) is left out: if(asn = 0, '', toString(asn))
+                self.assertEqual(exprs[d], f"if({want} = 0, '', toString({want}))")
+            else:
+                self.assertEqual(exprs[d], want, d)
+
+    def test_section_is_last(self):
+        # The fill is the heaviest statement: a failure must not stop the rest of the schema applying.
+        self.assertGreater(SCHEMA.index("INSERT INTO netsight.first_seen"), SCHEMA.index("CREATE TABLE IF NOT EXISTS netsight.intel"))
+
+    def test_refresh_keys_on_end_time(self):
+        mv = SCHEMA[SCHEMA.index("CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.first_seen_mv"):]
+        self.assertIn("ts_end > now() - INTERVAL 3 HOUR", mv)
+
     def test_fill_and_refresh_use_the_same_keys(self):
         fill = SCHEMA[SCHEMA.index("INSERT INTO netsight.first_seen"):]
         mv = SCHEMA[SCHEMA.index("CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.first_seen_mv"):]

@@ -388,18 +388,27 @@ async function firstSeen(by, rows, from) {
   const known = (r) => r.key !== "" && !(by === "org" && r.key === "0");
   const keys = rows.filter(known).map((r) => r.key);
   if (!FIRST_SEEN.has(by) || !keys.length) return false;
-  // Batches of up to 100 keys stay under the server's limits (200 keys, a 16 KB body).
-  const batches = [[]]; let size = 0;
+  // Batches of up to 100 keys and ~12 KB (bytes: names can be non-ASCII) stay under the server's limits
+  // (200 keys, a 16 KB body). A batch that fails only loses its own badges.
+  const enc = new TextEncoder(), batches = [[]]; let size = 0;
   for (const k of keys) {
-    if (batches.at(-1).length >= 100 || size + k.length > 12000) { batches.push([]); size = 0; }
-    batches.at(-1).push(k); size += k.length + 4;
+    const n = enc.encode(JSON.stringify(k)).length + 1;
+    if (batches.at(-1).length && (batches.at(-1).length >= 100 || size + n > 12000)) { batches.push([]); size = 0; }
+    batches.at(-1).push(k); size += n;
   }
-  const ever = {};
-  for (const b of batches) Object.assign(ever, (await apiPost("firstseen", { by, keys: b })).ever);
+  const ever = new Map(), asked = new Set();
+  const answers = await Promise.allSettled(batches.map((b) => apiPost("firstseen", { by, keys: b })));
+  answers.forEach((a, i) => {
+    if (a.status !== "fulfilled") return;
+    batches[i].forEach((k) => asked.add(k));
+    Object.entries(a.value.ever).forEach(([k, v]) => ever.set(k, v));
+  });
+  if (!asked.size) return false;
   for (const r of rows) {
-    if (!known(r)) { r.first_ever = null; r.new = false; continue; }
+    // Unknowable, or its batch failed: no badge rather than a guess.
+    if (!known(r) || !asked.has(r.key)) { r.first_ever = null; r.new = false; continue; }
     // Not in the table yet = first seen since its last (hourly) refresh: within this window.
-    r.first_ever = Math.min(ever[r.key] ?? Infinity, r.first);
+    r.first_ever = Math.min(ever.get(r.key) ?? Infinity, r.first);
     r.new = r.first_ever >= from;
   }
   return true;

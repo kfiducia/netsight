@@ -565,47 +565,6 @@ SELECT
 FROM netsight.flows_raw
 WHERE direction = 'internal';
 
--- ── First seen (the Investigator's NEW badges and "First ever") ─────────────────────────────────
--- When each remote IP, domain, hostname, network, country, port, service port and device first and
--- last appeared, keyed the way the Investigator groups them (investigator/server.py DIMS). Looking this up
--- for a list of keys is a primary-key read; the alternative, min(ts) over every retained connection,
--- reads all of netsight.conn (whose domain and hostname come from dictionaries at query time, so no
--- insert-time materialized view can key on them).
-CREATE TABLE IF NOT EXISTS netsight.first_seen
-(
-    dim   LowCardinality(String),
-    key   String,
-    first SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
-    last  SimpleAggregateFunction(max, DateTime64(3, 'UTC'))
-)
-ENGINE = AggregatingMergeTree
-ORDER BY (dim, key)
-TTL toDateTime(last) + INTERVAL 400 DAY DELETE;
-
--- One-off fill from the connections already kept: only while the table has no history (a new table, or
--- one whose fill never finished), so later schema runs skip it. min/max make a repeat harmless.
-INSERT INTO netsight.first_seen
-SELECT d.1 AS dim, d.2 AS key, min(ts) AS first, max(ts) AS last
-FROM netsight.conn
-ARRAY JOIN [('ip', rip), ('domain', domain), ('host', rname), ('org', if(asn = 0, '', toString(asn))), ('cc', cc),
-            ('port', concat(proto, '/', toString(rport))), ('svcport', concat(proto, '/', toString(least(rport, local_port)))),
-            ('device', mac), ('rdevice', rdevice)] AS d
-WHERE d.2 != '' AND (SELECT count() FROM netsight.first_seen WHERE first < now() - INTERVAL 1 DAY) = 0
-GROUP BY dim, key;
-
--- Then keep it current: every hour, the last 3 hours (overlapping, so a late or skipped refresh loses
--- nothing). Keys seen since the last refresh aren't in the table yet; the Investigator treats a missing
--- key as first seen in the window it is showing, which is then true.
-CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.first_seen_mv
-REFRESH EVERY 1 HOUR APPEND TO netsight.first_seen AS
-SELECT d.1 AS dim, d.2 AS key, min(ts) AS first, max(ts) AS last
-FROM netsight.conn
-ARRAY JOIN [('ip', rip), ('domain', domain), ('host', rname), ('org', if(asn = 0, '', toString(asn))), ('cc', cc),
-            ('port', concat(proto, '/', toString(rport))), ('svcport', concat(proto, '/', toString(least(rport, local_port)))),
-            ('device', mac), ('rdevice', rdevice)] AS d
-WHERE ts > now() - INTERVAL 3 HOUR AND d.2 != ''
-GROUP BY dim, key;
-
 -- ── Threat intel (cytr.io) ───────────────────────────────────────────────────────────────────
 -- intel-sync (CronJob) checks every remote IPv4 and DNS name Netsight sees against the public cytr.io
 -- API (POST /v1/bulk, then /v1/{ip,domain}/X for detail on listed ones) and caches the verdicts here.
@@ -647,3 +606,52 @@ SOURCE(CLICKHOUSE(QUERY '
        AND (argMax(v, checked) = \'malicious\' OR argMax(r, checked) >= 50)'))
 LAYOUT(COMPLEX_KEY_HASHED())
 LIFETIME(MIN 120 MAX 300);
+
+-- ── First seen (the Investigator's NEW badges and "First ever") ─────────────────────────────────
+-- When each remote IP, domain, hostname, network, country, port, service port and device first and
+-- last appeared, keyed the way the Investigator groups them (investigator/server.py DIMS). Looking this up
+-- for a list of keys is a primary-key read; the alternative, min(ts) over every retained connection,
+-- reads all of netsight.conn (whose domain and hostname come from dictionaries at query time, so no
+-- insert-time materialized view can key on them). Last in this file on purpose: the one-off fill below is
+-- the heaviest statement here, and if it fails it must not keep the rest of the schema from applying.
+CREATE TABLE IF NOT EXISTS netsight.first_seen
+(
+    dim   LowCardinality(String),
+    key   String,
+    first SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
+    last  SimpleAggregateFunction(max, DateTime64(3, 'UTC'))
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (dim, key)
+TTL toDateTime(last) + INTERVAL 400 DAY DELETE;
+
+-- One-off fill from the connections already kept, while the table holds nothing older than a day (a new
+-- table, or a fill that failed before writing). Later schema runs skip it without reading netsight.conn:
+-- the guard is a constant once its subquery runs. min/max make a repeat harmless. A fill cut off mid-write
+-- (rare: the aggregation finishes before anything is written) leaves gaps, which show as extra NEW
+-- badges; TRUNCATE netsight.first_seen and re-run the schema to refill it.
+INSERT INTO netsight.first_seen
+SELECT d.1 AS dim, d.2 AS key, min(ts) AS first, max(ts) AS last
+FROM netsight.conn
+ARRAY JOIN [('ip', rip), ('domain', domain), ('host', rname), ('org', if(asn = 0, '', toString(asn))), ('cc', cc),
+            ('port', concat(proto, '/', toString(rport))), ('svcport', concat(proto, '/', toString(least(rport, local_port)))),
+            ('device', mac), ('rdevice', rdevice)] AS d
+WHERE d.2 != '' AND (SELECT count() FROM netsight.first_seen WHERE first < now() - INTERVAL 1 DAY) = 0
+GROUP BY dim, key;
+
+-- Then keep it current: every hour, every connection that ended in the last 3 hours. Ended, not started:
+-- a long connection is recorded when it ends (or at the exporter's active timeout), possibly hours after
+-- its start, and min(ts) still records that start. The 2-day bound on ts only lets ClickHouse skip old
+-- partitions; connections longer than that are missed until the next one. The overlap covers a refresh
+-- up to ~2h late. Keys seen since the last refresh aren't in the table yet; the Investigator treats a
+-- missing key as first seen in the window it is showing, which is then true.
+-- IF NOT EXISTS: a changed definition needs a DROP VIEW IF EXISTS netsight.first_seen_mv above it.
+CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.first_seen_mv
+REFRESH EVERY 1 HOUR APPEND TO netsight.first_seen AS
+SELECT d.1 AS dim, d.2 AS key, min(ts) AS first, max(ts) AS last
+FROM netsight.conn
+ARRAY JOIN [('ip', rip), ('domain', domain), ('host', rname), ('org', if(asn = 0, '', toString(asn))), ('cc', cc),
+            ('port', concat(proto, '/', toString(rport))), ('svcport', concat(proto, '/', toString(least(rport, local_port)))),
+            ('device', mac), ('rdevice', rdevice)] AS d
+WHERE ts > now() - INTERVAL 2 DAY AND ts_end > now() - INTERVAL 3 HOUR AND d.2 != ''
+GROUP BY dim, key;
