@@ -12,6 +12,7 @@ site.sql   runs before schema.sql (netsight-schema Job). Seeds the reference tab
            schema, Investigator and dashboards call instead of hard-coding site values:
              netsight_short_host(name)        strip the local DNS suffixes
              netsight_dns_blocked(answers)    did the blocker answer this lookup with a sinkhole?
+             netsight_dns_resolver(ip)        is this a DNS server devices are meant to use?
              netsight_is_router(device_id)    is this 'ip:<addr>' one of the router's own addresses?
              netsight_device_label(id, host)  friendly name, or router_name for the router
 site.env   KEY=VALUE settings for the workers and the Investigator (ConfigMap netsight-site, envFrom).
@@ -80,6 +81,21 @@ def load(path):
         except ValueError:
             raise SiteError(f"dns.sinkhole_answers: {a!r} is not an IP address")
 
+    resolvers = []
+    for a in _list(dns, "resolvers"):
+        try:
+            if "%" in a:  # a scoped address (fe80::1%eth0) isn't something ClickHouse can parse
+                raise ValueError("scope id")
+            resolvers.append(str(ipaddress.ip_network(a, strict=True)))
+        except ValueError:
+            raise SiteError(f"dns.resolvers: {a!r} is not an IP address or network")
+    iids = []
+    for a in _list(dns, "resolver_iids"):
+        h = a.replace(":", "").lower()
+        if not re.fullmatch(r"[0-9a-f]{16}", h) or not re.fullmatch(r"[0-9a-fA-F]{16}|([0-9a-fA-F]{4}:){3}[0-9a-fA-F]{4}", a):
+            raise SiteError(f"dns.resolver_iids: {a!r} is not a 64-bit interface ID like 0211:22ff:fe33:4455")
+        iids.append(h)
+
     networks, names = [], set()
     for n in raw.get("networks", []):
         if not isinstance(n, dict):
@@ -147,6 +163,7 @@ def load(path):
         urls[k] = u.rstrip("/")
 
     return {"router_name": router_name, "local_domains": domains, "sinkholes": sinkholes,
+            "resolvers": resolvers, "resolver_iids": iids,
             "networks": networks, "devices": devices, "llm_blocked_nets": blocked,
             "llm_presets": presets, "ingest": load_ingest(raw.get("ingest", [])),
             "intel": load_intel(raw.get("intel", {})), **urls}
@@ -204,6 +221,30 @@ def load_intel(cfg):
     return {"provider": "none", **cfg}
 
 
+def dns_resolver_sql(s, lenient=True):
+    """netsight_dns_resolver(ip): the routers, dns.resolvers (addresses or networks), and any address under
+    one of the site's networks (or link-local) ending in a dns.resolver_iids interface ID, so a router's
+    IPv6 addresses keep matching when the ISP changes the delegated prefix. With neither setting, any
+    address on a listed network counts: without a list there's no telling a resolver from another device."""
+    v6 = lambda net: (f"::ffff:{net.network_address}/{96 + net.prefixlen}" if net.version == 4  # noqa: E731
+                      else f"{net.network_address}/{net.prefixlen}")
+    singles = [n["router"] for n in s["networks"]]
+    ranges = []
+    for r in s["resolvers"]:
+        net = ipaddress.ip_network(r)
+        (singles.append(str(net.network_address)) if net.num_addresses == 1 else ranges.append(v6(net)))
+    singles = list(dict.fromkeys(singles))
+    on_site = "dictGetOrDefault('netsight.vlan_dict', 'vlan_name', tuple(ip), '') != ''"
+    ors = ["has([" + ", ".join(f"toIPv6({sql_str(a)})" for a in singles) + "], ip)"]
+    ors += [f"isIPAddressInRange(toString(ip), {sql_str(r)})" for r in ranges]
+    if s["resolver_iids"]:
+        ors.append(f"(has({sql_str_array(s['resolver_iids'])}, lower(substring(hex(ip), 17, 16)))"
+                   f" AND ({on_site} OR isIPAddressInRange(toString(ip), 'fe80::/10')))")
+    if lenient and not s["resolvers"] and not s["resolver_iids"]:
+        ors.append(on_site)
+    return " OR ".join(ors)
+
+
 def render_sql(s):
     rows = lambda vals: ",\n".join("    (" + ", ".join(v) + ")" for v in vals)  # noqa: E731
     out = [f"-- {HEADER}", "-- Runs before schema.sql: the schema's views call these functions.", "",
@@ -221,6 +262,11 @@ def render_sql(s):
         f"CREATE OR REPLACE FUNCTION netsight_short_host AS (name) -> {short};",
         "-- True when the DNS blocker answered the lookup with a sinkhole address.",
         f"CREATE OR REPLACE FUNCTION netsight_dns_blocked AS (answers) -> hasAny(answers, {sql_str_array(s['sinkholes'])});",
+        "-- True for a DNS server devices are meant to use (dns.resolvers, dns.resolver_iids, each network's router).",
+        f"CREATE OR REPLACE FUNCTION netsight_dns_resolver AS (ip) -> {dns_resolver_sql(s)};",
+        "-- Only the ones actually listed (no 'any address on a network' fallback): a resolver or router asking",
+        "-- its upstreams isn't a device going past your resolvers.",
+        f"CREATE OR REPLACE FUNCTION netsight_dns_listed_resolver AS (ip) -> {dns_resolver_sql(s, lenient=False)};",
         "-- True for the router's own addresses (devices with no MAC are identified as 'ip:<addr>').",
         f"CREATE OR REPLACE FUNCTION netsight_is_router AS (device_id) -> has({sql_str_array(routers)}, device_id);",
         "-- Friendly label for a device id: router name, else hand-set/DHCP/DNS name, else the id itself.",

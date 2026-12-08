@@ -158,7 +158,14 @@ FILTERS = {
     "app":     ("app", "String", "eq"),
     # "{service}" is filled in per request from the label rules (Q.service()).
     "service": ("{service}", "String", "eq"),
+    # The DNS server a device used: an address, or a kind (schema.sql netsight_dns_server_kind), with
+    # "other" = any server that isn't one of yours. On connections it means DNS (53) and DNS-over-TLS
+    # (853) to that server; built by Q.resolver_sql.
+    "resolver": ("{resolver}", "String", "eq"),
 }
+DNS_KINDS = ("resolver", "local", "unlisted", "public")
+DNS_OTHER = ("local", "unlisted", "public")
+DNS_OTHER_SQL = ", ".join(f"'{k}'" for k in DNS_OTHER)
 
 # Grouping dimensions: key -> (expression, label expression, filter key a click should add)
 DIMS = {
@@ -257,6 +264,15 @@ class Q:
                 val = val.upper()
             if key == "vlan":
                 val = vlan_key(val)  # a display name typed in the filter box means its network
+            if key == "resolver":
+                val = val.strip().lower()
+                if val not in DNS_KINDS + ("other",):
+                    try:
+                        if "%" in val:  # a scoped address (fe80::1%en0): ClickHouse can't parse it
+                            raise ValueError(val)
+                        val = str(ipaddress.ip_address(val))
+                    except ValueError:
+                        raise BadRequest("resolver must be an IP address or one of: other, " + ", ".join(DNS_KINDS))
             if key == "domain" and val.startswith("home/"):
                 val = "home/" + vlan_key(val[5:])  # Between devices: the receiver's network
             self.filters.append((key, op, val))
@@ -285,7 +301,9 @@ class Q:
             col, typ, kind = FILTERS[key]
             if col == "{service}":
                 col = self.service()
-            if kind == "sub":
+            if col == "{resolver}":  # connections: DNS / DNS-over-TLS to that server (the remote side)
+                ors = [f"(rport IN (53, 853) AND {self.resolver_sql(v, 'toIPv6OrDefault(rip)')})" for v in vals]
+            elif kind == "sub":
                 ors = [f"positionCaseInsensitive({col}, {self.p(v)}) > 0" for v in vals]
             else:
                 ors = [f"{col} = {self.p(v, typ)}" for v in vals]
@@ -294,6 +312,14 @@ class Q:
         if extra:
             parts.append(extra)
         return " AND ".join(parts)
+
+    def resolver_sql(self, val, ip_expr):
+        """SQL: the DNS server at ip_expr (IPv6) matches a resolver filter value (an address or a kind)."""
+        if val == "other":
+            return f"netsight_dns_server_kind({ip_expr}) IN ({', '.join(repr(k) for k in DNS_OTHER)})"
+        if val in DNS_KINDS:
+            return f"netsight_dns_server_kind({ip_expr}) = {self.p(val)}"
+        return f"{ip_expr} = toIPv6({self.p(val)})"
 
     def label(self):
         """SQL for the owner's label of a netsight.conn row ('' when no rule matches). First rule wins."""
@@ -527,12 +553,13 @@ def api_conversations(qs):
     return {"rows": rows}
 
 
-def api_dns(qs):
-    q = Q(qs)
-    # Map the flow filters that make sense for DNS; report the ones that don't.
+def dns_where(q):
+    """WHERE parts for netsight.dns_raw from the request's filters, and the filter keys that don't apply."""
     parts, ignored = [q.time_sql()], []
     for key, op, val in q.filters:
-        if key == "device":
+        if key == "resolver":
+            c = q.resolver_sql(val, "server_ip")
+        elif key == "device":
             c = f"client_mac = {q.p(val)}"
         elif key == "vlan":
             c = f"vlan = {q.p(val)}"
@@ -546,16 +573,62 @@ def api_dns(qs):
             ignored.append(key)
             continue
         parts.append(c if op == "=" else f"NOT ({c})")
+    return parts, sorted(set(ignored))
+
+
+DNS_DEVICE = ("netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(client_mac), "
+              "if(any(client_host) != '', any(client_host), client_mac)))")
+DNS_SERVER = "replaceOne(toString(server_ip), '::ffff:', '')"
+
+
+def api_dns(qs):
+    q = Q(qs)
+    parts, ignored = dns_where(q)
     rows = ch(f"""
-        SELECT client_mac AS mac,
-               netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(client_mac), if(any(client_host) != '', any(client_host), client_mac))) AS device__,
+        SELECT client_mac AS mac, {DNS_DEVICE} AS device__,
                any(vlan) AS vlan__, query, qtype, any(rcode) AS rcode__,
+               {DNS_SERVER} AS server, any(netsight_dns_server_kind(server_ip)) AS kind__,
                count() AS lookups, countIf(netsight_dns_blocked(answers)) AS blocked,
                arraySlice(groupUniqArrayArray(answers), 1, 12) AS answers__,
                toUnixTimestamp(min(ts)) AS first__, toUnixTimestamp(max(ts)) AS last__
         FROM netsight.dns_raw WHERE {' AND '.join(parts)}
-        GROUP BY mac, query, qtype ORDER BY last__ DESC LIMIT 500""", q.params)
-    return {"rows": rows, "ignored": sorted(set(ignored))}
+        GROUP BY mac, query, qtype, server_ip ORDER BY last__ DESC LIMIT 500""", q.params)
+    return {"rows": rows, "ignored": ignored}
+
+
+def api_dns_servers(qs):
+    """Devices that used DNS servers other than yours (schema.sql netsight_dns_server_kind), in range.
+    lookups: plain DNS, seen with what was asked. tls: DNS-over-TLS (853) connections, whose names stay
+    hidden; to your own resolvers they're left out."""
+    q = Q(qs)
+    parts, ignored = dns_where(q)
+    # Aggregate per device and server first, then classify the few distinct servers. Your own resolvers
+    # and routers asking their upstreams are left out as clients (netsight_dns_listed_resolver).
+    lookups = ch(f"""
+        SELECT mac, device__, vlan__, {DNS_SERVER.replace('server_ip', 'sip')} AS server,
+               netsight_dns_server_kind(sip) AS kind__, lookups, names, top__, answered, first__, last__
+        FROM (
+            SELECT client_mac AS mac, {DNS_DEVICE} AS device__, any(vlan) AS vlan__, server_ip AS sip,
+                   count() AS lookups, uniqExact(query) AS names, arraySlice(topK(8)(query), 1, 8) AS top__,
+                   countIf(rcode = 'NOERROR') AS answered,
+                   toUnixTimestamp(min(ts)) AS first__, toUnixTimestamp(max(ts)) AS last__
+            FROM netsight.dns_raw
+            WHERE {' AND '.join(parts)} AND NOT netsight_dns_listed_resolver(client_ip)
+            GROUP BY mac, server_ip)
+        WHERE kind__ IN ({DNS_OTHER_SQL}) ORDER BY lookups DESC LIMIT 300""", q.params)
+    tls = ch(f"""
+        SELECT mac, device__, vlan__, rip AS server, netsight_dns_server_kind(toIPv6OrDefault(rip)) AS kind__,
+               conns, bytes, first__, last__
+        FROM (
+            SELECT mac, any(device) AS device__, any(vlan) AS vlan__, rip,
+                   uniqExact(local_ip, local_port, rip, rport) AS conns, sum(down + up) AS bytes,
+                   toUnixTimestamp(toDateTime(min(ts))) AS first__, toUnixTimestamp(toDateTime(max(ts_end))) AS last__
+            FROM netsight.conn
+            WHERE {q.where(keys=('device', 'vlan', 'resolver'))} AND rport = 853
+              AND NOT netsight_dns_listed_resolver(toIPv6OrDefault(local_ip))
+            GROUP BY mac, rip)
+        WHERE kind__ != 'resolver' ORDER BY conns DESC LIMIT 300""", q.params)
+    return {"lookups": lookups, "tls": tls, "ignored": ignored}
 
 
 def api_alerts(qs):
@@ -852,6 +925,17 @@ def api_suggest(qs):
         vals = [{"value": n, "label": names.get(n, "")} for n in site_vlans() + ["unlisted " + r["net"] for r in unlisted_networks()]
                 if text.lower() in n.lower() or text.lower() in names.get(n, "").lower()]
         return {"values": vals[:15]}
+    if key == "resolver":  # the kinds, then the busiest servers that aren't yours
+        kinds = {"other": "any server that isn't yours", "public": "internet resolvers",
+                 "unlisted": "private addresses on no listed network", "local": "other devices on your networks",
+                 "resolver": "your own resolvers"}
+        vals = [{"value": k, "label": v} for k, v in kinds.items() if text.lower() in k or text.lower() in v]
+        rows = ch(f"""SELECT value, netsight_dns_server_kind(sip) AS label, n AS n__ FROM (
+                          SELECT server_ip AS sip, {DNS_SERVER} AS value, count() AS n FROM netsight.dns_raw
+                          WHERE ts > now() - INTERVAL 7 DAY AND positionCaseInsensitive({DNS_SERVER}, {{t:String}}) > 0
+                          GROUP BY server_ip)
+                      WHERE label IN ({DNS_OTHER_SQL}) ORDER BY n__ DESC LIMIT 12""", {"t": text})
+        return {"values": vals + [{"value": r["value"], "label": r["label"]} for r in rows]}
     if key == "app":  # straight from the AppID table: conn.app would be a dictionary lookup per row
         rows = ch("""SELECT app AS value, '' AS label, sum(events) AS events__ FROM netsight.appid_raw
                      WHERE ts > now() - INTERVAL 2 DAY AND positionCaseInsensitive(app, {t:String}) > 0
@@ -1099,6 +1183,43 @@ def _refresh_unlisted():
     except Exception as e:  # advice only: never let it take the page down
         log("unlisted networks check failed:", repr(e))
     _unlisted_cache.update(at=time.time(), rows=rows, busy=False)
+
+
+_dns_other_cache = {"at": 0, "summary": {}, "busy": False}
+_dns_other_lock = threading.Lock()
+
+
+def dns_other_summary():
+    """Last day's lookups to DNS servers that aren't yours, by kind, for the banner: from a 10-minute cache
+    refreshed in the background, like unlisted_networks()."""
+    with _dns_other_lock:
+        stale = time.time() - _dns_other_cache["at"] >= 600 and not _dns_other_cache["busy"]
+        if stale:
+            _dns_other_cache["busy"] = True
+        summary = _dns_other_cache["summary"]
+    if stale:
+        threading.Thread(target=_refresh_dns_other, daemon=True).start()
+    return summary
+
+
+def _refresh_dns_other():
+    summary = _dns_other_cache["summary"]
+    try:
+        # One pass: per device and server, then classify the distinct servers; ROLLUP's row (kind '')
+        # is the total, so the device count can't disagree with the per-kind ones.
+        rows = ch(f"""SELECT kind, sum(n) AS lookups__, uniqExact(mac) AS devices__, uniqExact(sip) AS servers__
+                      FROM (SELECT mac, sip, n, netsight_dns_server_kind(sip) AS kind FROM (
+                          SELECT client_mac AS mac, server_ip AS sip, count() AS n FROM netsight.dns_raw
+                          WHERE ts > now() - INTERVAL 1 DAY AND NOT netsight_dns_listed_resolver(client_ip)
+                          GROUP BY mac, sip))
+                      WHERE kind IN ({DNS_OTHER_SQL})
+                      GROUP BY kind WITH ROLLUP""", timeout=10, max_time=8, wait=0)
+        total = next((r for r in rows if r["kind"] == ""), None)
+        summary = {"devices": total["devices"] if total else 0,
+                   "kinds": {r["kind"]: r for r in rows if r["kind"]}}
+    except Exception as e:  # advice only: never let it take the page down
+        log("dns-other check failed:", repr(e))
+    _dns_other_cache.update(at=time.time(), summary=summary, busy=False)
 
 
 def site_networks():
@@ -1640,7 +1761,7 @@ def api_explain(user, body):
 
 ROUTES = {"/api/summary": api_summary, "/api/series": api_series, "/api/sankey": api_sankey,
           "/api/group": api_group, "/api/connections": api_connections,
-          "/api/conversations": api_conversations, "/api/dns": api_dns,
+          "/api/conversations": api_conversations, "/api/dns": api_dns, "/api/dns_servers": api_dns_servers,
           "/api/alerts": api_alerts, "/api/entity": api_entity, "/api/hunt": api_hunt,
           "/api/suggest": api_suggest, "/api/intel": api_intel}
 # Per-user handlers: fn(user, json_body). POSTs change state or spend LLM tokens, so they also get
@@ -1762,7 +1883,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, {"user": user, "site": {"grafana_url": GRAFANA_URL, "llm_presets": LLM_PRESETS,
                                                          "intel": {"provider": INTEL_PROVIDER, "label": INTEL_LABEL},
                                                          "vlan_names": load_vlan_names(),
-                                                         "unlisted": unlisted_networks()}})
+                                                         "unlisted": unlisted_networks(),
+                                                         "dns_other": dns_other_summary()}})
         # Static files; anything unknown falls back to the app shell (client-side routing).
         # vendor/ holds third-party files whose names carry their version (a new version is a new URL, so
         # the day-long cache can't serve a stale file against a new SRI hash); X.gz serves X gzipped.

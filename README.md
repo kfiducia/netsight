@@ -185,6 +185,25 @@ network fits in the pod's memory.
   back (336 in the base Deployment), as far as the blocker still has them (Pi-hole's API serves its
   in-memory history, 24 hours by default).
 
+**DNS servers that aren't yours.** A device that asks some other DNS server than the one you gave it is
+skipping your blocking and your logs: a hard-coded 8.8.8.8, a VPN or browser setting, a phone still
+using the DNS server of the network it was on before, or malware talking to its own resolver. Netsight
+flags these from the server address each lookup went to (Zeek records it; the blockers' own logs don't,
+so with only Pi-hole/AdGuard sources there is nothing to flag) and from flow records to port 853
+(DNS-over-TLS, whose names stay hidden). A banner says how many devices did it in the last day, and
+the DNS tab lists them with every name they asked; the `DNS server` filter (an address, or `other`,
+`public`, `unlisted`, `local`) works there and, as DNS and DNS-over-TLS to that server, on connections.
+If your router redirects all DNS to itself, those lookups are still answered by your resolver, but the
+device's choice of server is what's recorded, so they still show up.
+
+Which servers are yours is `dns.resolvers` and `dns.resolver_iids` in `site.toml` (each network's router
+always is). Leave both out and any address on your networks counts as yours. Set them and a lookup to any
+other device on your networks is flagged too, which is how a device quietly answering DNS for others
+shows up. Routers usually answer on IPv6 as well: list their interface IDs (the last 64 bits of their
+IPv6 addresses) in `resolver_iids` rather than the addresses, so a new prefix from your ISP doesn't make
+every IPv6 lookup look foreign. DNS-over-HTTPS can't be told apart from other HTTPS by its flows and
+isn't covered.
+
 Set `tz` on dnsmasq/Pi-hole sources to the zone the log is written in: syslog timestamps have no zone,
 and a wrong one future-dates rows, which moves the resume cursor ahead of real time. Pi-hole without
 `log-queries=extra` can't separate two clients asking for the same name in the same instant (dnsmasq logs

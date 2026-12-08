@@ -172,6 +172,8 @@ tr.detail th { position: static; background: var(--sunk); }
 .warn { color: var(--new); border: 1px solid var(--new); border-radius: 6px; padding: 6px 9px; font-size: 12.5px; margin: 0; }
 .unlisted { margin: 8px 16px 0; }
 .unlisted code { color: inherit; }
+.dnsother { color: var(--bad); border-color: var(--bad); }
+.dnsother a { color: inherit; font-weight: 600; }
 .presets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
 .settings { display: grid; gap: 10px; margin: 12px 0; }
 .settings label { display: grid; gap: 3px; font-size: 12px; color: var(--muted); }

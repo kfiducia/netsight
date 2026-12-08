@@ -101,6 +101,11 @@ BLOCKED = [("living-room-tv", "device-metrics-us.amazon.com"), ("living-room-tv"
            ("smart-plug-3", "log.tuyaus.com")]
 # Only in the last 24 hours, so the `new` hunt has something to find.
 NEW_TODAY = {("smart-plug-3", "bad")}
+# DNS past the router (the DNS tab's "servers that aren't yours"): (device, server, name, port).
+# Port 53 is plain DNS (Zeek sees the name); 853 is DNS-over-TLS (flows only).
+OTHER_DNS = [("robot-vacuum", "8.8.8.8", "api.vacuum-cloud.example", 53),        # hard-coded public resolver
+             ("guest-phone", "172.31.200.1", "push.phone-vendor.example", 53),   # its previous network's DNS
+             ("pixel-8", "1.1.1.1", "", 853)]                                    # private DNS (DoT)
 
 # The Investigator's traffic labels in the screenshots (normally added in its Labels dialog).
 LABELS = [{"id": f"demo{i}", "label": label, "match": match, "by": "demo", "updated": 0}
@@ -198,6 +203,22 @@ def main():
                             "server_ip": v6(ROUTER[ip.rsplit(".", 1)[0]]), "proto": "udp", "query": name,
                             "qtype": "A", "rcode": "NOERROR", "answers": ["0.0.0.0"], "rejected": False,
                             "rtt": 0.001, "sensor": "demo"})
+        for dev, server, name, port in OTHER_DNS:
+            if rng.random() < 0.25:
+                mac, ip = DEVICES[dev]
+                a, lport = t + rng.randrange(STEP - 60), rng.randrange(49152, 65535)
+                if port == 53:
+                    uid += 1
+                    dns.append({"ts": fmt(a), "uid": f"C{uid:09d}", "trans_id": uid % 65536, "client_ip": v6(ip),
+                                "client_mac": mac, "client_host": dev, "server_ip": v6(server), "proto": "udp",
+                                "query": name, "qtype": "A", "rcode": "NOERROR", "answers": ["203.0.113.80"],
+                                "rejected": False, "rtt": 0.001, "sensor": "demo"})
+                proto, size = ("udp", 90) if port == 53 else ("tcp", 4200)
+                base = {"ts": fmt(a), "ts_end": fmt(a + 2), "proto": proto, "sampler": "::"}
+                flows.append({**base, "src_ip": v6(ip), "dst_ip": v6(server), "src_port": lport, "dst_port": port,
+                              "bytes": size, "packets": 2, "in_if": 2, "out_if": 1})
+                flows.append({**base, "src_ip": v6(server), "dst_ip": v6(ip), "src_port": port, "dst_port": lport,
+                              "bytes": size * 2, "packets": 2, "in_if": 1, "out_if": 2})
 
     post("INSERT INTO netsight.dns_raw (ts, uid, trans_id, client_ip, client_mac, client_host, server_ip, proto, "
          "query, qtype, rcode, answers, rejected, rtt, sensor) FORMAT JSONEachRow", dns)
