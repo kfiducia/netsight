@@ -228,7 +228,10 @@ device_panels = [
 VLAN_VAR = {
     "type": "query", "name": "vlan", "label": "VLAN", "datasource": DS, "refresh": 1, "multi": True,
     "includeAll": True, "current": {"text": "All", "value": "$__all"},
-    "query": "SELECT DISTINCT vlan_name FROM netsight.vlan_subnets WHERE NOT endsWith(prefix, '/32') ORDER BY 1",
+    # site.toml's networks, plus any private network it doesn't list (schema.sql netsight_unlisted) seen lately.
+    "query": "SELECT name FROM (SELECT vlan_name AS name FROM netsight.vlan_subnets WHERE NOT endsWith(prefix, '/32') "
+             "UNION DISTINCT SELECT vlan AS name FROM netsight.flows_1h WHERE hour > now() - INTERVAL 7 DAY "
+             "AND startsWith(vlan, 'unlisted ')) ORDER BY 1",
 }
 V = "(${vlan:singlequote})"
 DOH_IPS = "('1.1.1.1','1.0.0.1','8.8.8.8','8.8.4.4','9.9.9.9','149.112.112.112','94.140.14.14','208.67.222.222')"

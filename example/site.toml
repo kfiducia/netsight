@@ -5,8 +5,11 @@
 # workers and the Investigator) next to it. Commit all three; the overlay ships them as ConfigMaps.
 
 # One entry per local network. `ipv4` decides which traffic is "local" vs "internet" and which VLAN a
-# device is on. Optional `ipv6_prefix_id`: the 2-hex-digit subnet ID your router puts after a delegated
-# /56 (pfSense "IPv6 Prefix ID"); Netsight learns the /56 itself, so prefix changes from the ISP are fine.
+# device is on. Private addresses (10/8, 172.16/12, 192.168/16, 100.64/10, IPv6 ULA) that no entry covers
+# still count as local, as "unlisted <subnet>", and the Investigator shows a banner asking you to add them:
+# add each network here when you create it, since records keep the name they were stored with.
+# Optional `ipv6_prefix_id`: the 2-hex-digit subnet ID your router puts after a delegated /56
+# (pfSense "IPv6 Prefix ID"); Netsight learns the /56 itself, so prefix changes from the ISP are fine.
 # Optional `router`: the router's address on this network (default: the first host, e.g. .1).
 # A single-address entry (a /32, e.g. a DNS blocker's VIP) is classified but hidden from the dashboards'
 # VLAN picker.

@@ -193,7 +193,7 @@ one reply); everything else, including a device's paired A/AAAA lookups, is matc
 A new log format is one parser class in `dns_parsers.py` (`feed(line)` returns rows) plus an entry in
 `PARSERS`. **Flows** come from goflow2 (NetFlow v5/v9 and IPFIX from any router; the base doesn't
 enable goflow2's sFlow listener); note that
-`flows_mv_v3` drops records with both interface indexes 0, which is pfSense pflow's NAT duplicate.
+`flows_mv_v4` drops records with both interface indexes 0, which is pfSense pflow's NAT duplicate.
 
 **Threat intel** is `[intel]` in `site.toml`, and is off unless you set it:
 - `provider = "lists"` downloads the plain-text lists you name (`[[intel.lists]]`: FireHOL netsets,

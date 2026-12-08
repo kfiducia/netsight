@@ -84,6 +84,24 @@ SOURCE(CLICKHOUSE(QUERY '
 LAYOUT(IP_TRIE)
 LIFETIME(300);
 
+-- Private addresses that no site.toml network covers: still the home network (the router only sees them
+-- because they're on one of its interfaces), so they count as local under 'unlisted <subnet>' instead of
+-- vanishing as 'external' (a new VLAN missing from site.toml lost 1.5 days of its traffic that way,
+-- 2026-12). IPv4 by /24 (CGNAT 100.64/10, e.g. a tailnet, as one), IPv6 ULA by /64. Loopback,
+-- link-local and multicast stay unclassified: that's the router talking to itself or its link.
+CREATE OR REPLACE FUNCTION netsight_unlisted AS (ip) -> multiIf(
+    isIPAddressInRange(toString(ip), '::ffff:10.0.0.0/104') OR isIPAddressInRange(toString(ip), '::ffff:172.16.0.0/108')
+        OR isIPAddressInRange(toString(ip), '::ffff:192.168.0.0/112'),
+        concat('unlisted ', replaceOne(toString(IPv6CIDRToRange(ip, 120).1), '::ffff:', ''), '/24'),
+    isIPAddressInRange(toString(ip), '::ffff:100.64.0.0/106'), 'unlisted 100.64.0.0/10',
+    isIPAddressInRange(toString(ip), 'fc00::/7'), concat('unlisted ', toString(IPv6CIDRToRange(ip, 64).1), '/64'),
+    '');
+-- The network an address is on: its site.toml network, else its unlisted subnet, else '' (not ours).
+CREATE OR REPLACE FUNCTION netsight_vlan_of AS (ip) -> multiIf(
+    dictGetOrDefault('netsight.vlan_dict', 'vlan_name', tuple(ip), '') != '',
+        dictGetOrDefault('netsight.vlan_dict', 'vlan_name', tuple(ip), ''),
+    netsight_unlisted(ip));
+
 -- ── DNS ───────────────────────────────────────────────────────────────────────────────────
 
 -- One row per DNS transaction seen by Zeek on pfSense. client_mac/client_host are stamped by the
@@ -97,7 +115,7 @@ CREATE TABLE IF NOT EXISTS netsight.dns_raw
     client_ip   IPv6,
     client_mac  LowCardinality(String),
     client_host LowCardinality(String),
-    vlan        LowCardinality(String) DEFAULT dictGetOrDefault('netsight.vlan_dict', 'vlan_name', tuple(client_ip), ''),
+    vlan        LowCardinality(String) DEFAULT netsight_vlan_of(client_ip),
     server_ip   IPv6,
     proto       LowCardinality(String),
     query       String CODEC(ZSTD(3)),
@@ -113,6 +131,9 @@ PARTITION BY toDate(ts)
 ORDER BY (client_mac, ts, uid, trans_id, qtype)
 TTL toDateTime(ts) + INTERVAL 45 DAY DELETE
 SETTINGS ttl_only_drop_parts = 1;
+
+-- Existing installs: unlisted private networks too (netsight_vlan_of). Changes only the default, no rewrite.
+ALTER TABLE netsight.dns_raw MODIFY COLUMN vlan LowCardinality(String) DEFAULT netsight_vlan_of(client_ip);
 
 -- MAC -> hostname, learned from rows where the forwarder knew the name (typically the IPv4 lease).
 -- Lets an IPv6 privacy-address lookup from the same MAC carry the device's name too.
@@ -323,17 +344,18 @@ SOURCE(CLICKHOUSE(QUERY '
 LAYOUT(COMPLEX_KEY_HASHED())
 LIFETIME(MIN 30 MAX 60);
 
+-- v4 = v3 + unlisted private networks count as local (netsight_vlan_of).
 -- v3 = v2 (remote_name) + drop pflow's interface-0 records. pfSense exports each internet connection
 -- twice: from the LAN/VLAN-side state (in_if/out_if = that interface) and from the WAN-side NAT state
 -- (in_if = out_if = 0, but with the same pre-NAT internal addresses and identical byte counts). Keeping
 -- both doubled every device's internet totals (verified 2026-11-11: 16,747 of 23,663 connections in
 -- an hour appeared in both, 665 MiB each side). Create the new view before dropping the old ones: a
 -- batch landing in between is counted twice rather than lost.
-CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.flows_mv_v3 TO netsight.flows_raw AS
+CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.flows_mv_v4 TO netsight.flows_raw AS
 SELECT
     ts, ts_end, src_ip, dst_ip, src_port, dst_port, proto, bytes, packets, in_if, out_if, sampler,
-    dictGetOrDefault('netsight.vlan_dict', 'vlan_name', tuple(src_ip), '') AS src_vlan,
-    dictGetOrDefault('netsight.vlan_dict', 'vlan_name', tuple(dst_ip), '') AS dst_vlan,
+    netsight_vlan_of(src_ip) AS src_vlan,
+    netsight_vlan_of(dst_ip) AS dst_vlan,
     -- Local side with no DNS-learned MAC (e.g. a NAS that never queries): identify it by IP as
     -- 'ip:<addr>' so it still gets its own device row instead of pooling into ''.
     if(src_vlan = '', '', if(dictGetOrDefault('netsight.ip_device', 'mac', tuple(src_ip), '') = '',
@@ -361,6 +383,7 @@ WHERE NOT (in_if = 0 AND out_if = 0);
 
 DROP VIEW IF EXISTS netsight.flows_mv;
 DROP VIEW IF EXISTS netsight.flows_mv_v2;
+DROP VIEW IF EXISTS netsight.flows_mv_v3;
 
 -- Hourly per-device rollup (kept ~13 months). Each flow is counted once for each local side.
 CREATE TABLE IF NOT EXISTS netsight.flows_1h
