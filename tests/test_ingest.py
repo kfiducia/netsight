@@ -402,5 +402,72 @@ class TestConfig(unittest.TestCase):
                 ingest.load_config({"NETSIGHT_INGEST": json.dumps(bad)})
 
 
+class TestSnortAppId(unittest.TestCase):
+    def test_appid_line(self):
+        rows = feed_all(dp.PARSERS["snort_appid"]("snort_appid"), [
+            '{"ts": 1796694315.290424, "src": "10.99.10.14", "dst": "104.18.10.47", "sport": 51888, "dport": 443, '
+            '"proto": 6, "app": "HTTPS", "events": 12}',
+            '{"ts": 1796694316, "src": "2606:4700::1", "dst": "10.99.10.14", "sport": 53, "dport": 5000, "proto": "udp", "app": "DNS"}',
+            '{"ts": 1796694317, "src": "10.99.10.14", "dst": "1.1.1.1", "app": ""}',
+        ])
+        self.assertEqual(rows, [
+            {"ts": "2026-12-08 01:45:15.290", "src_ip": "::ffff:10.99.10.14", "dst_ip": "::ffff:104.18.10.47",
+             "src_port": 51888, "dst_port": 443, "proto": "TCP", "app": "HTTPS", "events": 12, "sensor": "snort_appid"},
+            {"ts": "2026-12-08 01:45:16.000", "src_ip": "2606:4700::1", "dst_ip": "::ffff:10.99.10.14",
+             "src_port": 53, "dst_port": 5000, "proto": "UDP", "app": "DNS", "events": 1, "sensor": "snort_appid"},
+        ])
+
+    def test_appstats_u2openappid_and_json(self):
+        rows = feed_all(dp.PARSERS["snort_appstats"]("snort_appstats"), [
+            'statTime="1796694300",appName="HTTPS",txBytes="732803",rxBytes="1447511"',
+            'statTime="1796694300",appName="Google APIs",txBytes="2738",rxBytes="7098"\n',
+            '{"ts": 1796694600, "app": "DNS", "tx": 10, "rx": 20}',
+            'garbage',
+        ])
+        self.assertEqual([(r["ts"], r["app"], r["tx_bytes"], r["rx_bytes"]) for r in rows], [
+            ("2026-12-08 01:45:00", "HTTPS", 732803, 1447511), ("2026-12-08 01:45:00", "Google APIs", 2738, 7098),
+            ("2026-12-08 01:50:00", "DNS", 10, 20)])
+
+    def test_config_and_cursor_tables(self):
+        cfg = ingest.load_config({"NETSIGHT_INGEST": json.dumps([
+            {"name": "snort_appid", "source": "loki", "parser": "snort_appid"},
+            {"name": "snort_appstats", "source": "loki", "parser": "snort_appstats"}])})
+        for c in cfg:
+            table = dp.PARSERS[c["parser"]].table
+            self.assertIn(table, ingest.TABLES)
+            self.assertIn(table, ingest.CURSORS)
+        with self.assertRaises(ValueError):  # a snapshot would re-count every interval
+            ingest.validate([{"name": "x", "source": "snapshot", "parser": "snort_appstats", "path": "/x"}])
+
+
+class TestSnortAppIdFile(Captured):
+    def test_restart_keeps_the_rest_of_a_partly_stored_period(self):
+        lines = ['statTime="1796694300",appName="HTTPS",txBytes="1",rxBytes="2"\n',
+                 'statTime="1796694300",appName="DNS",txBytes="3",rxBytes="4"\n',
+                 'statTime="1796694000",appName="SSH",txBytes="5",rxBytes="6"\n']
+        self.cursor_ms = 1796694300 * 1000  # the newest stored period: maybe only partly stored
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "stats.log")
+            with open(path, "w") as fh:
+                fh.writelines(lines)
+            src = ingest.FileSource({"name": "snort_appstats", "source": "file", "parser": "snort_appstats", "path": path})
+            src.step()
+            src.close()
+        rows = [r for _, rs in self.inserts for r in rs]
+        self.assertEqual(sorted(r["app"] for r in rows), ["DNS", "HTTPS"])  # the older period was stored
+        self.assertTrue(all(t == "netsight.appid_stats" for t, _ in self.inserts))
+
+    def test_bad_values_are_skipped_not_sent(self):
+        p = dp.PARSERS["snort_appid"]("snort_appid")
+        good = {"ts": 1796694315, "src": "10.0.0.1", "dst": "fd00::1", "sport": 1, "dport": 2, "proto": 58, "app": "X"}
+        self.assertEqual(p.feed(json.dumps(good))[0]["proto"], "IPv6-ICMP")
+        self.assertEqual(p.feed("  \n"), [])
+        for bad in ({"sport": 70000}, {"events": -1}, {"src": "10.0.0.999"}, {"ts": 9e12}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                p.feed(json.dumps(dict(good, **bad)))
+        with self.assertRaises(ValueError):
+            dp.PARSERS["snort_appstats"]("s").feed('statTime="1796694300",appName="X",txBytes="-5",rxBytes="0"')
+
+
 if __name__ == "__main__":
     unittest.main()

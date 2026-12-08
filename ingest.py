@@ -10,7 +10,7 @@ Each entry is a source feeding a parser (dns_parsers.py):
      "password_env": "ADGUARD_PASSWORD"}
     {"name": "pihole", "source": "pihole_api", "url": "http://pi.hole", "password_env": "PIHOLE_PASSWORD"}
 
-  name       stored as dns_raw.sensor; also the default Loki logtype
+  name       stored as dns_raw.sensor (and the AppID tables' sensor); also the default Loki logtype
   source     loki         read [cursor, now - LAG) from Loki with `selector` (default {logtype="<name>"})
              file         tail a log file (follows rotation); path "-" reads stdin (for trying it out locally)
              snapshot     re-read a whole file every `interval` seconds (default 300), e.g. a DHCP leases file
@@ -59,7 +59,15 @@ LAG_S = float(os.environ.get("LAG_SECONDS", "45"))
 PAGE = int(os.environ.get("PAGE_LIMIT", "5000"))
 IDLE_S = float(os.environ.get("IDLE_SECONDS", "15"))
 MAX_WINDOW_S = float(os.environ.get("MAX_WINDOW_SECONDS", "3600"))
-TABLES = {"dns": "netsight.dns_raw", "hostmap": "netsight.hostmap_raw"}
+TABLES = {"dns": "netsight.dns_raw", "hostmap": "netsight.hostmap_raw", "appid": "netsight.appid_raw",
+          "appstats": "netsight.appid_stats"}
+# Resume cursor per table: epoch ms of the newest row this source stored.
+CURSORS = {
+    "dns": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.dns_raw WHERE sensor = {s:String}",
+    "hostmap": "SELECT toUnixTimestamp(max(ts)) * 1000 FROM netsight.hostmap_raw",
+    "appid": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.appid_raw WHERE sensor = {s:String}",
+    "appstats": "SELECT toUnixTimestamp(max(ts)) * 1000 FROM netsight.appid_stats WHERE sensor = {s:String}",
+}
 
 
 def log(*a):
@@ -147,12 +155,8 @@ class Source:
 
     def cursor(self):
         """Epoch seconds already stored for this source (None = ClickHouse not reachable yet)."""
-        if self.parser.table == "hostmap":
-            q = "SELECT toUnixTimestamp(max(ts)) * 1000 FROM netsight.hostmap_raw"
-        else:
-            q = "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.dns_raw WHERE sensor = {s:String}"
         try:
-            ms = int(ch_query(q, {"s": self.name}) or 0)
+            ms = int(ch_query(CURSORS[self.parser.table], {"s": self.name}) or 0)
         except Exception as e:
             log(f"{self.name}: cursor query failed ({e}); waiting for ClickHouse")
             return None
@@ -255,7 +259,7 @@ class FileSource(Source):
 
     def step(self):
         if self.since is None:
-            self.since = self.cursor() if self.parser.table == "dns" else 0.0
+            self.since = self.cursor() if self.parser.table != "hostmap" else 0.0
             if self.since is None:
                 return False
             self.since = round(self.since * 1000) / 1000  # whole ms, as stored
@@ -302,12 +306,16 @@ class FileSource(Source):
         return rows
 
     def _new(self, rows):
-        """Drop rows already stored. Strictly after the cursor: a re-inserted row would collapse in
-        dns_raw but be counted twice by the dns_1d rollup."""
-        if self.parser.table != "dns":
+        """Drop rows already stored. DNS: strictly after the cursor, since a re-inserted row would collapse in
+        dns_raw but be counted twice by the dns_1d rollup. AppID: from the cursor on, since rows sharing the
+        newest timestamp (a whole stats period) may be only partly stored; re-inserts there collapse."""
+        if self.parser.table == "hostmap":
             return rows
         cut = ms_cut(round(self.since * 1000))  # exact: ts_str() truncates, and a float can land 1 ms low
-        return [r for r in rows if r["ts"] > cut]
+        if self.parser.table == "dns":
+            return [r for r in rows if r["ts"] > cut]
+        cut = cut[:19]  # appid_stats ts is whole seconds
+        return [r for r in rows if r["ts"] >= cut]
 
 
 class SnapshotSource(Source):

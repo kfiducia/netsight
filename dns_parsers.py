@@ -1,7 +1,8 @@
-"""Parsers: turn one source's lines into Netsight rows (dns_raw or hostmap_raw).
+"""Parsers: turn one source's lines into Netsight rows (dns_raw, hostmap_raw, or the Snort AppID tables).
 
 Each parser is a class with:
-    table      "dns" (-> netsight.dns_raw) or "hostmap" (-> netsight.hostmap_raw)
+    table      "dns" (-> netsight.dns_raw), "hostmap" (-> netsight.hostmap_raw), "appid" (-> netsight.appid_raw)
+               or "appstats" (-> netsight.appid_stats)
     feed(line) -> list of rows (may be empty: stateful parsers wait for the reply); the HTTP API parsers
                   (adguard_api, pihole_api) take one decoded JSON item (a dict) instead of a line
     flush()    -> rows still pending (called when a source goes quiet, and before exit)
@@ -437,6 +438,79 @@ class DnsmasqLeases(Parser):
                  "host": "" if parts[3] == "*" else parts[3]}]
 
 
+# ── Snort OpenAppID ───────────────────────────────────────────────────────────────────────────
+# Lines a converter on the router writes from Snort 2's binary logs (see the README's "Snort OpenAppID").
+
+# The names goflow2 writes into flows_raw.proto, so a join on the 5-tuple can include the protocol.
+IP_PROTOS = {1: "ICMP", 2: "IGMP", 6: "TCP", 17: "UDP", 58: "IPv6-ICMP"}
+_PROTO_NAMES = {"ICMPV6": "IPv6-ICMP", "IPV6-ICMP": "IPv6-ICMP"}
+_KV = re.compile(r'(\w+)="([^"]*)"')
+
+
+def _proto(p):
+    """Protocol number or name -> the name flows_raw uses (TCP, UDP...)."""
+    s = str(p if p is not None else "").strip()
+    return IP_PROTOS.get(int(s), s) if s.isdigit() else _PROTO_NAMES.get(s.upper(), s.upper())
+
+
+def _u(v, top):
+    """An unsigned value that ClickHouse will take: one out-of-range number would make it refuse the
+    whole batch, and the source would then retry that batch forever."""
+    n = int(v or 0)
+    if not 0 <= n <= top:
+        raise ValueError(f"{n} out of range")
+    return n
+
+
+def _ip(v):
+    return as_v6(str(ipaddress.ip_address(str(v).strip())))
+
+
+class SnortAppId(Parser):
+    """Per-connection app names: JSON lines {"ts", "src", "dst", "sport", "dport", "proto", "app",
+    "events"?}, one per connection 5-tuple, app and minute (events = the alerting packets it covers)."""
+    table = "appid"
+
+    def feed(self, line):
+        if not line.strip():
+            return []
+        d = json.loads(line)
+        app = str(d.get("app") or "").strip()
+        if not app or not d.get("src") or not d.get("dst"):
+            return []
+        ts = float(d["ts"])
+        if not 0 < ts < 4e9:
+            raise ValueError(f"ts {ts} out of range")
+        return [{"ts": ts_str(ts), "src_ip": _ip(d["src"]), "dst_ip": _ip(d["dst"]),
+                 "src_port": _u(d.get("sport"), 65535), "dst_port": _u(d.get("dport"), 65535),
+                 "proto": _proto(d.get("proto")), "app": app[:100], "events": _u(d.get("events") or 1, 2**32 - 1),
+                 "sensor": self.sensor}]
+
+
+class SnortAppStats(Parser):
+    """OpenAppID per-app totals per stats period (several records per app and period: they add up):
+    u2openappid's output as-is
+    (statTime="1796694300",appName="HTTPS",txBytes="732803",rxBytes="1447511"), or the same as JSON
+    {"ts", "app", "tx", "rx"}."""
+    table = "appstats"
+
+    def feed(self, line):
+        line = line.strip()
+        if line.startswith("{"):
+            d = json.loads(line)
+            ts, app, tx, rx = d.get("ts"), d.get("app"), d.get("tx"), d.get("rx")
+        else:
+            d = dict(_KV.findall(line))
+            ts, app, tx, rx = d.get("statTime"), d.get("appName"), d.get("txBytes"), d.get("rxBytes")
+        if not ts or not app:
+            return []
+        ts = float(ts)
+        if not 0 < ts < 4e9:
+            raise ValueError(f"ts {ts} out of range")
+        return [{"ts": ts_str(ts)[:19], "app": str(app)[:100], "tx_bytes": _u(tx, 2**64 - 1),
+                 "rx_bytes": _u(rx, 2**64 - 1), "rec": synth_uid(self.sensor, line), "sensor": self.sensor}]
+
+
 PARSERS = {
     "zeek_dns": ZeekDNS,
     "net_hostmap": NetHostmap,
@@ -446,4 +520,6 @@ PARSERS = {
     "dnsmasq": Dnsmasq,
     "pihole": Dnsmasq,
     "dnsmasq_leases": DnsmasqLeases,
+    "snort_appid": SnortAppId,
+    "snort_appstats": SnortAppStats,
 }
