@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import tempfile
+import time
 import unittest
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -28,6 +29,8 @@ CH_DOWN = []
 def fake_ch(sql, params=None, **kw):
     if CH_DOWN:
         raise server.BadRequest("query failed")
+    if "flows_1h" in sql:
+        return [{"net": "192.168.99.0/24", "flows": 3}]
     return [dict(r) for r in (STORED if "device_1d" in sql else NETS)]
 
 
@@ -101,16 +104,24 @@ class TestVlanNames(unittest.TestCase):
         save("GUESTWIFI", "Guest Wi-Fi")
         vals = server.api_suggest({"key": ["vlan"], "q": ["wi-fi"]})["values"]
         self.assertEqual(vals, [{"value": "GUESTWIFI", "label": "Guest Wi-Fi"}])
+        server._unlisted_cache.update(at=time.time(), rows=[])
         self.assertEqual(len(server.api_suggest({"key": ["vlan"], "q": [""]})["values"]), 2)
 
     def test_unlisted_networks_cached_and_never_raises(self):
-        server._unlisted_cache.update(at=0, rows=[])
+        server._unlisted_cache.update(at=0, rows=[], busy=False)
         CH_DOWN.append(1)
-        self.assertEqual(server.unlisted_networks(), [])
+        self.assertEqual(server.unlisted_networks(block=True), [])
         CH_DOWN.clear()
-        self.assertEqual(server.unlisted_networks(), [])  # cached for 10 minutes
+        self.assertEqual(server.unlisted_networks(block=True), [])  # cached for 10 minutes
         server._unlisted_cache.update(at=0)
-        self.assertEqual(len(server.unlisted_networks()), len(NETS))
+        self.assertEqual(server.unlisted_networks(), [])  # stale: answers from the cache, refreshes behind
+        for _ in range(100):
+            if not server._unlisted_cache["busy"]:
+                break
+            time.sleep(0.01)
+        self.assertEqual(server.unlisted_networks(), [{"net": "192.168.99.0/24", "flows": 3}])
+        sugg = server.api_suggest({"key": ["vlan"], "q": ["99"]})["values"]
+        self.assertEqual(sugg, [{"value": "unlisted 192.168.99.0/24", "label": ""}])
 
     def test_fact_sheet_uses_display_name(self):
         save("GUESTWIFI", "Guest Wi-Fi")

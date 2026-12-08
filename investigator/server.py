@@ -785,7 +785,7 @@ def api_suggest(qs):
         return {"values": [{"value": n, "label": ""} for n in names[:15]]}
     if key == "vlan":  # display names (and the stored names behind them) from the site's networks
         names = load_vlan_names()
-        vals = [{"value": n, "label": names.get(n, "")} for n in site_vlans()
+        vals = [{"value": n, "label": names.get(n, "")} for n in site_vlans() + ["unlisted " + r["net"] for r in unlisted_networks()]
                 if text.lower() in n.lower() or text.lower() in names.get(n, "").lower()]
         return {"values": vals[:15]}
     col = FILTERS[key][0]
@@ -997,23 +997,36 @@ def vlan_display(val):
     return load_vlan_names().get(val, val) if val else val
 
 
-_unlisted_cache = {"at": 0, "rows": []}
+_unlisted_cache = {"at": 0, "rows": [], "busy": False}
+_unlisted_lock = threading.Lock()
 
 
-def unlisted_networks():
+def unlisted_networks(block=False):
     """Private subnets with traffic in the last day that no site.toml network covers (schema.sql
-    netsight_unlisted), so the UI can say which to add. Cached; [] if ClickHouse can't say."""
-    if time.time() - _unlisted_cache["at"] < 600:
-        return _unlisted_cache["rows"]
+    netsight_unlisted), so the UI can say which to add. Answers from a 10-minute cache and refreshes it
+    in the background, so a page load never waits on ClickHouse for it (block=True: refresh now)."""
+    with _unlisted_lock:
+        stale = time.time() - _unlisted_cache["at"] >= 600 and not _unlisted_cache["busy"]
+        if stale:
+            _unlisted_cache["busy"] = True
+        rows = _unlisted_cache["rows"]
+    if stale:
+        if block:
+            _refresh_unlisted()
+        else:
+            threading.Thread(target=_refresh_unlisted, daemon=True).start()
+    return _unlisted_cache["rows"] if block else rows
+
+
+def _refresh_unlisted():
+    rows = _unlisted_cache["rows"]
     try:
         rows = ch("""SELECT substring(vlan, 10) AS net, sum(flows) AS flows__ FROM netsight.flows_1h
                      WHERE hour >= now() - INTERVAL 1 DAY AND startsWith(vlan, 'unlisted ')
                      GROUP BY net ORDER BY flows__ DESC LIMIT 20""", timeout=10, max_time=5, wait=0)
     except Exception as e:  # advice only: never let it take the page down
         log("unlisted networks check failed:", repr(e))
-        rows = _unlisted_cache["rows"]
-    _unlisted_cache.update(at=time.time(), rows=rows)
-    return rows
+    _unlisted_cache.update(at=time.time(), rows=rows, busy=False)
 
 
 def site_networks():
