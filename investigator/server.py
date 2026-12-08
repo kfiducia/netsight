@@ -23,6 +23,7 @@ Network names: display names for the VLANs ("GUESTWIFI" -> "Guest Wi-Fi") saved 
 stored name (site.toml `networks[].name`, written into every record at ingest) stays the key everywhere;
 the UI shows the display name in its place, so a rename covers all history and changes no data.
 """
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -1677,6 +1678,10 @@ class Handler(BaseHTTPRequestHandler):
                 body = fh.read()
         if rel.startswith("vendor/"):
             extra["Cache-Control"] = "max-age=86400"
+        # By name: a ConfigMap mount makes the realpath a ..data/ symlink target, not STATIC_DIR/index.html.
+        if os.path.basename(path) == "index.html" and not rel.startswith("vendor/"):
+            body = versioned_shell(body)
+            extra["Cache-Control"] = "no-cache"  # revalidate, so a deploy's new asset URLs arrive at once
         ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
         if path.endswith(".js"):
             ctype = "text/javascript; charset=utf-8"
@@ -1685,6 +1690,23 @@ class Handler(BaseHTTPRequestHandler):
         elif path.endswith(".css"):
             ctype = "text/css; charset=utf-8"
         return self.send(200, body, ctype, extra)
+
+
+_ASSET_REF = re.compile(rb'(?P<attr>(?:src|href)=")(?P<name>[A-Za-z0-9_-]+\.(?:js|css))"')
+
+
+def versioned_shell(html):
+    """index.html with ?v=<content hash> on its own scripts and stylesheets. They're cached for a few
+    minutes, so without this a browser that fetched the new page right after a deploy kept running the
+    old app.js against it (a new button that did nothing until the cache expired)."""
+    def ver(m):
+        try:
+            with open(os.path.join(STATIC_DIR, m.group("name").decode()), "rb") as fh:
+                h = hashlib.sha256(fh.read()).hexdigest()[:12]
+        except OSError:
+            return m.group(0)
+        return m.group("attr") + m.group("name") + b"?v=" + h.encode() + b'"'
+    return _ASSET_REF.sub(ver, html)
 
 
 def main():
