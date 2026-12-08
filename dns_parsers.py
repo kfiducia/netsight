@@ -462,6 +462,18 @@ def _u(v, top):
     return n
 
 
+def _record_time(d):
+    """The record's own time: `t` (epoch s), else a numeric `ts`. A forwarder that takes a numeric `ts`
+    as the Loki line's time (Cyros does) would file a 5-minute-old period behind a Loki source's cursor,
+    so the converter writes `t` and the forwarder stamps the ship time (and adds its own string `ts`)."""
+    v = d.get("t")
+    if v is None and not isinstance(d.get("ts"), str):
+        v = d.get("ts")
+    if v is None:
+        raise ValueError("no record time (t)")
+    return float(v)
+
+
 def _ip(v):
     return as_v6(str(ipaddress.ip_address(str(v).strip())))
 
@@ -478,7 +490,7 @@ class SnortAppId(Parser):
         app = str(d.get("app") or "").strip()
         if not app or not d.get("src") or not d.get("dst"):
             return []
-        ts = float(d["ts"])
+        ts = _record_time(d)
         if not 0 < ts < 4e9:
             raise ValueError(f"ts {ts} out of range")
         return [{"ts": ts_str(ts), "src_ip": _ip(d["src"]), "dst_ip": _ip(d["dst"]),
@@ -498,7 +510,7 @@ class SnortAppStats(Parser):
         line = line.strip()
         if line.startswith("{"):
             d = json.loads(line)
-            ts, app, tx, rx = d.get("ts"), d.get("app"), d.get("tx"), d.get("rx")
+            ts, app, tx, rx = _record_time(d), d.get("app"), d.get("tx"), d.get("rx")
         else:
             d = dict(_KV.findall(line))
             ts, app, tx, rx = d.get("statTime"), d.get("appName"), d.get("txBytes"), d.get("rxBytes")

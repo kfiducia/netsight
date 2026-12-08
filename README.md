@@ -200,16 +200,18 @@ where Snort 2 runs on the router with the AppID preprocessor. Snort writes binar
 converter on the router turns them into lines for your log forwarder; two `[[ingest]]` sources read them:
 - `parser = "snort_appid"` → `netsight.appid_raw`: one JSON line per connection 5-tuple, app and minute,
   from the AppID alert log (`u2spewfoo appid.alerts` prints one event per alerting packet; collapse them):
-  `{"ts": 1796694315.29, "src": "10.99.10.14", "dst": "104.18.10.47", "sport": 51888, "dport": 443,
-  "proto": 6, "app": "HTTPS", "events": 12}` (`ts` = the first packet, `events` = packets covered).
+  `{"t": 1796694315.29, "src": "10.99.10.14", "dst": "104.18.10.47", "sport": 51888, "dport": 443,
+  "proto": 6, "app": "HTTPS", "events": 12}` (`t` = the first packet, `events` = packets covered).
 - `parser = "snort_appstats"` → `netsight.appid_stats`: `u2openappid app-stats.log.*` output as-is
-  (`statTime="…",appName="…",txBytes="…",rxBytes="…"`), or `{"ts", "app", "tx", "rx"}`. These are
+  (`statTime="…",appName="…",txBytes="…",rxBytes="…"`), or `{"t", "app", "tx", "rx"}`. These are
   per-app totals for the whole sensor per stats period; Snort 2 doesn't split them by client.
 
 AppID only covers traffic Snort inspects (an interface, possibly a VLAN filter), so an app name is
 missing for connections it didn't see. The forwarder must stamp each line with the time it ships it,
-not the record's own `ts`: a Loki source reads up to `LAG_SECONDS` (45 s) ago and never looks back, so a
-line stamped with a 5-minute-old period start would land behind it. Emit in time order. Both tables
+not the record's own time: a Loki source reads up to `LAG_SECONDS` (45 s) ago and never looks back, so a
+line stamped with a 5-minute-old period start would land behind it. That's why the record time is `t`:
+forwarders such as Cyros take a numeric `ts` as the line's time (a numeric `ts` still parses, for
+forwarders that don't). Emit in time order. Both tables
 collapse re-reads only when ClickHouse merges, so query them with `FINAL` before summing.
 
 **Threat intel** is `[intel]` in `site.toml`, and is off unless you set it:
