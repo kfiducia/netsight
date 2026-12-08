@@ -442,11 +442,6 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.device_1d_mv TO netsight.device_
 SELECT toDate(hour) AS day, vlan, mac, host, bytes_up, bytes_down, flows
 FROM netsight.flows_1h;
 
--- ── Investigator (manifests/netsight/investigator) ───────────────────────────────────────────
--- One row per flow record, normalised to "local device <-> remote" so every investigation query
--- sees the same columns. Internet records (in/out) put the home device on the local side; internal
--- (inter-VLAN) records put the sender on the local side and the receiving device as the remote
--- (rdevice = its MAC, rname = its friendly name). Names come from the live dictionaries.
 -- ── Snort OpenAppID (optional) ────────────────────────────────────────────────────────────────
 -- Which application a connection was, as Snort 2's OpenAppID identified it on the router. Fed by ingest
 -- (parser snort_appid) from lines a converter on the router writes from Snort's unified2 AppID alerts:
@@ -498,10 +493,11 @@ CREATE OR REPLACE FUNCTION netsight_conn_key AS (proto, ip1, port1, ip2, port2) 
     greatest(concat(replaceOne(toString(ip1), '::ffff:', ''), '#', toString(port1)),
              concat(replaceOne(toString(ip2), '::ffff:', ''), '#', toString(port2))));
 
--- Snort OpenAppID's app per connection (appid_raw, below; optional), for conn.app. One name per
+-- Snort OpenAppID's app per connection (appid_raw, above; optional), for conn.app. One name per
 -- connection: OpenAppID often reports a protocol (HTTPS, SSH) and an application (GitHub, OpenSSH) for
--- the same one, so the non-generic name with the most events (summed over the connection) wins and the protocol is the fallback. The last 2 days
--- only, to keep the dictionary small: older connections show no app.
+-- the same one, so the non-generic name with the most events (summed over the connection) wins and the
+-- protocol is the fallback. The last 2 days only, to keep the dictionary small: older connections show
+-- no app.
 CREATE OR REPLACE DICTIONARY netsight.appid_conn
 (
     key String,
@@ -516,6 +512,11 @@ SOURCE(CLICKHOUSE(QUERY '
 LAYOUT(COMPLEX_KEY_HASHED())
 LIFETIME(MIN 60 MAX 120);
 
+-- ── Investigator (manifests/netsight/investigator) ───────────────────────────────────────────
+-- One row per flow record, normalised to "local device <-> remote" so every investigation query
+-- sees the same columns. Internet records (in/out) put the home device on the local side; internal
+-- (inter-VLAN) records put the sender on the local side and the receiving device as the remote
+-- (rdevice = its MAC, rname = its friendly name). Names come from the live dictionaries.
 CREATE OR REPLACE VIEW netsight.conn AS
 SELECT
     ts, ts_end, direction,
