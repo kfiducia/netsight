@@ -842,7 +842,13 @@ async function render() {
 
 document.addEventListener("click", (e) => {
   const en = e.target.closest(".ent");
-  if (en) { e.preventDefault(); return addFilter(en.dataset.k, e.altKey ? "!=" : "=", en.dataset.v); }
+  if (en) {
+    e.preventDefault();
+    // The unlisted-networks banner counts every flow, internet and between devices alike, so its links
+    // open the "All" scope: under "Internet" a network seen only between devices would show nothing.
+    if (en.closest("#unlisted") && S.scope !== "all") { S.scope = "all"; S.levels = ""; }
+    return addFilter(en.dataset.k, e.altKey ? "!=" : "=", en.dataset.v);
+  }
   const inf = e.target.closest(".info");
   if (inf) return openEntity(inf.dataset.t, inf.dataset.v);
   const rm = e.target.closest("[data-rm]");
