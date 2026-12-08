@@ -24,5 +24,5 @@ NetworkPolicies, and the ingest and flow workers.
 Out of scope: your own auth proxy, Kubernetes cluster, router, and the third-party services Netsight can
 talk to (cytr.io, an LLM API you configure). The README's demo setup (`REQUIRE_USER=0`, ClickHouse's
 passwordless `default` user) is deliberately unauthenticated and only listens on 127.0.0.1. Bugs in
-the bundled third-party files under `investigator/vendor/` belong with their upstream projects. The README's "Security" section explains which parts of a
-deployment Netsight relies on you to secure.
+the bundled third-party files under `investigator/vendor/` belong with their upstream projects. The
+README's "Security" section explains which parts of a deployment Netsight relies on you to secure.
