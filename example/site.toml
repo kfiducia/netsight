@@ -10,6 +10,8 @@
 # Optional `router`: the router's address on this network (default: the first host, e.g. .1).
 # A single-address entry (a /32, e.g. a DNS blocker's VIP) is classified but hidden from the dashboards'
 # VLAN picker.
+# `name` is written into every record, so renaming a network here splits its history in two. To change
+# how a network is shown instead, use the Investigator's Networks button (display names, history included).
 networks = [
     { name = "LAN",   vlan = 0,  ipv4 = "192.168.1.0/24", ipv6_prefix_id = "00" },
     { name = "IoT",   vlan = 20, ipv4 = "192.168.20.0/24", ipv6_prefix_id = "14" },
