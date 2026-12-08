@@ -148,7 +148,16 @@ function renderChips() {
 
 // ── charts ─────────────────────────────────────────────────────────────────────────────────
 const charts = [];
-function chart(el) { el.innerHTML = ""; const c = echarts.init(el, null, { renderer: "canvas" }); charts.push(c); return c; }
+// An element can already hold a chart (a redraw): dispose it first, or echarts.init hands back that old
+// instance, whose canvas the innerHTML reset just removed, and the chart draws to nowhere.
+function chart(el) {
+  const old = echarts.getInstanceByDom(el);
+  if (old) { old.dispose(); const i = charts.indexOf(old); if (i >= 0) charts.splice(i, 1); }
+  el.innerHTML = "";
+  const c = echarts.init(el, null, { renderer: "canvas" });
+  charts.push(c);
+  return c;
+}
 function disposeCharts() { while (charts.length) charts.pop().dispose(); }
 window.addEventListener("resize", () => charts.forEach((c) => c.resize()));
 function axisStyle() { return { axisLine: { lineStyle: { color: css("--line-2") } }, axisLabel: { color: css("--muted"), fontSize: 11 }, splitLine: { lineStyle: { color: css("--line") } } }; }
@@ -244,9 +253,10 @@ async function viewOverview(m) {
       <select id="top">${[10, 15, 25, 50, 100].map((n) => `<option ${n === S.top ? "selected" : ""}>${n}</option>`).join("")}</select></span></h3>
       <div class="chart tall" id="sk">${LOADING}</div></div>
     <div class="grid4" id="tops">${tops().map(([by, t]) => `<div class="panel"><h3>${t}</h3><ul class="toplist" id="top-${by}"><li class="loading sm">Loading…</li></ul></div>`).join("")}</div>`;
-  document.getElementById("lv").onchange = (e) => { S.levels = e.target.value; writeState(); render(); };
-  document.getElementById("top").onchange = (e) => { S.top = +e.target.value; writeState(); render(); };
+  m.querySelector("#lv").onchange = (e) => { S.levels = e.target.value; writeState(); render(); };
+  m.querySelector("#top").onchange = (e) => { S.top = +e.target.value; writeState(); render(); };
   const [sum, ser, sk] = await Promise.allSettled([api("summary"), api("series"), api("sankey", { levels: levels(), top: S.top })]);
+  if (!m.isConnected) return; // a newer render replaced this one while it waited
   if (sum.status === "fulfilled") {
     const s = sum.value;
     // Each tile opens the view behind its number (same time range, scope and filters): [label, value, class, go].
@@ -264,17 +274,17 @@ async function viewOverview(m) {
       ["Hostnames", num(s.names), "", { tab: "remotes", by: "host" }],
       ["Intel hits", num(s.intel_hits), s.intel_hits ? "bad" : "", { tab: "hunt", hunt: "intel" }],
       ["Flow records", num(s.records), "", { tab: "connections" }]];
-    const kEl = document.getElementById("kpis");
+    const kEl = m.querySelector("#kpis");
     kEl.innerHTML = kpis.map(([l, v, c, go], i) => go
       ? `<button class="kpi go" data-i="${i}" title="Show ${l.toLowerCase()}"><span class="l">${l}</span><span class="v ${c || ""}">${v}</span></button>`
       : `<div class="kpi"><div class="l">${l}</div><div class="v ${c || ""}">${v}</div></div>`).join("");
     kEl.querySelectorAll(".kpi.go").forEach((b) => (b.onclick = () => { Object.assign(S, kpis[+b.dataset.i][3]); writeState(); render(); }));
-  } else document.getElementById("kpis").innerHTML = err(sum.reason);
-  if (ser.status === "fulfilled") timeline(document.getElementById("tl"), ser.value.rows, ser.value.bucket); else document.getElementById("tl").innerHTML = err(ser.reason);
-  if (sk.status === "fulfilled") { if (sk.value.links.length) sankey(document.getElementById("sk"), sk.value); else document.getElementById("sk").innerHTML = '<div class="empty">No traffic matches</div>'; }
-  else document.getElementById("sk").innerHTML = err(sk.reason);
+  } else m.querySelector("#kpis").innerHTML = err(sum.reason);
+  if (ser.status === "fulfilled") timeline(m.querySelector("#tl"), ser.value.rows, ser.value.bucket); else m.querySelector("#tl").innerHTML = err(ser.reason);
+  if (sk.status === "fulfilled") { if (sk.value.links.length) sankey(m.querySelector("#sk"), sk.value); else m.querySelector("#sk").innerHTML = '<div class="empty">No traffic matches</div>'; }
+  else m.querySelector("#sk").innerHTML = err(sk.reason);
   tops().forEach(async ([by]) => {
-    const el = document.getElementById("top-" + by);
+    const el = m.querySelector("#top-" + by);
     try {
       const g = await api("group", { by, limit: 10 });
       const max = Math.max(1, ...g.rows.map((r) => r.down + r.up));
@@ -313,7 +323,7 @@ async function viewRemotes(m, byDefault) {
   const isDev = by === "device";
   m.innerHTML = panel(isDev ? "Devices" : "Remotes",
     isDev ? "" : `group by <select id="by">${Object.entries(opts).map(([k, v]) => `<option value="${k}" ${k === by ? "selected" : ""}>${v}</option>`).join("")}</select>`);
-  if (!isDev) document.getElementById("by").onchange = (e) => { S.by = e.target.value; writeState(); render(); };
+  if (!isDev) m.querySelector("#by").onchange = (e) => { S.by = e.target.value; writeState(); render(); };
   const body = m.querySelector(".body");
   const d = await api("group", { by, limit: 500 });
   const keyCol = { h: isDev ? "Device" : opts[by], k: "label", f: (r) => (isDev ? devEnt(r.key, r.label) : by === "org" ? orgEnt(r.asn, r.org) : r.key === "" ? emptyKey(by, r) : ent(d.filter, r.key, r.label) + intelBadge(r.intel)) +
@@ -339,7 +349,7 @@ async function viewDNS(m) {
   const d = await api("dns");
   const note = d.ignored.length ? `<p class="dim">Not applied to DNS: ${d.ignored.map(esc).join(", ")}.</p>` : "";
   body.innerHTML = note + '<div id="dnst"></div>';
-  table(document.getElementById("dnst"), d.rows, [
+  table(m.querySelector("#dnst"), d.rows, [
     { h: "Last", k: "last", cls: "t", f: (r) => when(r.last) },
     C.dev, C.vlan,
     { h: "Query", k: "query", f: (r) => ent("host", r.query) + (r.blocked ? ' <span class="badge bad">BLOCKED</span>' : "") },
@@ -403,8 +413,8 @@ async function viewHunt(m) {
   const list = await api("hunt");
   m.innerHTML = `<div class="hunts">${Object.entries(list.hunts).map(([k, t]) => `<button class="hunt ${k === S.hunt ? "on" : ""}" data-h="${k}"><b>${k}</b><span>${esc(t)}</span></button>`).join("")}</div><div id="huntres"></div>`;
   m.querySelectorAll(".hunt").forEach((b) => (b.onclick = () => { S.hunt = b.dataset.h; writeState(); render(); }));
-  if (!S.hunt) { document.getElementById("huntres").innerHTML = '<div class="empty">Pick a hunt. Each one runs over the current time range and filters.</div>'; return; }
-  const res = document.getElementById("huntres");
+  if (!S.hunt) { m.querySelector("#huntres").innerHTML = '<div class="empty">Pick a hunt. Each one runs over the current time range and filters.</div>'; return; }
+  const res = m.querySelector("#huntres");
   res.innerHTML = panel(esc(list.hunts[S.hunt]));
   const d = await api("hunt", { name: S.hunt });
   if (d.note) { res.querySelector(".body").innerHTML = `<div class="empty">${esc(d.note)}</div>`; return; }
@@ -718,8 +728,12 @@ async function render() {
   const local = (s) => { const d = new Date(s * 1000); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
   document.getElementById("from").value = local(from); document.getElementById("to").value = local(Math.min(to, Date.now() / 1000));
   disposeCharts();
-  const m = main();
-  m.innerHTML = '<div class="loading">Loading…</div>';
+  // Each render draws into its own container. A render that a newer one replaced (e.g. the redraw once the
+  // network names arrive) is still waiting on its API calls; when they land it must not draw into the
+  // newer render's page. Its container is no longer in the document, so its late writes go nowhere.
+  const m = document.createElement("div");
+  m.innerHTML = LOADING;
+  main().replaceChildren(m);
   try { await (VIEWS[S.tab] || viewOverview)(m); } catch (e) { if (seq === renderSeq) m.innerHTML = err(e); }
 }
 
