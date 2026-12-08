@@ -207,11 +207,16 @@ converter on the router turns them into lines for your log forwarder; two `[[ing
   per-app totals for the whole sensor per stats period; Snort 2 doesn't split them by client.
 
 AppID only covers traffic Snort inspects (an interface, possibly a VLAN filter), so an app name is
-missing for connections it didn't see. If Snort watches a trunk carrying several VLANs, traffic the
-router routes between two of them crosses the trunk twice (once per VLAN) and Snort sees it twice.
-`appid_raw` is still right: a converter that keys on the 5-tuple, app and minute merges both copies into
-one line, with a doubled `events` count. `appid_stats` counts those apps' bytes twice. Traffic to and
-from the internet is counted once. The forwarder must stamp each line with the time it ships it,
+missing for connections it didn't see.
+
+**Snort on a VLAN trunk:** traffic the router routes between two VLANs on that trunk crosses it twice
+(once per VLAN), so Snort sees it twice. The app shown for each connection is unaffected (both copies
+name the same app), but its `events` can be up to doubled, which only nudges the order of the app
+filter's suggestions. `appid_stats` will count those apps' bytes twice; nothing in Netsight reads that
+table yet, so this matters only for your own queries. Traffic to and from the internet is seen once,
+as long as Snort isn't also on the WAN side.
+
+The forwarder must stamp each line with the time it ships it,
 not the record's own time: a Loki source reads up to `LAG_SECONDS` (45 s) ago and never looks back, so a
 line stamped with a 5-minute-old period start would land behind it. That's why the record time is `t`:
 forwarders such as Cyros take a numeric `ts` as the line's time (a numeric `ts` still parses, for
