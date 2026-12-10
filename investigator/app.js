@@ -563,6 +563,7 @@ async function viewCrypto(m) {
   const [scB, devB, srvB, ownB, cipB, kxB, npdB, npsB, sshB, certB, plainB] = body.querySelectorAll(".panel .body");
   const status = (r) => (r.level === "bad" ? (r.conns ? '<span class="badge bad">FOUND</span>' : '<span class="badge mut">NONE ✓</span>')
     : r.level === "legacy" ? (r.conns ? '<span class="badge new">LEGACY</span>' : '<span class="badge mut">NONE ✓</span>')
+    : r.level === "quantum" ? (r.conns ? '<span class="badge new" title="Safe today, but breakable by a future quantum computer. NIST IR 8547 schedules it: 112-bit (RSA-2048) deprecated after 2030, all classical RSA/ECC/x25519 disallowed after 2035. Key exchange matters first: recorded traffic can be decrypted later.">QUANTUM-VULNERABLE</span>' : '<span class="badge mut">NONE ✓</span>')
     : r.level === "good" ? '<span class="dim">good</span>' : '<span class="dim">info</span>');
   scB.innerHTML = `<div class="tablewrap"><table class="score"><thead><tr><th>Area</th><th>Check</th><th>Status</th><th class="num">Connections</th><th class="num">Devices</th></tr></thead><tbody>${
     d.scorecard.map((r, i) => `<tr class="${r.level === "bad" && r.conns ? "hit" : ""}"><td>${i && d.scorecard[i - 1].area === r.area ? "" : `<b>${esc(r.area)}</b>`}</td><td>${esc(r.check)}</td><td>${status(r)}</td><td class="num">${num(r.conns)}</td><td class="num">${num(r.devices)}</td></tr>`).join("")}</tbody></table></div>`;

@@ -271,6 +271,14 @@ exchange or host-key signatures (`ssh-rsa`, `ssh-dss`) and MD5/SHA-1 SSH MACs; *
 ciphers. Certificates are flagged for MD5/SHA-1 signatures (not on CAs), RSA under 2048 bits, DSA, EC under
 256 bits, or being expired when used.
 
+The scorecard adds a separate **quantum-vulnerable** status for what is safe today but scheduled for retirement
+because a quantum computer would break it (NIST IR 8547's transition plan, a draft when this was written and
+guidance for US federal systems: 112-bit security such as RSA-2048
+deprecated after 2030, and all classical RSA, ECDSA/EdDSA and ECDH/x25519 disallowed after 2035): classical-only
+TLS key exchange, RSA/ECDSA/EdDSA certificates, and SSH's classical key exchange and host keys. Key exchange
+matters first, since recorded traffic can be decrypted later; a signature only has to be replaced before such a
+computer exists. It is kept apart from weak/broken so it doesn't drown out what is attackable today.
+
 The Investigator's **Crypto** tab (and the Ask tab's `crypto` tool) shows it with the usual time range and
 filters (device, VLAN, and the server's IP, hostname, domain or port; `lip` is the client). It opens with a
 **scorecard** that lists every check with its connections and devices, zeros included ("TLS 1.0/1.1: 0",

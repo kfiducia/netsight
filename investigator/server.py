@@ -650,8 +650,9 @@ PLAINTEXT_UDP = (69, 161)
 
 
 # The Crypto scorecard: every check, listed whether or not anything matched, so "TLS 1.0: 0" reads as a fact.
-# (area, check, SQL condition, level): bad = should be zero, legacy = worth phasing out, info = not a problem
-# in itself (e.g. classical key exchange, which is today's normal but not post-quantum), good = what you want.
+# (area, check, SQL condition, level): bad = should be zero, legacy = worth phasing out, quantum = safe today
+# but quantum-vulnerable and on NIST's retirement schedule (NIST IR 8547: 112-bit such as RSA-2048 deprecated
+# after 2030, all classical RSA/ECC/x25519 disallowed after 2035), info = context, good = what you want.
 # The conditions use schema.sql's netsight_tls_* / netsight_ssh_* functions; dashboards/build.py keeps the
 # same list for Grafana (tests/test_crypto.py checks the two agree).
 TLS_CHECKS = [
@@ -665,7 +666,8 @@ TLS_CHECKS = [
     ("Cipher suite", "CBC mode", "netsight_tls_cbc(cipher)", "legacy"),
     ("Cipher suite", "AEAD (GCM, ChaCha20-Poly1305, CCM)", "match(cipher, 'GCM|CHACHA20|CCM')", "good"),
     ("Key exchange", "Post-quantum hybrid (ML-KEM)", "netsight_tls_pq(curve)", "good"),
-    ("Key exchange", "Classical only: not post-quantum", "cipher != '' AND NOT netsight_tls_pq(curve)", "info"),
+    ("Key exchange", "Classical only (x25519, P-256, RSA, DHE): quantum-vulnerable, NIST disallows after 2035",
+     "cipher != '' AND NOT netsight_tls_pq(curve)", "quantum"),
     ("Key exchange", "Small curve (under 256 bits)", "netsight_tls_small_curve(curve)", "bad"),
 ]
 # Certificates seen in TLS 1.2-and-older handshakes (TLS 1.3 hides them); counted per connection that used one.
@@ -676,6 +678,11 @@ CERT_CHECKS = [
     ("Certificate", "MD5 / MD2 signature", "match(c.sig_alg, '(?i)md5|md2')", "bad"),
     ("Certificate", "SHA-1 signature (not on a CA)", "NOT c.is_ca AND match(c.sig_alg, '(?i)sha1')", "bad"),
     ("Certificate", "Expired when used", "c.not_after < toDateTime(t.ts)", "bad"),
+    ("Certificate", "RSA 2048-3071 bits (112-bit): NIST deprecates after 2030, disallows after 2035",
+     "c.key_type = 'rsa' AND c.key_length >= 2048 AND c.key_length < 3072", "quantum"),
+    ("Certificate", "RSA 3072+, ECDSA, EdDSA: quantum-vulnerable, NIST disallows after 2035",
+     "(c.key_type = 'rsa' AND c.key_length >= 3072) OR (c.key_type = 'ecdsa' AND c.key_length >= 256) "
+     "OR c.key_type IN ('ed25519', 'ed448')", "quantum"),
     ("Certificate", "Seen (TLS 1.2 and older)", "1", "info"),
 ]
 SSH_CHECKS = [
@@ -687,7 +694,10 @@ SSH_CHECKS = [
     ("SSH", "CBC cipher", "netsight_ssh_cbc(cipher_alg)", "legacy"),
     ("SSH", "Algorithm negotiation failed", "netsight_ssh_failed(kex_alg, host_key_alg)", "bad"),
     ("SSH", "Post-quantum key exchange", "netsight_ssh_pq(kex_alg)", "good"),
-    ("SSH", "Classical key exchange: not post-quantum", "kex_alg != '' AND NOT netsight_ssh_failed(kex_alg, host_key_alg) AND NOT netsight_ssh_pq(kex_alg)", "info"),
+    ("SSH", "Classical key exchange: quantum-vulnerable, NIST disallows after 2035",
+     "kex_alg != '' AND NOT netsight_ssh_failed(kex_alg, host_key_alg) AND NOT netsight_ssh_pq(kex_alg)", "quantum"),
+    ("SSH", "Classical host key (Ed25519, ECDSA, RSA): quantum-vulnerable, NIST disallows after 2035",
+     "match(host_key_alg, '^(ssh-ed25519|ssh-ed448|ecdsa-|rsa-sha2|ssh-rsa|ssh-dss)')", "quantum"),
 ]
 
 
