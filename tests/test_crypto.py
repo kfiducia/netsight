@@ -279,6 +279,28 @@ class TestInvestigatorCryptoTab(unittest.TestCase):
         self.assertIn("crypto", self.server.ASK_TOOLS)
 
 
+class TestLokiLag(Captured):
+    def test_lag_option(self):
+        src = ingest.SOURCES["loki"]({"name": "zeek_ssl", "source": "loki", "parser": "zeek_ssl", "lag": 900})
+        self.assertEqual(src.lag, 900)
+        self.assertEqual(ingest.SOURCES["loki"]({"name": "x", "source": "loki", "parser": "zeek_ssl"}).lag, ingest.LAG_S)
+        ingest.validate([{"name": "a", "source": "loki", "parser": "zeek_ssl", "lag": 900}])
+        for bad in (0, -5, True, "900", 10 ** 6):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                ingest.validate([{"name": "a", "source": "loki", "parser": "zeek_ssl", "lag": bad}])
+        with self.assertRaises(ValueError):   # only Loki sources read behind
+            ingest.validate([{"name": "a", "source": "file", "parser": "zeek_ssl", "path": "/x", "lag": 60}])
+
+    def test_reads_only_up_to_now_minus_lag(self):
+        import time as _t
+        src = ingest.SOURCES["loki"]({"name": "zeek_ssl", "source": "loki", "parser": "zeek_ssl", "lag": 900})
+        src.pos = _t.time() - 1000
+        seen = []
+        src.pull = lambda start, end: (seen.append((start, end)), ([], end, False))[1]
+        src.step()
+        self.assertLess(seen[0][1], _t.time() - 899)
+
+
 class TestScorecardsAgree(unittest.TestCase):
     def test_grafana_and_investigator_use_the_same_checks(self):
         tmp = tempfile.mkdtemp(prefix="crypto-score-test-")

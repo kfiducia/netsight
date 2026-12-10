@@ -242,7 +242,7 @@ table yet, so this matters only for your own queries. Traffic to and from the in
 as long as Snort isn't also on the WAN side.
 
 The forwarder must stamp each line with the time it ships it,
-not the record's own time: a Loki source reads up to `LAG_SECONDS` (45 s) ago and never looks back, so a
+not the record's own time: a Loki source reads up to `LAG_SECONDS` (45 s) ago (or its own `lag`) and never looks back, so a
 line stamped with a 5-minute-old period start would land behind it. That's why the record time is `t`:
 forwarders such as Cyros take a numeric `ts` as the line's time (a numeric `ts` still parses, for
 forwarders that don't). Emit in time order. Both tables
@@ -279,7 +279,11 @@ doesn't log the SMB dialect itself, so `zeek_smb` reads `netsight_smb.log` (`ts`
 is in its router repo; any script writing those fields works). The other four read Zeek's stock logs, but
 those carry user names, RDP cookies and SNMP community strings: Netsight never reads those fields, and the
 reference setup ships copies made with Zeek log filters (`Log::add_filter` with `$include`) so they never leave
-the sensor. `ssl.log`'s optional `transport` field (tcp/udp, from the same script) labels QUIC and DTLS. SNMP
+the sensor. Zeek writes some of these lines only when the connection ends (QUIC's `ssl.log` lines, typically a
+minute or more after their `ts`; SMB sessions much later), and a forwarder that dates lines by `ts` puts them
+behind a Loki source's cursor, where they're skipped: give those sources `lag = 900` (seconds behind now to read,
+default `LAG_SECONDS`), at the price of data 15 minutes late. Connections longer than the lag are still missed.
+`ssl.log`'s optional `transport` field (tcp/udp, from the same script) labels QUIC and DTLS. SNMP
 v1/v2c can show both here and under unencrypted protocols (by port), which is expected.
 
 The scorecard adds a separate **quantum-vulnerable** status for what is safe today but scheduled for retirement
