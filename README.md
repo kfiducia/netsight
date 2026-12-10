@@ -77,7 +77,7 @@ part of this repo; any flow exporter and any of the DNS sources above work inste
 | `example/` | A complete overlay to copy: `site.toml` (**everything specific to one network**: subnets/VLANs, IPv6 prefix IDs, DNS sinkhole answers, local domains, router name, device names, URLs, ingest sources, threat intel, LLM presets) and the `site.sql` + `site.env` that `scripts/render_site.py` generates from it. |
 | `scripts/` | `render_site.py` (site.toml → site.sql + site.env), `vendor-base.sh` (copy this base into an overlay). |
 | `schema.sql` | ClickHouse database (generic; runs after `site.sql`): raw tables, materialized views, rollups (`flows_1h`, `dns_1d`, `device_1d`), dictionaries (VLAN, ASN, device names, DNS answers, threat intel), and the `conn` view. |
-| `ingest.py`, `dns_parsers.py` | The ingest worker: each `[[ingest]]` source in `site.toml` (Loki stream, tailed log file, re-read snapshot file, or AdGuard Home / Pi-hole v6 HTTP API) through a parser (Zeek DNS, net_hostmap, AdGuard Home, Pi-hole/dnsmasq, dnsmasq DHCP leases) into `dns_raw` / `hostmap_raw`. DNS rows without a MAC get one from the leases/hostmap data. |
+| `ingest.py`, `dns_parsers.py` | The ingest worker: each `[[ingest]]` source in `site.toml` (Loki stream, tailed log file, re-read snapshot file, or AdGuard Home / Pi-hole v6 HTTP API) through a parser (Zeek DNS, net_hostmap, AdGuard Home, Pi-hole/dnsmasq, dnsmasq DHCP leases, Snort AppID, Zeek TLS/SSH/x509) into `dns_raw` / `hostmap_raw` and the AppID and crypto tables. DNS rows without a MAC get one from the leases/hostmap data. |
 | `flow2ch.py` | goflow2 → ClickHouse. It drops pflow's WAN NAT duplicate records. |
 | `asn_load.py` | Loads the IP→ASN table. |
 | `intel_sync.py` | Checks new remote IPs and DNS names against threat intel (`[intel]` in `site.toml`: blocklists you choose, the cytr.io API, or off) and caches the verdicts. |
@@ -279,6 +279,8 @@ dashboard lists what one device negotiated. Things to know when reading it:
 - It is passive: it shows what was used, not what a server would still accept. A server that allows TLS 1.0
   looks fine while every client picks 1.3; scan your own servers for that
   (`nmap --script ssl-enum-ciphers -p 443 <address>`).
+- `ssl.log` covers TLS on any port and inside other protocols (QUIC, STARTTLS, DTLS), so this is all TLS,
+  not just HTTPS.
 - TLS 1.3 encrypts the certificate, so certificates only come from TLS 1.2 and older handshakes.
 - Client and server agree on the parameters, so a weak result means at least one side is old: when the same
   server shows up as fine for other devices, it's the client.

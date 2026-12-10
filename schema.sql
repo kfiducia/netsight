@@ -627,23 +627,25 @@ TTL toDateTime(ts) + INTERVAL 400 DAY DELETE;
 -- broken; TLS 1.0/1.1 (RFC 8996), RSA key exchange (no forward secrecy) and small curves are weak; CBC
 -- suites under TLS 1.2 are legacy (still safe in practice, but not what a current stack picks).
 CREATE OR REPLACE FUNCTION netsight_tls_issue AS (version, cipher, curve) -> multiIf(
-    version = '' AND cipher = '', '',
+    cipher = '', '',
     version IN ('SSLv2', 'SSLv3'), 'SSL 2/3',
     match(cipher, '(?i)NULL|EXPORT|_anon_|RC4|DES_|IDEA|MD5'), 'broken cipher suite',
     version IN ('TLSv10', 'TLSv11', 'DTLSv10'), 'TLS 1.0/1.1',
     startsWith(cipher, 'TLS_RSA_'), 'RSA key exchange (no forward secrecy)',
-    curve IN ('secp160r1', 'secp160r2', 'secp192r1', 'secp224r1') OR startsWith(curve, 'sect'), 'small curve',
+    curve IN ('secp160r1', 'secp160r2', 'secp192r1', 'secp224r1', 'sect163k1', 'sect163r1', 'sect163r2',
+              'sect193r1', 'sect193r2', 'sect233k1', 'sect233r1'), 'small curve',
     position(cipher, '_CBC_') > 0, 'CBC cipher suite',
     '');
--- 'broken' | 'weak' | 'legacy' | 'ok', or 'unknown' when no server reply was seen.
+-- 'broken' | 'weak' | 'legacy' | 'ok', or 'unknown' when no server reply (no cipher) was seen.
 CREATE OR REPLACE FUNCTION netsight_tls_risk AS (version, cipher, curve) -> multiIf(
-    version = '' AND cipher = '', 'unknown',
+    cipher = '', 'unknown',
     netsight_tls_issue(version, cipher, curve) IN ('SSL 2/3', 'broken cipher suite'), 'broken',
     netsight_tls_issue(version, cipher, curve) = 'CBC cipher suite', 'legacy',
     netsight_tls_issue(version, cipher, curve) != '', 'weak',
     'ok');
--- Post-quantum hybrid key exchange (X25519MLKEM768, the older X25519Kyber768Draft00, ...).
-CREATE OR REPLACE FUNCTION netsight_tls_pq AS (curve) -> match(curve, '(?i)mlkem|kyber');
+-- Post-quantum hybrid key exchange (X25519MLKEM768, the older X25519Kyber768Draft00, ...). A Zeek that
+-- doesn't know a group's name logs its code point: 4587-4589 are the ML-KEM hybrids, 25497 X25519Kyber768.
+CREATE OR REPLACE FUNCTION netsight_tls_pq AS (curve) -> match(curve, '(?i)mlkem|kyber|^unknown-(4587|4588|4589|25497)$');
 
 -- SSH: SSH-1 and arcfour/DES/3DES/blowfish/CAST/none ciphers are broken; SHA-1 key exchange
 -- (diffie-hellman-group*-sha1), SHA-1 host-key signatures (ssh-rsa, ssh-dss) and MD5/SHA-1/96-bit MACs
@@ -670,14 +672,15 @@ CREATE OR REPLACE FUNCTION netsight_ssh_risk AS (version, kex, cipher, mac, host
 CREATE OR REPLACE FUNCTION netsight_ssh_pq AS (kex) -> match(kex, '(?i)mlkem|sntrup');
 
 -- Certificates: MD5/MD2 signatures, RSA under 2048 bits, DSA and EC under 256 bits are weak, as is a
--- SHA-1 signature on a non-CA certificate (a root's self-signature is never checked). Expired = at `at`.
+-- SHA-1 signature on a non-CA certificate (a root's self-signature is never checked). Being expired at `at`
+-- (when it was used) is reported first.
 CREATE OR REPLACE FUNCTION netsight_cert_issue AS (key_type, key_length, sig_alg, is_ca, not_after, at) -> multiIf(
+    not_after < at, 'expired',
     match(sig_alg, '(?i)md5|md2'), 'MD5 signature',
     key_type = 'rsa' AND key_length < 2048, 'RSA key under 2048 bits',
     key_type = 'dsa', 'DSA key',
     key_type = 'ecdsa' AND key_length < 256, 'EC key under 256 bits',
     NOT is_ca AND match(sig_alg, '(?i)sha1'), 'SHA-1 signature',
-    not_after < at, 'expired',
     '');
 
 -- Daily TLS rollup (13 months), so "who still used TLS 1.0 in March" outlives the 45 days of tls_raw.

@@ -713,7 +713,7 @@ crypto_panels = [
                count() AS flows, sum(bytes) AS bytes, max(ts) AS last_seen
         FROM netsight.flows_raw
         WHERE direction IN ('out', 'internal') AND src_vlan IN {V} AND has({PT_KEYS}, dst_port)
-          AND (proto = 'UDP') = (dst_port IN (69, 161)) AND $__timeFilter(ts)
+          AND (upper(proto) = 'UDP') = (dst_port IN (69, 161)) AND $__timeFilter(ts)
         GROUP BY mac, protocol, to_where ORDER BY flows DESC LIMIT 200""", grid(0, 68, 24, 9), link_col="mac",
           desc="No crypto at all: connections to ports of protocols that send their contents in the clear (FTP, "
                "Telnet, HTTP, POP3/IMAP without TLS, SNMP v1/v2, LDAP, rsh, MQTT, VNC). From flow records, so a "

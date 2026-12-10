@@ -62,7 +62,9 @@ MAX_WINDOW_S = float(os.environ.get("MAX_WINDOW_SECONDS", "3600"))
 TABLES = {"dns": "netsight.dns_raw", "hostmap": "netsight.hostmap_raw", "appid": "netsight.appid_raw",
           "appstats": "netsight.appid_stats", "tls": "netsight.tls_raw", "ssh": "netsight.ssh_raw",
           "x509": "netsight.x509_raw"}
-# Tables with millisecond row times whose rows a re-read must not store twice (a rollup counts at insert).
+# Tables with millisecond row times whose daily rollup counts at insert: the file source drops rows at or
+# before its cursor. (A Loki source still re-reads a few boundary rows after a restart or a full page, which
+# collapse in the raw table but are counted again by the rollup, as for DNS.)
 EXACT_TABLES = {"dns", "tls", "ssh", "x509"}
 # Resume cursor per table: epoch ms of the newest row this source stored.
 CURSORS = {
