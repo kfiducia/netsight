@@ -282,7 +282,8 @@ reference setup ships copies made with Zeek log filters (`Log::add_filter` with 
 the sensor. Zeek writes some of these lines only when the connection ends (QUIC's `ssl.log` lines, typically a
 minute or more after their `ts`; SMB sessions much later), and a forwarder that dates lines by `ts` puts them
 behind a Loki source's cursor, where they're skipped: give those sources `lag = 900` (seconds behind now to read,
-default `LAG_SECONDS`), at the price of data 15 minutes late. Connections longer than the lag are still missed.
+default `LAG_SECONDS`), at the price of data 15 minutes late. Connections longer than the lag are still missed,
+and raising `lag` on a running source pauses it for about the new lag and doesn't recover lines it already skipped.
 `ssl.log`'s optional `transport` field (tcp/udp, from the same script) labels QUIC and DTLS. SNMP
 v1/v2c can show both here and under unencrypted protocols (by port), which is expected.
 
