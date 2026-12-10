@@ -639,12 +639,19 @@ async function viewCrypto(m) {
     { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
   ], "risk");
   const kxTotal = d.kx.reduce((a, r) => a + r.conns, 0);
+  // The group Zeek logged, else what the suite says (RSA key transport, DHE, a resumed session). RSA key
+  // transport encrypts the secret to the certificate's key, so that key is shown; the devices are listed for
+  // anything not ok (who to look at).
+  const noFs = (r) => r.issue === "no forward secrecy";
   table(kxB, d.kx, [
-    { h: "Group", k: "curve", f: (r) => (r.curve ? `<code>${esc(r.curve)}</code>` : '<span class="dim" title="TLS 1.2 RSA or finite-field DHE key exchange names no group">none named</span>') + pq(r.pq) },
+    { h: "Key exchange", k: "kx", f: (r) => `<code>${esc(r.kx)}</code>` + pq(r.pq) +
+        (noFs(r) && r.cert_keys.length ? ` <span class="dim" title="The session secret is encrypted to this certificate key">to ${esc(r.cert_keys.join(", "))}</span>` : "") },
+    { h: "Risk", k: "risk", v: rankOf, f: (r) => riskBadge(r.risk, r.issue) },
     { h: "Share", k: "conns", cls: "num", f: (r) => share(r.conns, kxTotal) },
     { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) },
-    { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
-  ], "conns");
+    { h: "Devices", k: "devices", cls: "num", f: (r) => (r.risk === "ok" ? num(r.devices)
+        : chips(r.macs.map((m, i) => [m, r.names[i]]), ([m, n]) => devEnt(m, n)) + (r.devices > r.macs.length ? `<span class="dim">+${num(r.devices - r.macs.length)}</span>` : "")) },
+  ], "risk");
   table(sshB, d.ssh, [
     C.dev,
     { h: "Server", k: "addr", f: (r) => (r.server_mac ? devEnt(r.server_mac, r.server_device) + " " : "") + ent("ip", r.addr) },

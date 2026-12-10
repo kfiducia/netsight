@@ -661,11 +661,12 @@ ORDER BY (protocol, client_mac, ts, uid)
 TTL toDateTime(ts) + INTERVAL 400 DAY DELETE;
 
 -- Grading. Standards, not per-site tuning: SSL and NULL/EXPORT/anonymous/RC4/DES/3DES/MD5 suites are
--- broken; TLS 1.0/1.1 (RFC 8996), RSA key exchange (no forward secrecy) and small curves are weak; CBC
+-- broken; TLS 1.0/1.1 (RFC 8996), RSA or static DH key exchange (no forward secrecy) and small curves are weak; CBC
 -- suites under TLS 1.2 are legacy (still safe in practice, but not what a current stack picks).
 -- One function per check, so the grading below, the Crypto scorecards and your own queries agree.
 CREATE OR REPLACE FUNCTION netsight_tls_broken_cipher AS (cipher) -> match(cipher, '(?i)NULL|EXPORT|_anon_|RC4|DES_|IDEA|MD5');
-CREATE OR REPLACE FUNCTION netsight_tls_no_fs AS (cipher) -> startsWith(cipher, 'TLS_RSA_');
+-- RSA key transport, or static (EC)DH: the session secret depends only on the server's long-term key.
+CREATE OR REPLACE FUNCTION netsight_tls_no_fs AS (cipher) -> match(cipher, '^TLS_(RSA|DH|ECDH)_');
 CREATE OR REPLACE FUNCTION netsight_tls_cbc AS (cipher) -> position(cipher, '_CBC_') > 0;
 CREATE OR REPLACE FUNCTION netsight_tls_small_curve AS (curve) -> curve IN ('secp160r1', 'secp160r2', 'secp192r1',
     'secp224r1', 'sect163k1', 'sect163r1', 'sect163r2', 'sect193r1', 'sect193r2', 'sect233k1', 'sect233r1');
@@ -674,7 +675,7 @@ CREATE OR REPLACE FUNCTION netsight_tls_issue AS (version, cipher, curve) -> mul
     version IN ('SSLv2', 'SSLv3'), 'SSL 2/3',
     netsight_tls_broken_cipher(cipher), 'broken cipher suite',
     version IN ('TLSv10', 'TLSv11', 'DTLSv10'), 'TLS 1.0/1.1',
-    netsight_tls_no_fs(cipher), 'RSA key exchange (no forward secrecy)',
+    netsight_tls_no_fs(cipher), 'no forward secrecy (RSA or static DH key exchange)',
     netsight_tls_small_curve(curve), 'small curve',
     netsight_tls_cbc(cipher), 'CBC cipher suite',
     '');
@@ -688,6 +689,36 @@ CREATE OR REPLACE FUNCTION netsight_tls_risk AS (version, cipher, curve) -> mult
 -- Post-quantum hybrid key exchange (X25519MLKEM768, the older X25519Kyber768Draft00, ...). A Zeek that
 -- doesn't know a group's name logs its code point: 4587-4589 are the ML-KEM hybrids, 25497 X25519Kyber768.
 CREATE OR REPLACE FUNCTION netsight_tls_pq AS (curve) -> match(curve, '(?i)mlkem|kyber|^unknown-(4587|4588|4589|25497)$');
+-- What the key exchange was, as a label. Zeek logs a group (curve) only for (EC)DHE in a full handshake, so
+-- without one the suite says it: TLS_RSA_* = RSA key transport (the client encrypts the secret to the
+-- certificate's key: no forward secrecy), TLS_DHE_* = finite-field DHE (Zeek doesn't log its size),
+-- TLS_DH_* / TLS_ECDH_* = static (no forward secrecy), *_anon_* = unauthenticated (broken). A resumed session reuses an earlier handshake's keys.
+CREATE OR REPLACE FUNCTION netsight_tls_kx AS (cipher, curve, resumed) -> multiIf(
+    curve != '', curve,
+    cipher = '', '',
+    position(cipher, '_anon_') > 0, 'anonymous DH',
+    startsWith(cipher, 'TLS_RSA_'), 'RSA key transport',
+    startsWith(cipher, 'TLS_DHE_'), 'DHE (finite field)',
+    startsWith(cipher, 'TLS_DH_') OR startsWith(cipher, 'TLS_ECDH_'), 'static DH',
+    resumed, 'resumed session',
+    'not logged');
+-- 'broken' | 'weak' | 'ok' | 'unknown' for the key exchange alone, and why. Quantum exposure is graded separately
+-- (netsight_tls_pq): every classical key exchange here is quantum-vulnerable.
+CREATE OR REPLACE FUNCTION netsight_tls_kx_issue AS (cipher, curve, resumed) -> multiIf(
+    cipher = '', '',
+    position(cipher, '_anon_') > 0, 'no authentication',
+    netsight_tls_no_fs(cipher), 'no forward secrecy',
+    netsight_tls_small_curve(curve), 'small curve',
+    netsight_tls_kx(cipher, curve, resumed) = 'DHE (finite field)', 'DHE group size not logged',
+    netsight_tls_kx(cipher, curve, resumed) = 'resumed session', 'keys from an earlier full handshake',
+    netsight_tls_kx(cipher, curve, resumed) = 'not logged', 'key exchange not logged',
+    '');
+CREATE OR REPLACE FUNCTION netsight_tls_kx_risk AS (cipher, curve, resumed) -> multiIf(
+    cipher = '', 'unknown',
+    netsight_tls_kx_issue(cipher, curve, resumed) = 'no authentication', 'broken',
+    netsight_tls_kx_issue(cipher, curve, resumed) IN ('no forward secrecy', 'small curve'), 'weak',
+    netsight_tls_kx_issue(cipher, curve, resumed) IN ('DHE group size not logged', 'key exchange not logged'), 'unknown',
+    'ok');
 
 -- SSH: SSH-1 and arcfour/DES/3DES/blowfish/CAST/none ciphers are broken; SHA-1 key exchange
 -- (diffie-hellman-group*-sha1), SHA-1 host-key signatures (ssh-rsa, ssh-dss) and MD5/SHA-1/96-bit MACs

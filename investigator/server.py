@@ -669,7 +669,7 @@ TLS_CHECKS = [
     ("TLS version", "No server reply (nothing negotiated)", "cipher = ''", "info"),
     ("TLS version", "Over UDP: QUIC / DTLS (always TLS 1.3 for QUIC)", "transport = 'udp'", "info"),
     ("Cipher suite", "Broken: NULL, export, anonymous, RC4, DES/3DES, MD5", "netsight_tls_broken_cipher(cipher)", "bad"),
-    ("Cipher suite", "No forward secrecy (RSA key exchange)", "netsight_tls_no_fs(cipher)", "bad"),
+    ("Cipher suite", "No forward secrecy (RSA or static DH key exchange)", "netsight_tls_no_fs(cipher)", "bad"),
     ("Cipher suite", "CBC mode", "netsight_tls_cbc(cipher)", "legacy"),
     ("Cipher suite", "AEAD (GCM, ChaCha20-Poly1305, CCM)", "match(cipher, 'GCM|CHACHA20|CCM')", "good"),
     ("Key exchange", "Post-quantum hybrid (ML-KEM)", "netsight_tls_pq(curve)", "good"),
@@ -838,11 +838,25 @@ def api_crypto(qs):
                uniqExactIf(client_mac, client_mac != '') AS devices__
         FROM netsight.tls_raw WHERE {tw} AND cipher != ''
         GROUP BY version, cipher, risk__, issue__ ORDER BY {rank('risk__')}, conns__ DESC LIMIT 200""", q.params)
+    # One row per key exchange (the group, else what the suite says: RSA key transport, DHE, resumed), with
+    # the certificate keys it relied on (RSA key transport's secret is only as safe as that key) and who used it.
     kx = ch(f"""
-        SELECT curve, netsight_tls_pq(curve) AS pq__, count() AS conns__,
-               uniqExactIf(client_mac, client_mac != '') AS devices__
-        FROM netsight.tls_raw WHERE {tw} AND cipher != ''
-        GROUP BY curve, pq__ ORDER BY conns__ DESC LIMIT 100""", q.params)
+        SELECT kx__, pq__, risk__, issue__, sum(n) AS conns__,
+               length(groupUniqArrayArray(macs)) AS devices__,
+               arraySlice(arrayFilter(x -> x != '', groupUniqArray(if(c.key_type != '',
+                   concat(upper(c.key_type), '-', toString(c.key_length)), ''))), 1, 4) AS cert_keys__,
+               arraySlice(groupUniqArrayArray(macs), 1, 6) AS macs__,
+               arrayMap(m -> netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(m), m)), macs__) AS names__
+        FROM (
+            SELECT netsight_tls_kx(cipher, curve, resumed) AS kx__, netsight_tls_pq(curve) AS pq__,
+                   netsight_tls_kx_risk(cipher, curve, resumed) AS risk__,
+                   netsight_tls_kx_issue(cipher, curve, resumed) AS issue__, cert_fp, count() AS n,
+                   groupUniqArrayIf(client_mac, client_mac != '') AS macs
+            FROM netsight.tls_raw WHERE {tw} AND cipher != ''
+            GROUP BY kx__, pq__, risk__, issue__, cert_fp
+        ) AS t LEFT JOIN (SELECT fingerprint, key_type, key_length FROM netsight.x509_raw FINAL) AS c
+            ON c.fingerprint = t.cert_fp
+        GROUP BY kx__, pq__, risk__, issue__ ORDER BY {rank('risk__')}, conns__ DESC LIMIT 100""", q.params)
     ssh = ch(f"""
         SELECT client_mac AS mac, {CLIENT_DEVICE} AS device__, any(vlan) AS vlan__,
                replaceOne(toString(server_ip), '::ffff:', '') AS addr, server_port AS port,
@@ -2405,7 +2419,7 @@ SQL (the sql tool): ClickHouse, read-only, one SELECT, at most 200 rows. Tables 
   The rollups are SummingMergeTree: always sum() their counters with GROUP BY.
 - intel: indicator, kind ('ip' or 'domain'), listed, verdict, reputation, feeds, checked (one row per check: argMax(x, checked) for the latest).
 - first_seen: dim ('ip', 'domain', 'host', 'org', 'cc', 'port', 'svcport', 'device', 'rdevice'), key, first, last (min(first), max(last) GROUP BY dim, key).
-- tls_raw (45 days; empty without Zeek TLS logs): ts, client_mac, client_host, client_ip, vlan, server_ip, server_port, server_vlan ('' = internet), server_name (SNI), version ('TLSv13', 'TLSv12', 'TLSv10'...; '' = no server reply), cipher, curve (key-exchange group), established, cert_fp. netsight_tls_risk(version, cipher, curve) is 'broken', 'weak', 'legacy', 'ok' or 'unknown'; netsight_tls_issue(...) says why; netsight_tls_pq(curve) is true for post-quantum key exchange. tls_1d (13 months, daily, SummingMergeTree): day, vlan, mac, host, server, server_vlan, version, cipher, curve, conns, established.
+- tls_raw (45 days; empty without Zeek TLS logs): ts, client_mac, client_host, client_ip, vlan, server_ip, server_port, server_vlan ('' = internet), server_name (SNI), version ('TLSv13', 'TLSv12', 'TLSv10'...; '' = no server reply), cipher, curve (key-exchange group), established, cert_fp. netsight_tls_risk(version, cipher, curve) is 'broken', 'weak', 'legacy', 'ok' or 'unknown'; netsight_tls_issue(...) says why; netsight_tls_pq(curve) is true for post-quantum key exchange. curve is '' when no group was negotiated, so use netsight_tls_kx(cipher, curve, resumed) for the key exchange itself: the group, else 'RSA key transport' (TLS_RSA_* suites: no forward secrecy; its strength is the certificate key's, from x509_raw), 'DHE (finite field)', 'static DH' or 'resumed session'; netsight_tls_kx_risk(cipher, curve, resumed) / netsight_tls_kx_issue(...) grade it. tls_1d (13 months, daily, SummingMergeTree): day, vlan, mac, host, server, server_vlan, version, cipher, curve, conns, established.
 - ssh_raw: ts, client_mac, client_ip, vlan, server_ip, server_port, server_vlan, version, client, server (software), kex_alg, cipher_alg, mac_alg, host_key_alg, auth_success. netsight_ssh_risk(version, kex_alg, cipher_alg, mac_alg, host_key_alg) / netsight_ssh_issue(same) grade it.
 - x509_raw (TLS 1.2 and older only; read with FINAL): fingerprint (= tls_raw.cert_fp), subject, issuer, key_type, key_length, sig_alg, not_after, is_ca."""
 

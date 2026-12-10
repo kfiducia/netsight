@@ -177,8 +177,21 @@ class TestSchemaAndDashboard(unittest.TestCase):
 
     def test_grading_functions_defined(self):
         for fn in ("netsight_tls_issue", "netsight_tls_risk", "netsight_tls_pq", "netsight_ssh_issue",
-                   "netsight_ssh_risk", "netsight_ssh_pq", "netsight_cert_issue"):
+                   "netsight_ssh_risk", "netsight_ssh_pq", "netsight_cert_issue", "netsight_tls_kx",
+                   "netsight_tls_kx_risk", "netsight_tls_kx_issue"):
             self.assertIn(f"CREATE OR REPLACE FUNCTION {fn} AS", self.schema)
+
+    def test_key_exchange_without_a_group_is_named(self):
+        """RSA key transport and DHE log no curve: the label comes from the suite, and RSA/static DH are weak."""
+        kx = self.schema[self.schema.index("FUNCTION netsight_tls_kx AS"):]
+        kx = kx[:kx.index(";")]
+        for label in ("'RSA key transport'", "'DHE (finite field)'", "'static DH'", "'resumed session'"):
+            self.assertIn(label, kx)
+        self.assertLess(kx.index("TLS_RSA_"), kx.index("resumed,"))   # a resumed RSA session is still RSA
+        nofs = self.schema[self.schema.index("FUNCTION netsight_tls_no_fs AS"):].split(";")[0]
+        self.assertIn("RSA|DH|ECDH", nofs)
+        risk = self.schema[self.schema.index("FUNCTION netsight_tls_kx_risk AS"):].split(";")[0]
+        self.assertIn("'no forward secrecy'", risk)
 
     def test_crypto_dashboard(self):
         panels = self.build.crypto_panels
