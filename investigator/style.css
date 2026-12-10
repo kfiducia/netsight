@@ -94,6 +94,7 @@ button.kpi:hover, button.kpi:focus-visible { border-color: var(--accent); }
 
 /* ── tables ── */
 .tablewrap { overflow-x: auto; }
+.panel.scroll .tablewrap { max-height: min(70vh, 640px); overflow: auto; }   /* long lists scroll inside their panel */
 table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
 th { text-align: left; font: 500 11px var(--f-ui); letter-spacing: .06em; text-transform: uppercase; color: var(--muted);
   padding: 7px 8px; border-bottom: 1px solid var(--line-2); position: sticky; top: 0; background: var(--panel); cursor: pointer; white-space: nowrap; user-select: none; }

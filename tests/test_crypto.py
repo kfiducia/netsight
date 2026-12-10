@@ -297,6 +297,26 @@ class TestInvestigatorCryptoTab(unittest.TestCase):
         self.assertIs(self.server.ROUTES["/api/crypto"], self.server.api_crypto)
         self.assertIn("crypto", self.server.ASK_TOOLS)
 
+    def test_quantum_tab(self):
+        """The Quantum tab: wired (route, tab button, view, Ask context), every section returned, TLS and SSH both
+        read, and its post-quantum reference set ignores the page filters like the Crypto tab's."""
+        self.assertIs(self.server.ROUTES["/api/quantum"], self.server.api_quantum)
+        self.assertIn("quantum", self.server.ASK_VIEW_TABS)
+        with open(os.path.join(REPO_ROOT, "investigator", "index.html")) as f:
+            self.assertIn('data-t="quantum"', f.read())
+        with open(os.path.join(REPO_ROOT, "investigator", "app.js")) as f:
+            self.assertIn("quantum: viewQuantum", f.read())
+        d = self.server.api_quantum({"f": ["device:=:02:00:00:00:00:21"]})
+        self.assertEqual(set(d), {"summary", "bucket", "trend", "devices", "servers", "ssh_servers", "connections",
+                                  "ignored", "ignored_ssh"})
+        sqls = [s for s, _ in self.calls]
+        self.assertTrue(any("FROM netsight.ssh_raw" in s for s in sqls))
+        conn = next(s for s in sqls if "AS offers_pq__" in s and "tls_raw" in s)
+        ref = conn[conn.index("IN (SELECT"):]
+        ref = ref[:ref.index("netsight_tls_pq(curve))")]
+        self.assertNotIn("client_mac = {", ref)          # other devices still count as post-quantum evidence
+        self.assertIn("client_mac = {", conn)              # but the rows themselves are filtered
+
 
 class TestLokiLag(Captured):
     def test_lag_option(self):

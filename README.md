@@ -308,7 +308,11 @@ filters (device, VLAN, and the server's IP, hostname, domain or port; `lip` is t
 over time, devices and servers on old crypto, your own TLS servers, cipher suites, key exchange, SSH sessions,
 certificates, devices and servers that aren't post-quantum (with who lacks it: the device, some apps on it, or
 the site, worked out from which devices and servers do post-quantum with anyone else), and unencrypted
-protocols, worst first. The Grafana
+protocols, worst first. The **Quantum** tab is the post-quantum view on its own: TLS and SSH connections
+that used classical key exchange (what could be recorded now and decrypted later), the post-quantum share over
+time, devices with who lacks it, TLS servers/sites and SSH servers that never negotiated post-quantum, and each
+classical connection (device, destination, key exchange) marked by whether that destination did post-quantum
+with another device. The Grafana
 **Netsight — Crypto** dashboard has the same plus a 13-month trend: the shares of TLS 1.3 and post-quantum key exchange, devices and
 servers on old crypto, your own TLS services (NAS, printer and camera UIs) and the worst they negotiated,
 cipher suites, key-exchange groups, a 13-month trend, every SSH session, certificates, and connections to

@@ -527,6 +527,12 @@ function stacked(el, rows, bucket, order, colors) {
   c.on("click", (p) => { const t = p.value[0] / 1000; S.r = null; S.from = t - bucket; S.to = t + 2 * bucket; writeState(); render(); });
 }
 
+// Who lacks post-quantum (server.py PQ_CAUSE_DEVICE and the server rows' cause), as badges with an explanation.
+const PQ_CAUSE = {"device": ["bad", "DEVICE?", "Classical even with servers that do post-quantum with your other devices: this device's TLS stack likely lacks it"], "some apps": ["new", "SOME APPS?", "Uses post-quantum, but some apps on it went classical with servers that offer it: an older library in those apps"], "sites": ["mut", "SITES", "Its classical connections all went to sites that never negotiated post-quantum: the sites don't offer it"], "untested": ["mut", "UNTESTED", "Never used post-quantum, but none of the sites it talks to offer it, so its own support can't be seen yet"], "ssh only": ["mut", "SSH", "No TLS seen; its SSH sessions used classical key exchange"]};
+const PQ_CAUSE_SERVER = { server: ["bad", "SERVER?", "Devices that use post-quantum elsewhere got classical from this server: it likely doesn't offer it (or only an older app on those devices talked to it)"],
+  unclear: ["mut", "UNCLEAR", "None of its clients used post-quantum anywhere, so it could be the clients"] };
+const cause = (c, m) => { const x = m[c] || ["mut", c, ""]; return `<span class="badge ${x[0]}" title="${esc(x[2])}">${esc(x[1])}</span>`; };
+
 async function viewCrypto(m) {
   m.innerHTML = `<div class="kpis" id="ckpis"><div class="loading sm">Loading…</div></div><div id="cbody">${LOADING}</div>`;
   const d = await api("crypto");
@@ -580,8 +586,6 @@ async function viewCrypto(m) {
     : r.level === "good" ? '<span class="dim">good</span>' : '<span class="dim">info</span>');
   scB.innerHTML = `<div class="tablewrap"><table class="score"><thead><tr><th>Area</th><th>Check</th><th>Status</th><th class="num">Connections</th><th class="num">Devices</th></tr></thead><tbody>${
     d.scorecard.map((r, i) => `<tr class="${r.level === "bad" && r.conns ? "hit" : ""}"><td>${i && d.scorecard[i - 1].area === r.area ? "" : `<b>${esc(r.area)}</b>`}</td><td>${esc(r.check)}</td><td>${status(r)}</td><td class="num">${num(r.conns)}</td><td class="num">${num(r.devices)}</td></tr>`).join("")}</tbody></table></div>`;
-  const PQ_CAUSE = {"device": ["bad", "DEVICE?", "Classical even with servers that do post-quantum with your other devices: this device's TLS stack likely lacks it"], "some apps": ["new", "SOME APPS?", "Uses post-quantum, but some apps on it went classical with servers that offer it: an older library in those apps"], "sites": ["mut", "SITES", "Its classical connections all went to sites that never negotiated post-quantum: the sites don't offer it"], "untested": ["mut", "UNTESTED", "Never used post-quantum, but none of the sites it talks to offer it, so its own support can't be seen yet"]};
-  const cause = (c, m) => { const x = m[c] || ["mut", c, ""]; return `<span class="badge ${x[0]}" title="${esc(x[2])}">${esc(x[1])}</span>`; };
   table(npdB, d.nonpq_devices, [
     C.dev, C.vlan,
     { h: "Who lacks it", k: "cause", v: (r) => -["device", "some apps", "untested", "sites"].indexOf(r.cause)   /* descending sort: device first */, f: (r) => cause(r.cause, PQ_CAUSE) },
@@ -594,8 +598,7 @@ async function viewCrypto(m) {
     { h: "Server", k: "server", f: (r) => serverEnt(r.server) },
     { h: "Port", k: "port", f: (r) => ent("port", r.port, null, "", "tcp") },
     { h: "Where", f: (r) => (r.server_vlan ? ent("vlan", r.server_vlan) : '<span class="dim">internet</span>') },
-    { h: "Who lacks it", k: "cause", f: (r) => cause(r.cause, { server: ["bad", "SERVER?", "Devices that use post-quantum elsewhere got classical from this server: it likely doesn't offer it (or only an older app on those devices talked to it)"],
-      unclear: ["mut", "UNCLEAR", "None of its clients used post-quantum anywhere, so it could be the clients"] }) },
+    { h: "Who lacks it", k: "cause", f: (r) => cause(r.cause, PQ_CAUSE_SERVER) },
     { h: "Groups", f: (r) => chips(r.groups, (g) => `<code>${esc(g || "none")}</code>`) },
     { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
     { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) }, C.last,
@@ -681,6 +684,80 @@ async function viewCrypto(m) {
     { h: "To", f: (r) => (r.internal ? "your network" : '<span class="dim">internet</span>') },
     { h: "Servers", f: (r) => chips(r.servers, (x) => (r.internal ? `<span>${esc(x)}</span>` : serverEnt(x))) },
     { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) }, C.bytes, C.last,
+  ], "conns");
+}
+
+// ── Quantum (what isn't protected by post-quantum key exchange; server.py api_quantum) ─────────────────
+async function viewQuantum(m) {
+  m.innerHTML = `<div class="kpis" id="qkpis"><div class="loading sm">Loading…</div></div><div id="qbody">${LOADING}</div>`;
+  const d = await api("quantum");
+  if (!m.isConnected) return;
+  const s = d.summary;
+  const kpis = [
+    ["Post-quantum TLS", `${num(s.pq)} <small>${share(s.pq, s.handshakes)}</small>`, ""],
+    ["Classical TLS", `${num(s.nonpq)} <small>${share(s.nonpq, s.handshakes)}</small>`, s.nonpq ? "bad" : "ok"],
+    ["Devices with classical TLS", `${num(s.nonpq_devices)} <small>of ${num(s.devices)}</small>`, s.nonpq_devices ? "bad" : "ok"],
+    ["Devices never post-quantum", num(s.never_pq_devices), s.never_pq_devices ? "bad" : "ok"],
+    ["Servers never post-quantum", num(s.never_pq_servers), s.never_pq_servers ? "bad" : "ok"],
+    ["Classical SSH", `${num(s.ssh_nonpq)} <small>of ${num(s.ssh)}</small>`, s.ssh_nonpq ? "bad" : "ok"]];
+  m.querySelector("#qkpis").innerHTML = kpis.map(([l, v, c]) => `<div class="kpi"><div class="l">${l}</div><div class="v ${c}">${v}</div></div>`).join("");
+  const body = m.querySelector("#qbody");
+  if (!s.handshakes && !s.ssh) {
+    body.innerHTML = `<div class="empty">No TLS or SSH handshakes in this range. They come from Zeek's ssl.log / ssh.log (README, "TLS and SSH crypto").</div>`;
+    return;
+  }
+  const notes = [d.ignored.length && `TLS: ${d.ignored.map(esc).join(", ")}`, d.ignored_ssh.length && `SSH: ${d.ignored_ssh.map(esc).join(", ")}`].filter(Boolean);
+  body.innerHTML = (notes.length ? `<p class="dim">Filters not applied (${notes.join("; ")}).</p>` : "") +
+    `<p class="dim">A connection without post-quantum key exchange (x25519, P-256, RSA, finite-field DHE) is safe today, but someone who records it can decrypt it once a large quantum computer exists ("harvest now, decrypt later"). NIST IR 8547 deprecates 112-bit classical crypto after 2030 and disallows all of it after 2035. Post-quantum here means a hybrid key exchange (X25519MLKEM768; for SSH mlkem768x25519 or sntrup761x25519). Certificates and signatures only need replacing before such a computer exists: they're on the Crypto tab.</p>` +
+    `<div class="panel"><h3>Post-quantum vs classical connections <span class="ctl dim">click a bar to zoom</span></h3><div class="chart" id="qtrend">${LOADING}</div></div>` +
+    panel("Devices <span class='dim'>(that used classical key exchange; who lacks post-quantum: the device, some apps on it, or the sites)</span>") +
+    `<div class="grid2">${panel("Servers and sites: TLS <span class='dim'>(never negotiated post-quantum with anyone)</span>")}${panel("Servers: SSH <span class='dim'>(never negotiated post-quantum)</span>")}</div>` +
+    panel("Classical connections <span class='dim'>(device → destination and key exchange, most first)</span>");
+  const [devB, srvB, sshB, connB] = body.querySelectorAll(".panel .body");
+  for (const b of [devB, srvB, sshB, connB]) b.closest(".panel").classList.add("scroll");
+  const QCOL = { "TLS post-quantum": "#4cc3d9", "SSH post-quantum": "#8fd694", "TLS classical": "#f0a35e", "SSH classical": "#e8c547" };
+  if (d.trend.length) stacked(body.querySelector("#qtrend"), d.trend, d.bucket, Object.keys(QCOL), QCOL);
+  else body.querySelector("#qtrend").innerHTML = '<div class="empty">No handshakes</div>';
+  const where = (v) => (v ? ent("vlan", v) : '<span class="dim">internet</span>');
+  table(devB, d.devices, [
+    C.dev, C.vlan,
+    { h: "Who lacks it", k: "cause", v: (r) => -["device", "some apps", "untested", "sites", "ssh only"].indexOf(r.cause), f: (r) => cause(r.cause, PQ_CAUSE) },
+    { h: "TLS post-quantum", k: "pq", cls: "num", f: (r) => (!r.handshakes ? '<span class="dim">—</span>' : r.pq ? share(r.pq, r.handshakes) : '<span class="badge bad" title="This device never used post-quantum key exchange for TLS">NEVER</span>') },
+    { h: "Classical TLS", k: "nonpq", cls: "num", f: (r) => num(r.nonpq) },
+    { h: "…to PQ-capable sites", k: "to_pq_servers", cls: "num", f: (r) => num(r.to_pq_servers) },
+    { h: "Classical SSH", k: "ssh_nonpq", cls: "num", f: (r) => (r.ssh_nonpq || r.ssh_pq ? `${num(r.ssh_nonpq)} <span class="dim">of ${num(r.ssh_nonpq + r.ssh_pq)}</span>` : '<span class="dim">—</span>') },
+    { h: "Classical with", f: (r) => chips(r.servers, serverEnt) }, C.last,
+  ], "cause");
+  table(srvB, d.servers, [
+    { h: "Server", k: "server", f: (r) => serverEnt(r.server) },
+    { h: "Port", k: "port", f: (r) => ent("port", r.port, null, "", "tcp") },
+    { h: "Where", f: (r) => where(r.server_vlan) },
+    { h: "Who lacks it", k: "cause", f: (r) => cause(r.cause, PQ_CAUSE_SERVER) },
+    { h: "Groups", f: (r) => chips(r.groups, (g) => `<code>${esc(g || "none")}</code>`) },
+    { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
+    { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) }, C.last,
+  ], "devices");
+  table(sshB, d.ssh_servers, [
+    { h: "Server", k: "addr", f: (r) => (r.device ? `<b>${esc(r.device)}</b> ` : "") + ent("ip", r.addr) },
+    { h: "Port", k: "port", f: (r) => ent("port", r.port, null, "", "tcp") },
+    { h: "Where", f: (r) => where(r.server_vlan) },
+    { h: "Software", f: (r) => `<span class="dim">${esc(r.software || "?")}</span>` },
+    { h: "Key exchange", f: (r) => chips(r.kex, (k) => `<code>${esc(k)}</code>`) },
+    { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
+    { h: "Sessions", k: "sessions", cls: "num", f: (r) => num(r.sessions) }, C.last,
+  ], "devices");
+  connB.innerHTML = '<p class="dim">"Device?" = this destination did post-quantum with another device in range, so the gap is on this device (or the app that made the connection). "Site" = the destination never did post-quantum with anyone.</p><div></div>';
+  table(connB.lastElementChild, d.connections, [
+    { h: "Protocol", k: "proto", f: (r) => `<b>${esc(r.proto)}</b>` + (r.transport === "udp" ? ' <span class="badge mut" title="QUIC or DTLS">UDP</span>' : "") },
+    C.dev,
+    { h: "Destination", k: "dest", f: (r) => (r.dest_mac ? devEnt(r.dest_mac, r.dest_device) + " " : "") + serverEnt(r.dest) },
+    { h: "Port", k: "port", f: (r) => ent("port", r.port, null, "", r.transport || "tcp") },
+    { h: "Where", f: (r) => where(r.dest_vlan) },
+    { h: "Key exchange", k: "kx", f: (r) => `<code>${esc(r.kx || "?")}</code>` },
+    { h: "Who lacks it", k: "offers_pq", f: (r) => (r.offers_pq
+      ? '<span class="badge bad" title="This destination negotiated post-quantum with another device in range: the gap is this device or app">DEVICE?</span>'
+      : '<span class="badge mut" title="This destination never negotiated post-quantum with any device in range">SITE</span>') },
+    { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) }, C.last,
   ], "conns");
 }
 
@@ -1192,7 +1269,7 @@ async function viewAsk(m) {
 
 // ── shell ──────────────────────────────────────────────────────────────────────────────────
 function toast(msg, ms = 3500) { const t = document.getElementById("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), ms); }
-const VIEWS = { overview: viewOverview, connections: viewConnections, remotes: (m) => viewRemotes(m), devices: (m) => viewRemotes(m, "device"), dns: viewDNS, crypto: viewCrypto, alerts: viewAlerts, hunt: viewHunt, ask: viewAsk };
+const VIEWS = { overview: viewOverview, connections: viewConnections, remotes: (m) => viewRemotes(m), devices: (m) => viewRemotes(m, "device"), dns: viewDNS, crypto: viewCrypto, quantum: viewQuantum, alerts: viewAlerts, hunt: viewHunt, ask: viewAsk };
 let renderSeq = 0, askDrawnTab = null;
 async function render() {
   const seq = ++renderSeq;
