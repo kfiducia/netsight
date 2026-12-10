@@ -148,6 +148,7 @@ interval = 300
 # name = "zeek_ssl"
 # source = "loki"                       # {logtype="zeek_ssl"}
 # parser = "zeek_ssl"
+# lag = 900                             # Zeek writes QUIC's lines when the connection ends; read 15 min behind
 #
 # [[ingest]]
 # name = "zeek_ssh"
@@ -166,4 +167,5 @@ interval = 300
 # name = "zeek_smb"
 # source = "loki"
 # parser = "zeek_smb"
+# lag = 900                             # SMB lines are written when the connection ends
 # (and the same for zeek_kerberos, zeek_ntlm, zeek_rdp, zeek_snmp)

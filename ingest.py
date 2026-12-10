@@ -11,7 +11,8 @@ Each entry is a source feeding a parser (dns_parsers.py):
     {"name": "pihole", "source": "pihole_api", "url": "http://pi.hole", "password_env": "PIHOLE_PASSWORD"}
 
   name       stored as dns_raw.sensor (and the AppID tables' sensor); also the default Loki logtype
-  source     loki         read [cursor, now - LAG) from Loki with `selector` (default {logtype="<name>"})
+  source     loki         read [cursor, now - lag) from Loki with `selector` (default {logtype="<name>"}); `lag`
+                          (seconds, default LAG_SECONDS) for logs whose lines arrive dated well in the past
              file         tail a log file (follows rotation); path "-" reads stdin (for trying it out locally)
              snapshot     re-read a whole file every `interval` seconds (default 300), e.g. a DHCP leases file
              adguard_api  poll AdGuard Home's GET /control/querylog every `interval` s (default 30); basic auth
@@ -149,7 +150,7 @@ def ms_cut(ms):
 
 # Keys the sources consume; everything else in an [[ingest]] entry is a parser option.
 SOURCE_KEYS = {"name", "source", "parser", "path", "selector", "interval", "url", "username", "password_env",
-               "verify_tls", "timeout", "page_size"}
+               "verify_tls", "timeout", "page_size", "lag"}
 
 
 class Source:
@@ -179,6 +180,10 @@ class LokiSource(Source):
     def __init__(self, cfg):
         super().__init__(cfg)
         self.selector = cfg.get("selector") or '{logtype="%s"}' % self.name
+        # How far behind now to read. A Loki source never looks back, so a line the forwarder dates with an
+        # older record time than the cursor is skipped: Zeek writes a QUIC connection's ssl.log line when the
+        # connection ends (minutes after its ts), and SMB / SNMP lines come late too. Such sources set `lag`.
+        self.lag = float(cfg.get("lag", LAG_S))
         self.pos = None
 
     def pull(self, start, end):
@@ -204,7 +209,7 @@ class LokiSource(Source):
                 return False
             log(f"{self.name}: resuming from {ts_str(self.pos)}")
         start = self.pos
-        end = min(time.time() - LAG_S, start + MAX_WINDOW_S)
+        end = min(time.time() - self.lag, start + MAX_WINDOW_S)
         if end <= start:
             return False
         try:
@@ -218,7 +223,7 @@ class LokiSource(Source):
         self.pos = max(last, start + 0.001) if full else end
         if rows:
             log(f"{self.name}: +{len(rows)} rows, cursor {ts_str(self.pos)}")
-        return full or end < time.time() - LAG_S - 1
+        return full or end < time.time() - self.lag - 1
 
 
 class FileSource(Source):
@@ -623,6 +628,10 @@ def validate(cfgs):
                              "(leave parser out)")
         if c["source"] in API_SOURCES:
             _validate_api(c)
+        lag = c.get("lag")
+        if lag is not None and (c["source"] != "loki" or isinstance(lag, bool) or not isinstance(lag, (int, float))
+                                or not 0 < lag <= 86400):
+            raise ValueError(f"ingest {c['name']}: lag is for loki sources: seconds, more than 0 and at most 86400")
         if c["source"] in ("file", "snapshot") and not c.get("path"):
             raise ValueError(f"ingest {c['name']}: a {c['source']} source needs a path")
         if c["source"] == "snapshot" and PARSERS[c["parser"]].table != "hostmap":

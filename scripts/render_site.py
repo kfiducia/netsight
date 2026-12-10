@@ -169,7 +169,7 @@ def load(path):
             "intel": load_intel(raw.get("intel", {})), **urls}
 
 
-INGEST_KEYS = {"name", "source", "parser", "path", "selector", "interval", "tz", "hold",
+INGEST_KEYS = {"name", "source", "parser", "path", "selector", "interval", "tz", "hold", "lag",
                # adguard_api / pihole_api: password_env is the NAME of an env var, never the password
                "url", "username", "password_env", "verify_tls", "timeout", "page_size"}
 
