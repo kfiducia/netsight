@@ -769,7 +769,7 @@ async function apiPost(path, body) {
   return out;
 }
 // Model output is untrusted text: escape everything, then allow only **bold** headings.
-const answerHtml = (text) => esc(text).replace(/\*\*([^*\n]{1,80})\*\*/g, "<b>$1</b>");
+const answerHtml = (text) => esc(text).replace(/\*\*([^*\n]{1,240})\*\*/g, "<b>$1</b>");
 async function explain(t, v, refresh = false) {
   const el = document.getElementById("explain");
   if (!el) return;
@@ -803,11 +803,11 @@ const presets = () => Object.assign(Object.fromEntries((SITE.llm_presets || []).
 async function openSettings() {
   const dr = document.getElementById("drawer"), body = document.getElementById("drawer-body");
   dr.hidden = false;
-  body.innerHTML = `<div class="kind">settings</div><h2>AI explanations</h2><div class="loading">Loading…</div>`;
+  body.innerHTML = `<div class="kind">settings</div><h2>AI settings</h2><div class="loading">Loading…</div>`;
   let s;
   try { s = (await fetch("api/settings").then((x) => x.json())).llm; } catch (e) { unload(body); body.innerHTML += err(e); return; }
-  body.innerHTML = `<div class="kind">settings</div><h2>AI explanations</h2>
-    <p class="dim">“What is it?” sends a fact sheet about one IP, domain, network or device to an OpenAI-compatible chat API and shows its plain-English explanation. Saved for <b>${esc(document.getElementById("who").textContent || "you")}</b> only.</p>
+  body.innerHTML = `<div class="kind">settings</div><h2>AI settings</h2>
+    <p class="dim">“What is it?” sends a fact sheet about one IP, domain, network or device to an OpenAI-compatible chat API and shows its plain-English explanation. <b>Ask</b> sends your question, then lets the model run read-only queries and sends it their results; it needs a model that supports tool calling. Saved for <b>${esc(document.getElementById("who").textContent || "you")}</b> only.</p>
     <p class="presets">Start from: ${Object.entries(presets()).map(([k, p]) => `<button class="ghost" type="button" data-preset="${k}">${esc(p[0])}</button>`).join("")}</p>
     <form id="llmform" class="settings" autocomplete="off">
       <label>Base URL <input name="base_url" value="${esc(s.base_url)}" placeholder="not set: pick a preset above" spellcheck="false"></label>
@@ -822,7 +822,7 @@ async function openSettings() {
     <p class="dim small">The URL must be the API base (ending in <code>/v1</code> for Ollama and llama.cpp); the app calls <code>{base}/chat/completions</code>. Addresses inside the cluster are refused.</p>`;
   const f = document.getElementById("llmform"), status = document.getElementById("llm-status");
   const note = (remote) => (document.getElementById("remote-note").innerHTML = remote
-    ? '<p class="warn">This is a cloud API. Each “What is it?” sends that item\'s hostnames, IPs, device names and traffic volumes to it.</p>' : "");
+    ? '<p class="warn">This is a cloud API. Each “What is it?” sends that item\'s hostnames, IPs, device names and traffic volumes to it, and each Ask sends your question and the results of every query the model runs (device names, hostnames, DNS lookups, traffic).</p>' : "");
   note(s.remote);
   body.querySelectorAll("[data-preset]").forEach((b) => (b.onclick = () => {
     const p = presets()[b.dataset.preset];
@@ -850,9 +850,109 @@ async function openSettings() {
   };
 }
 
+// ── Ask ────────────────────────────────────────────────────────────────────────────────────
+// A question answered by the user's LLM calling Netsight's read-only queries (POST /api/ask). The thread
+// lives in this tab's sessionStorage; each answer keeps the steps behind it (tools, SQL, rows), shown
+// under it, because the model can be misled or wrong and the rows are what to check it against.
+const ASK_KEY = "netsight-ask";
+const ASK_EXAMPLES = ["Which device uploaded the most in the last 24 hours, and to where?",
+  "Did anything talk to a host on my threat lists this week?", "What was going on at 3 a.m. last night?",
+  "Which devices use DNS servers that aren't mine?", "Is anything beaconing to the internet?"];
+let askThread = (() => { try { return JSON.parse(sessionStorage.getItem(ASK_KEY)) || []; } catch (_) { return []; } })();
+// The question in flight ({q, started}), or null. Module-level, so a re-render while it runs (a range
+// click, the network-names redraw) draws it again, and the answer lands in whichever Ask view is showing.
+let askPending = null;
+function askSave() {
+  // The newest 20 turns, with rows kept only in the newest 5: rows are most of the size.
+  const keep = askThread.slice(-20).map((t, i, a) => (i >= a.length - 5 || !t.steps ? t
+    : { ...t, steps: t.steps.map(({ rows, plain_dns, dns_over_tls, facts, ...s }) => s) }));
+  try { sessionStorage.setItem(ASK_KEY, JSON.stringify(keep)); } catch (_) { /* full or blocked: the thread just won't survive a reload */ }
+}
+// Draw the thread into the Ask view on screen, if there is one.
+function askDraw(scroll = false) {
+  const thread = document.getElementById("ask-thread");
+  if (!thread) return;
+  thread.innerHTML = askThread.map((t) => `<div class="turn">${askTurn(t)}</div>`).join("") + (askPending
+    ? `<div class="turn pending"><div class="q">${esc(askPending.q)}</div><div class="loading">Working on it… <span class="elapsed">${Math.round((Date.now() - askPending.started) / 1000)}s</span><div class="dim small">The model plans, runs queries, then answers: usually 20 s to 2 min.</div></div></div>` : "");
+  thread.querySelectorAll(".ask-set").forEach((b) => (b.onclick = openSettings));
+  if (askThread.length || askPending) document.querySelector(".ask-examples")?.remove();
+  const go = document.getElementById("ask-go");
+  if (go) go.disabled = !!askPending;
+  if (scroll) thread.lastElementChild?.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+async function askSubmit(text) {
+  if (!text || askPending) return;
+  askPending = { q: text, started: Date.now() };
+  document.querySelector(".ask-examples")?.remove();
+  askDraw(true);
+  const tick = setInterval(() => {
+    const s = document.querySelector("#ask-thread .pending .elapsed");
+    if (s && askPending) s.textContent = Math.round((Date.now() - askPending.started) / 1000) + "s";
+  }, 1000);
+  const history = askThread.filter((t) => !t.error).slice(-4).map((t) => ({ q: t.q, a: t.a.slice(0, 2000) }));
+  let turn;
+  try {
+    const d = await apiPost("ask", { question: text, history, tz_offset: -new Date().getTimezoneOffset() });
+    turn = { q: text, a: d.answer, steps: d.steps || [], model: d.model, remote: d.remote, ms: d.ms };
+  } catch (x) { turn = { q: text, error: x.message || String(x) }; }
+  clearInterval(tick);
+  askPending = null;
+  askThread.push(turn); askSave();
+  const q = document.getElementById("ask-q");
+  if (q && q.value.trim() === text) q.value = "";
+  askDraw(true);
+}
+const askCell = (v) => (v == null ? "" : Array.isArray(v) ? esc(v.join(", ")) : typeof v === "object" ? esc(JSON.stringify(v)) : esc(v));
+function askRows(rows) {
+  if (!rows || !rows.length) return '<div class="dim small">No rows</div>';
+  const cols = [...new Set(rows.slice(0, 20).flatMap((r) => Object.keys(r)))].slice(0, 12);
+  return `<div class="tablewrap"><table><thead><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${
+    rows.map((r) => `<tr>${cols.map((c) => `<td>${askCell(r[c])}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+}
+const askArgs = (a) => Object.entries(a || {}).map(([k, v]) => `${esc(k)}=${esc(typeof v === "string" ? v : JSON.stringify(v))}`).join(" · ");
+function askStep(s) {
+  const status = s.error ? '<span class="badge bad">ERROR</span>' : s.row_count != null ? `${num(s.row_count)} row${s.row_count === 1 ? "" : "s"}` : "done";
+  let body = "";
+  if (s.tool === "sql") body += `<pre>${esc(s.sql || s.args?.query || "")}</pre>`;
+  if (s.error) body += `<div class="err">${esc(s.error)}</div>`;
+  if (s.note) body += `<div class="dim small">${esc(s.note)}</div>`;
+  if (s.rows) body += askRows(s.rows);
+  if (s.totals) body += askRows([s.totals]);
+  if (s.plain_dns) body += '<div class="dim small">Plain DNS</div>' + askRows(s.plain_dns);
+  if (s.dns_over_tls) body += '<div class="dim small">DNS-over-TLS</div>' + askRows(s.dns_over_tls);
+  if (s.facts) body += `<pre>${esc(JSON.stringify(s.facts, null, 1))}</pre>`;
+  return `<details class="step"><summary><b>${esc(s.tool)}</b> <span class="dim">${s.tool === "sql" ? "" : askArgs(s.args)} · ${status} · ${((s.ms || 0) / 1000).toFixed(1)}s</span></summary>${body}</details>`;
+}
+function askTurn(t) {
+  const q = `<div class="q">${esc(t.q)}</div>`;
+  if (t.error) return q + err(t.error) + (/AI settings/.test(t.error) ? '<button class="ghost ask-set">AI settings</button>' : "");
+  const n = t.steps.length;
+  const meta = `${esc(t.model)}${t.remote ? ' · <span class="badge new" title="A cloud API answered: your question and every query result below left your network">CLOUD</span>' : ""} · ${(t.ms / 1000).toFixed(1)}s · ${n} quer${n === 1 ? "y" : "ies"}`;
+  return q + `<div class="a"><div class="answer">${answerHtml(t.a)}</div><div class="dim small">${meta} · AI-written from the queries below; it can be wrong.</div>
+    ${n ? `<details class="steps"><summary>How this was worked out (${n} step${n === 1 ? "" : "s"})</summary>${t.steps.map(askStep).join("")}</details>` : ""}</div>`;
+}
+async function viewAsk(m) {
+  m.innerHTML = `<div class="ask"><div id="ask-thread"></div>
+    <form id="ask-form" class="ask-form" autocomplete="off">
+      <textarea id="ask-q" rows="2" maxlength="1000" aria-label="Your question" placeholder="Ask about your network’s traffic, e.g. “What did the smart plugs talk to yesterday?”"></textarea>
+      <div class="actions"><button type="submit" id="ask-go">Ask</button>${askThread.length ? '<button type="button" class="ghost" id="ask-new">New conversation</button>' : ""}
+        <span class="dim small">Your LLM (AI settings) runs read-only queries over all of Netsight's data, not just the filters above, and shows its work.</span></div>
+    </form>
+    ${askThread.length ? "" : `<div class="ask-examples">${ASK_EXAMPLES.map((e) => `<button type="button" class="ghost">${esc(e)}</button>`).join("")}</div>`}</div>`;
+  const f = m.querySelector("#ask-form"), q = m.querySelector("#ask-q");
+  askDraw();
+  m.querySelectorAll(".ask-examples button").forEach((b) => (b.onclick = () => { q.value = b.textContent; f.requestSubmit(); }));
+  const nb = m.querySelector("#ask-new");
+  if (nb) nb.onclick = () => { if (!askPending) { askThread = []; askSave(); render(); } };
+  // Enter sends, Shift-Enter is a new line; not while an input method is composing (Enter picks a candidate).
+  q.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); f.requestSubmit(); } });
+  f.onsubmit = (e) => { e.preventDefault(); askSubmit(q.value.trim()); };
+  q.focus();
+}
+
 // ── shell ──────────────────────────────────────────────────────────────────────────────────
 function toast(msg, ms = 3500) { const t = document.getElementById("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), ms); }
-const VIEWS = { overview: viewOverview, connections: viewConnections, remotes: (m) => viewRemotes(m), devices: (m) => viewRemotes(m, "device"), dns: viewDNS, alerts: viewAlerts, hunt: viewHunt };
+const VIEWS = { overview: viewOverview, connections: viewConnections, remotes: (m) => viewRemotes(m), devices: (m) => viewRemotes(m, "device"), dns: viewDNS, alerts: viewAlerts, hunt: viewHunt, ask: viewAsk };
 let renderSeq = 0;
 async function render() {
   const seq = ++renderSeq;
