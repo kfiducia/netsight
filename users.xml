@@ -8,8 +8,9 @@
     and remote() table functions, which readonly=2 alone allows (a read-only user could otherwise make
     ClickHouse fetch internal URLs). The constraints stop them raising their own limits.
     max_execution_time defaults to 60 s, but a query may ask for up to 300 s: Grafana's ClickHouse plugin
-    sets it on every query to the time left in Grafana's own request, which for dashboards is more than 60 s,
-    so a 60 s cap made ClickHouse refuse every dashboard query (SETTING_CONSTRAINT_VIOLATION).
+    sets it on every query to the time left before its deadline plus 5 s, so a datasource queryTimeout of 60
+    sends 65, and a 60 s cap made ClickHouse refuse every dashboard query (code 452,
+    SETTING_CONSTRAINT_VIOLATION). Keep the datasource's queryTimeout under 295.
   The NetworkPolicy in base.yaml still limits who can connect at all.
 -->
 <clickhouse>
