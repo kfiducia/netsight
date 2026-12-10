@@ -792,8 +792,9 @@ scorecard = {**table("Scorecard (every check, zeros included)", SCORE_SQL, grid(
                          "FOUND": {"color": "red", "index": 0}, "legacy": {"color": "yellow", "index": 1},
                          "quantum-vulnerable": {"color": "orange", "index": 3},
                          "none ✓": {"color": "green", "index": 2}}}]}]}]}}
-PQ_SERVERS = f"(SELECT {SERVER} FROM netsight.tls_raw WHERE {TLS_V} AND $__timeFilter(ts) AND netsight_tls_pq(curve))"
-PQ_CLIENTS = f"(SELECT client_mac FROM netsight.tls_raw WHERE {TLS_V} AND $__timeFilter(ts) AND client_mac != '' AND netsight_tls_pq(curve))"
+# Reference sets over every network in range (not the VLAN picker): who else gets post-quantum from a server.
+PQ_SERVERS = "(SELECT if(server_name != '', server_name, replaceOne(toString(server_ip), '::ffff:', '')) FROM netsight.tls_raw WHERE $__timeFilter(ts) AND netsight_tls_pq(curve))"
+PQ_CLIENTS = "(SELECT client_mac FROM netsight.tls_raw WHERE $__timeFilter(ts) AND client_mac != '' AND netsight_tls_pq(curve))"
 NONPQ_DEV_SQL = f"""
     SELECT client_mac AS mac, any({DEVICE_NAME.format(m='client_mac', h='client_host')}) AS name, any(vlan) AS vlan_name,
            countIf(cipher != '') AS handshakes, countIf(netsight_tls_pq(curve)) AS post_quantum,

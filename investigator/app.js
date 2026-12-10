@@ -567,11 +567,11 @@ async function viewCrypto(m) {
     : r.level === "good" ? '<span class="dim">good</span>' : '<span class="dim">info</span>');
   scB.innerHTML = `<div class="tablewrap"><table class="score"><thead><tr><th>Area</th><th>Check</th><th>Status</th><th class="num">Connections</th><th class="num">Devices</th></tr></thead><tbody>${
     d.scorecard.map((r, i) => `<tr class="${r.level === "bad" && r.conns ? "hit" : ""}"><td>${i && d.scorecard[i - 1].area === r.area ? "" : `<b>${esc(r.area)}</b>`}</td><td>${esc(r.check)}</td><td>${status(r)}</td><td class="num">${num(r.conns)}</td><td class="num">${num(r.devices)}</td></tr>`).join("")}</tbody></table></div>`;
-  const PQ_CAUSE = {"device": ["bad", "DEVICE", "Classical even with servers that do post-quantum with your other devices: this device's TLS stack lacks it"], "some apps": ["new", "SOME APPS", "Uses post-quantum, but some apps on it went classical with servers that offer it: an older library in those apps"], "sites": ["mut", "SITES", "Its classical connections all went to sites that never negotiated post-quantum: the sites don't offer it"], "untested": ["mut", "UNTESTED", "Never used post-quantum, but none of the sites it talks to offer it, so its own support can't be seen yet"]};
+  const PQ_CAUSE = {"device": ["bad", "DEVICE?", "Classical even with servers that do post-quantum with your other devices: this device's TLS stack likely lacks it"], "some apps": ["new", "SOME APPS?", "Uses post-quantum, but some apps on it went classical with servers that offer it: an older library in those apps"], "sites": ["mut", "SITES", "Its classical connections all went to sites that never negotiated post-quantum: the sites don't offer it"], "untested": ["mut", "UNTESTED", "Never used post-quantum, but none of the sites it talks to offer it, so its own support can't be seen yet"]};
   const cause = (c, m) => { const x = m[c] || ["mut", c, ""]; return `<span class="badge ${x[0]}" title="${esc(x[2])}">${esc(x[1])}</span>`; };
   table(npdB, d.nonpq_devices, [
     C.dev, C.vlan,
-    { h: "Who lacks it", k: "cause", v: (r) => ["device", "some apps", "untested", "sites"].indexOf(r.cause) * -1, f: (r) => cause(r.cause, PQ_CAUSE) },
+    { h: "Who lacks it", k: "cause", v: (r) => -["device", "some apps", "untested", "sites"].indexOf(r.cause)   /* descending sort: device first */, f: (r) => cause(r.cause, PQ_CAUSE) },
     { h: "Post-quantum", k: "pq", cls: "num", f: (r) => (r.pq ? share(r.pq, r.handshakes) : '<span class="badge bad" title="This device never used post-quantum key exchange: its TLS stack likely lacks it">NEVER</span>') },
     { h: "Classical only", k: "nonpq", cls: "num", f: (r) => num(r.nonpq) },
     { h: "…to PQ-capable sites", k: "to_pq_servers", cls: "num", f: (r) => num(r.to_pq_servers) },
@@ -581,7 +581,7 @@ async function viewCrypto(m) {
     { h: "Server", k: "server", f: (r) => serverEnt(r.server) },
     { h: "Port", k: "port", f: (r) => ent("port", r.port, null, "", "tcp") },
     { h: "Where", f: (r) => (r.server_vlan ? ent("vlan", r.server_vlan) : '<span class="dim">internet</span>') },
-    { h: "Who lacks it", k: "cause", f: (r) => cause(r.cause, { server: ["bad", "SERVER", "Devices that use post-quantum elsewhere got classical from this server: it doesn't offer it"],
+    { h: "Who lacks it", k: "cause", f: (r) => cause(r.cause, { server: ["bad", "SERVER?", "Devices that use post-quantum elsewhere got classical from this server: it likely doesn't offer it (or only an older app on those devices talked to it)"],
       unclear: ["mut", "UNCLEAR", "None of its clients used post-quantum anywhere, so it could be the clients"] }) },
     { h: "Groups", f: (r) => chips(r.groups, (g) => `<code>${esc(g || "none")}</code>`) },
     { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },

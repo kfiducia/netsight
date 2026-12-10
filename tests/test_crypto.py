@@ -214,6 +214,15 @@ class TestInvestigatorCryptoTab(unittest.TestCase):
         srv = next(s for s, _ in self.calls if "AS pq_capable_devices__" in s)
         self.assertIn("'server'", srv)            # its clients do PQ elsewhere
 
+    def test_pq_reference_sets_ignore_the_page_filters(self):
+        """Filtered to one device, 'do other devices get PQ from these servers' must still see other devices."""
+        self.server.api_crypto({"f": ["device:=:02:00:00:00:00:21"]})
+        dev = next(s for s, _ in self.calls if "AS to_pq_servers__" in s)
+        ref = dev[dev.index("IN (SELECT"):]
+        ref = ref[:ref.index("netsight_tls_pq(curve))")]      # the whole reference subquery
+        self.assertNotIn("client_mac = {", ref)
+        self.assertIn("netsight_tls_pq(curve", dev)
+
     def test_bad_port_is_refused(self):
         with self.assertRaises(self.server.BadRequest):
             self.server.api_crypto({"f": ["port:=:https"]})

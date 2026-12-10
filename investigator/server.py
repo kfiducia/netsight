@@ -642,7 +642,7 @@ SSH_ARGS = "version, kex_alg, cipher_alg, mac_alg, host_key_alg"
 RISK_ORDER = "['broken', 'failed', 'weak', 'legacy', 'ok', 'unknown']"
 TLS_SERVER = "if(server_name != '', server_name, replaceOne(toString(server_ip), '::ffff:', ''))"
 # Who lacks post-quantum, per device (over its classical connections, given pq__ and to_pq_servers__):
-#   device     never PQ, and classical even to servers that do PQ with other devices: its TLS stack lacks it
+#   device     never PQ, and classical even to servers that do PQ with other devices: its TLS stack likely lacks it
 #   some apps  does PQ, but some apps on it went classical to servers that offer PQ (an older library)
 #   sites      its classical connections all went to servers that never did PQ: the sites don't offer it
 #   untested   never PQ, but every server it used lacks PQ too, so its own support can't be seen
@@ -863,8 +863,11 @@ def api_crypto(qs):
     wc = ch(f"SELECT countIf({any_bad}) AS weak_certs__ FROM {cert_src} WHERE {tw} AND cert_fp != ''", q.params)
     # Not post-quantum: per device (whose stack lacks it) and per server (which never negotiated it with anyone,
     # so most likely doesn't offer it).
-    pq_servers = f"(SELECT {TLS_SERVER} FROM netsight.tls_raw WHERE {tw} AND netsight_tls_pq(curve))"
-    pq_clients = f"(SELECT client_mac FROM netsight.tls_raw WHERE {tw} AND client_mac != '' AND netsight_tls_pq(curve))"
+    # Reference sets over the whole network in range, not the page's filters: filtered to one device, "do
+    # other devices get post-quantum from these servers" must still look at the other devices.
+    tf = q.time_sql()
+    pq_servers = f"(SELECT {TLS_SERVER} FROM netsight.tls_raw WHERE {tf} AND netsight_tls_pq(curve))"
+    pq_clients = f"(SELECT client_mac FROM netsight.tls_raw WHERE {tf} AND client_mac != '' AND netsight_tls_pq(curve))"
     nonpq_devices = ch(f"""
         SELECT client_mac AS mac, {CLIENT_DEVICE} AS device__, any(vlan) AS vlan__, countIf(cipher != '') AS handshakes__,
                countIf(netsight_tls_pq(curve)) AS pq__, countIf(cipher != '' AND NOT netsight_tls_pq(curve)) AS nonpq__,
