@@ -649,10 +649,62 @@ PLAINTEXT_PORTS = {21: "FTP", 23: "Telnet", 69: "TFTP", 80: "HTTP", 110: "POP3",
 PLAINTEXT_UDP = (69, 161)
 
 
-def crypto_where(q):
-    """WHERE parts for tls_raw / ssh_raw from the request's filters (both tables share these columns),
-    and the filter keys that don't apply. ip/host/domain/port are the server side, lip the client."""
-    parts, ignored = [q.time_sql()], []
+# The Crypto scorecard: every check, listed whether or not anything matched, so "TLS 1.0: 0" reads as a fact.
+# (area, check, SQL condition, level): bad = should be zero, legacy = worth phasing out, info = not a problem
+# in itself (e.g. classical key exchange, which is today's normal but not post-quantum), good = what you want.
+# The conditions use schema.sql's netsight_tls_* / netsight_ssh_* functions; dashboards/build.py keeps the
+# same list for Grafana (tests/test_crypto.py checks the two agree).
+TLS_CHECKS = [
+    ("TLS version", "TLS 1.3", "version = 'TLSv13'", "good"),
+    ("TLS version", "TLS 1.2", "version = 'TLSv12'", "info"),
+    ("TLS version", "TLS 1.0 / 1.1 (deprecated)", "version IN ('TLSv10', 'TLSv11', 'DTLSv10')", "bad"),
+    ("TLS version", "SSL 2 / 3 (broken)", "version IN ('SSLv2', 'SSLv3')", "bad"),
+    ("TLS version", "No server reply (nothing negotiated)", "cipher = ''", "info"),
+    ("Cipher suite", "Broken: NULL, export, anonymous, RC4, DES/3DES, MD5", "netsight_tls_broken_cipher(cipher)", "bad"),
+    ("Cipher suite", "No forward secrecy (RSA key exchange)", "netsight_tls_no_fs(cipher)", "bad"),
+    ("Cipher suite", "CBC mode", "netsight_tls_cbc(cipher)", "legacy"),
+    ("Cipher suite", "AEAD (GCM, ChaCha20-Poly1305, CCM)", "match(cipher, 'GCM|CHACHA20|CCM')", "good"),
+    ("Key exchange", "Post-quantum hybrid (ML-KEM)", "netsight_tls_pq(curve)", "good"),
+    ("Key exchange", "Classical only: not post-quantum", "cipher != '' AND NOT netsight_tls_pq(curve)", "info"),
+    ("Key exchange", "Small curve (under 256 bits)", "netsight_tls_small_curve(curve)", "bad"),
+]
+# Certificates seen in TLS 1.2-and-older handshakes (TLS 1.3 hides them); counted per connection that used one.
+CERT_CHECKS = [
+    ("Certificate", "RSA key under 2048 bits", "c.key_type = 'rsa' AND c.key_length < 2048", "bad"),
+    ("Certificate", "DSA key", "c.key_type = 'dsa'", "bad"),
+    ("Certificate", "EC key under 256 bits", "c.key_type = 'ecdsa' AND c.key_length < 256", "bad"),
+    ("Certificate", "MD5 / MD2 signature", "match(c.sig_alg, '(?i)md5|md2')", "bad"),
+    ("Certificate", "SHA-1 signature (not on a CA)", "NOT c.is_ca AND match(c.sig_alg, '(?i)sha1')", "bad"),
+    ("Certificate", "Expired when used", "c.not_after < toDateTime(t.ts)", "bad"),
+    ("Certificate", "Seen (TLS 1.2 and older)", "1", "info"),
+]
+SSH_CHECKS = [
+    ("SSH", "SSH-1", "version = 1", "bad"),
+    ("SSH", "Broken cipher (arcfour, DES/3DES, blowfish, CAST, none)", "netsight_ssh_broken_cipher(cipher_alg)", "bad"),
+    ("SSH", "SHA-1 key exchange", "netsight_ssh_sha1_kex(kex_alg)", "bad"),
+    ("SSH", "SHA-1 host key signature (ssh-rsa, ssh-dss)", "netsight_ssh_sha1_hostkey(host_key_alg)", "bad"),
+    ("SSH", "MD5 / SHA-1 / 96-bit MAC", "netsight_ssh_weak_mac(mac_alg, cipher_alg)", "bad"),
+    ("SSH", "CBC cipher", "netsight_ssh_cbc(cipher_alg)", "legacy"),
+    ("SSH", "Algorithm negotiation failed", "netsight_ssh_failed(kex_alg, host_key_alg)", "bad"),
+    ("SSH", "Post-quantum key exchange", "netsight_ssh_pq(kex_alg)", "good"),
+    ("SSH", "Classical key exchange: not post-quantum", "kex_alg != '' AND NOT netsight_ssh_failed(kex_alg, host_key_alg) AND NOT netsight_ssh_pq(kex_alg)", "info"),
+]
+
+
+def scorecard_sql(checks, mac, source, where):
+    """One query: a row per check (zero rows kept) with connections and devices. Conditions are constants."""
+    tuples = ", ".join(f"('{a}', '{c}', '{lvl}', countIf({cond}), uniqExactIf({mac}, {mac} != '' AND ({cond})))"
+                       for a, c, cond, lvl in checks)
+    return (f"SELECT x.1 AS area, x.2 AS check, x.3 AS level, x.4 AS conns, x.5 AS devices "
+            f"FROM (SELECT [{tuples}] AS xs FROM {source} WHERE {where}) ARRAY JOIN xs AS x")
+
+
+def crypto_where(q, tls):
+    """WHERE clause for tls_raw (tls=True) or ssh_raw from the request's filters, and the filter keys that
+    don't apply to that table. ip/host/domain/port are the server side, lip the client. As in Q.where, values
+    of one key are ORed (two devices = either) and a != group is NOT (a OR b); different keys are ANDed.
+    host/domain match the SNI name, which only TLS has."""
+    groups, ignored = {}, []
     for key, op, val in q.filters:
         if key == "device":
             c = f"client_mac = {q.p(val)}"
@@ -666,43 +718,40 @@ def crypto_where(q):
         elif key == "lip":
             c = f"replaceOne(toString(client_ip), '::ffff:', '') = {q.p(val)}"
         elif key in ("port", "svcport"):
-            if not val.isdigit():
-                raise BadRequest(f"{key} must be a number")
+            if not (val.isascii() and val.isdigit() and int(val) <= 65535):
+                raise BadRequest(f"{key} must be a port number")
             c = f"server_port = {q.p(int(val), 'UInt16')}"
+        elif key == "host" and tls:
+            c = f"positionCaseInsensitive(server_name, {q.p(val)}) > 0"
+        elif key == "domain" and tls and not val.startswith("home/"):
+            c = f"(server_name = {q.p(val)} OR endsWith(server_name, {q.p('.' + val)}))"
         else:
             ignored.append(key)
             continue
-        parts.append(c if op == "=" else f"NOT ({c})")
-    return parts, sorted(set(ignored))
-
-
-def tls_where(q):
-    """crypto_where plus the TLS-only name filters (the SNI name the client asked for)."""
-    parts, ignored = crypto_where(q)
-    for key, op, val in q.filters:
-        if key == "host":
-            c = f"positionCaseInsensitive(server_name, {q.p(val)}) > 0"
-        elif key == "domain":
-            c = f"(server_name = {q.p(val)} OR endsWith(server_name, {q.p('.' + val)}))"
-        else:
-            continue
-        ignored = [k for k in ignored if k != key]
-        parts.append(c if op == "=" else f"NOT ({c})")
-    return " AND ".join(parts), ignored
+        groups.setdefault((key, op), []).append(c)
+    parts = [q.time_sql()]
+    for (_, op), cs in groups.items():
+        clause = "(" + " OR ".join(cs) + ")"
+        parts.append(clause if op == "=" else f"NOT {clause}")
+    return " AND ".join(parts), sorted(set(ignored))
 
 
 def api_crypto(qs):
     """The Crypto tab: what TLS and SSH handshakes negotiated in range, graded (schema.sql), plus
     connections to ports of unencrypted protocols (from flows). Empty without Zeek TLS/SSH logs."""
     q = Q(qs)
-    tw, ignored = tls_where(q)
-    sparts, _ = crypto_where(q)
-    sw = " AND ".join(sparts)
+    tw, ignored = crypto_where(q, tls=True)
+    sw, ignored_ssh = crypto_where(q, tls=False)
     rank = lambda col: f"indexOf({RISK_ORDER}, {col})"  # noqa: E731
     b = q.bucket(90)
+    # Every version is counted, zero included, so "TLS 1.0: 0" can be read rather than inferred.
     summary = ch(f"""
         SELECT count() AS tls__, countIf(version != '') AS handshakes__,
-               countIf(version = 'TLSv13') AS tls13__, countIf(netsight_tls_pq(curve)) AS pq__,
+               countIf(version = 'TLSv13') AS tls13__, countIf(version = 'TLSv12') AS tls12__,
+               countIf(version IN ('TLSv11', 'TLSv10')) AS tls10__, countIf(version IN ('SSLv3', 'SSLv2')) AS ssl__,
+               countIf(startsWith(version, 'DTLS')) AS dtls__, countIf(version = '') AS noreply__,
+               countIf(netsight_tls_pq(curve)) AS pq__, countIf(cipher != '' AND NOT netsight_tls_pq(curve)) AS nonpq__,
+               countIf(netsight_tls_broken_cipher(cipher) OR netsight_tls_no_fs(cipher)) AS bad_cipher__,
                countIf({TLS_RISK} IN ('broken', 'weak')) AS weak__, countIf({TLS_RISK} = 'legacy') AS legacy__,
                uniqExactIf(client_mac, client_mac != '') AS devices__,
                uniqExactIf(client_mac, client_mac != '' AND {TLS_RISK} IN ('broken', 'weak')) AS weak_devices__
@@ -788,9 +837,32 @@ def api_crypto(qs):
         FROM netsight.conn
         WHERE {q.where(extra=f"direction IN ('out', 'internal') AND has({ports}, rport) AND (upper(proto) = 'UDP') = has({udp}, rport)")}
         GROUP BY mac, proto, rport, internal__ ORDER BY conns__ DESC LIMIT 200""", q.params)
+    cert_src = ("netsight.tls_raw AS t INNER JOIN (SELECT fingerprint, key_type, key_length, sig_alg, is_ca, not_after "
+                "FROM netsight.x509_raw FINAL) AS c ON c.fingerprint = t.cert_fp")
+    score = (ch(scorecard_sql(TLS_CHECKS, "client_mac", "netsight.tls_raw", tw), q.params)
+             + ch(scorecard_sql(CERT_CHECKS, "client_mac", cert_src, f"{tw} AND cert_fp != ''"), q.params)
+             + ch(scorecard_sql(SSH_CHECKS, "client_mac", "netsight.ssh_raw", sw), q.params))
+    # Not post-quantum: per device (whose stack lacks it) and per server (which never negotiated it with anyone,
+    # so most likely doesn't offer it).
+    nonpq_devices = ch(f"""
+        SELECT client_mac AS mac, {CLIENT_DEVICE} AS device__, any(vlan) AS vlan__, countIf(cipher != '') AS handshakes__,
+               countIf(netsight_tls_pq(curve)) AS pq__, countIf(cipher != '' AND NOT netsight_tls_pq(curve)) AS nonpq__,
+               arraySlice(groupUniqArrayIf({TLS_SERVER}, cipher != '' AND NOT netsight_tls_pq(curve)), 1, 8) AS servers__,
+               toUnixTimestamp(max(ts)) AS last__
+        FROM netsight.tls_raw WHERE {tw} AND client_mac != ''
+        GROUP BY mac HAVING nonpq__ > 0 ORDER BY pq__ = 0 DESC, nonpq__ DESC LIMIT 300""", q.params)
+    nonpq_servers = ch(f"""
+        SELECT {TLS_SERVER} AS server, server_name != '' AS named__, any(server_port) AS port__,
+               any(server_vlan) AS server_vlan__, count() AS conns__,
+               uniqExactIf(client_mac, client_mac != '') AS devices__,
+               arraySlice(groupUniqArray(curve), 1, 4) AS groups__, toUnixTimestamp(max(ts)) AS last__
+        FROM netsight.tls_raw WHERE {tw} AND cipher != ''
+        GROUP BY server, named__ HAVING countIf(netsight_tls_pq(curve)) = 0
+        ORDER BY devices__ DESC, conns__ DESC LIMIT 300""", q.params)
     return {"summary": {**(summary[0] if summary else {}), **(ssh_summary[0] if ssh_summary else {})},
-            "bucket": b, "versions": versions, "devices": devices, "servers": servers, "own": own,
-            "ciphers": ciphers, "kx": kx, "ssh": ssh, "certs": certs, "plaintext": plain, "ignored": ignored}
+            "bucket": b, "versions": versions, "scorecard": score, "devices": devices, "servers": servers,
+            "own": own, "ciphers": ciphers, "kx": kx, "nonpq_devices": nonpq_devices, "nonpq_servers": nonpq_servers,
+            "ssh": ssh, "certs": certs, "plaintext": plain, "ignored": ignored, "ignored_ssh": ignored_ssh}
 
 
 def api_alerts(qs):
@@ -2017,7 +2089,7 @@ def _local(ts, tz_min):
 
 
 _ASK_BYTE_KEYS = {"down", "up", "bytes", "cross_vlan", "total_bytes"}
-_ASK_TIME_KEYS = {"first", "last", "t", "ts", "ever"}
+_ASK_TIME_KEYS = {"first", "last", "t", "ts", "ever", "expires"}
 
 
 def ask_row(row, tz_min):
@@ -2083,11 +2155,11 @@ def _t_dns_servers(a, ctx):
 def _t_crypto(a, ctx):
     d = api_crypto(ask_qs(a, ctx))
     lim = _ask_limit(a, 30, 100)
-    out = {"summary": d["summary"]}
-    for k in ("devices", "servers", "own", "ciphers", "kx", "ssh", "certs", "plaintext"):
+    out = {"summary": d["summary"], "scorecard": d["scorecard"]}   # every check, zero rows included
+    for k in ("devices", "servers", "own", "ciphers", "kx", "nonpq_devices", "nonpq_servers", "ssh", "certs", "plaintext"):
         out[k] = [ask_row(r, ctx["tz"]) for r in d[k][:lim]]
-    if d["ignored"]:
-        out["ignored_filters"] = d["ignored"]
+    if d["ignored"] or d["ignored_ssh"]:
+        out["ignored_filters"] = {"tls": d["ignored"], "ssh": d["ignored_ssh"]}
     return out
 
 

@@ -509,7 +509,7 @@ const riskBadge = (r, issue) => `<span class="badge ${(RISK[r] || RISK.unknown)[
 const RISK_RANK = ["broken", "failed", "weak", "legacy", "ok", "unknown"];
 const rankOf = (r) => -RISK_RANK.indexOf(r.risk ?? r.worst);   // tables sort descending: worst first
 const pq = (on) => (on ? ' <span class="badge new" title="Post-quantum hybrid key exchange: safe against recording now and decrypting later with a quantum computer">PQ</span>' : "");
-const isIp = (s) => /^[0-9a-f:.]+$/i.test(s);
+const isIp = (s) => /:/.test(s) || /^\d{1,3}(\.\d{1,3}){3}$/.test(s);   // not "decade.de"
 const serverEnt = (s) => (isIp(s) ? ent("ip", s) : ent("host", s));
 const chips = (xs, f) => `<div class="list">${(xs || []).filter((x) => x !== "").map(f).join("")}</div>`;
 const share = (a, b) => (b ? Math.round((100 * a) / b) + "%" : "—");
@@ -532,28 +532,54 @@ async function viewCrypto(m) {
   const d = await api("crypto");
   if (!m.isConnected) return;
   const s = d.summary;
+  const weakCerts = d.scorecard.filter((r) => r.area === "Certificate" && r.level === "bad").reduce((a, r) => a + r.conns, 0);
+  // Every number is shown, zeros included: "TLS 1.0: 0" is an answer.
   const kpis = [
-    ["TLS connections", num(s.tls), ""], ["TLS 1.3", share(s.tls13, s.handshakes), ""],
-    ["Post-quantum", share(s.pq, s.handshakes), ""],
-    ["Devices on weak TLS", num(s.weak_devices), s.weak_devices ? "bad" : ""],
-    ["Weak/broken TLS", num(s.weak), s.weak ? "bad" : ""], ["Legacy (CBC)", num(s.legacy), ""],
-    ["SSH sessions", num(s.ssh), ""], ["Weak SSH", num(s.ssh_weak), s.ssh_weak ? "bad" : ""]];
+    ["TLS 1.3", `${num(s.tls13)} <small>${share(s.tls13, s.handshakes)}</small>`, ""],
+    ["TLS 1.2", `${num(s.tls12)} <small>${share(s.tls12, s.handshakes)}</small>`, ""],
+    ["TLS 1.0 / 1.1", num(s.tls10), s.tls10 ? "bad" : "ok"], ["SSL 2 / 3", num(s.ssl), s.ssl ? "bad" : "ok"],
+    ["Broken / no-FS ciphers", num(s.bad_cipher), s.bad_cipher ? "bad" : "ok"],
+    ["Weak certificates", num(weakCerts), weakCerts ? "bad" : "ok"],
+    ["Not post-quantum", `${num(s.nonpq)} <small>${share(s.nonpq, s.handshakes)}</small>`, ""],
+    ["Weak SSH", `${num(s.ssh_weak)} <small>of ${num(s.ssh)}</small>`, s.ssh_weak ? "bad" : "ok"]];
   m.querySelector("#ckpis").innerHTML = kpis.map(([l, v, c]) => `<div class="kpi"><div class="l">${l}</div><div class="v ${c}">${v}</div></div>`).join("");
   const body = m.querySelector("#cbody");
   if (!s.tls && !s.ssh && !d.plaintext.length) {
     body.innerHTML = `<div class="empty">No TLS or SSH handshakes in this range. They come from Zeek's ssl.log / ssh.log (README, "TLS and SSH crypto").</div>`;
     return;
   }
-  const note = d.ignored.length ? `<p class="dim">Not applied to TLS/SSH: ${d.ignored.map(esc).join(", ")}.</p>` : "";
+  const notes = [d.ignored.length && `TLS: ${d.ignored.map(esc).join(", ")}`, d.ignored_ssh.length && `SSH: ${d.ignored_ssh.map(esc).join(", ")}`].filter(Boolean);
+  const note = notes.length ? `<p class="dim">Filters not applied (${notes.join("; ")}).</p>` : "";
   body.innerHTML = note +
+    panel("Scorecard <span class='dim'>(every check, zeros included: connections and devices in range)</span>") +
     `<div class="panel"><h3>TLS versions <span class="ctl dim">click a bar to zoom</span></h3><div class="chart" id="cv">${LOADING}</div></div>` +
     panel("Devices on old crypto <span class='dim'>(TLS: broken, weak or legacy)</span>") +
     panel("Servers that negotiated old TLS <span class='dim'>(fine for other devices? then it's the client)</span>") +
     panel("Your own TLS servers <span class='dim'>(NAS, printer, camera, router UIs)</span>") +
     `<div class="grid2">${panel("Cipher suites")}${panel("Key exchange")}</div>` +
+    `<div class="grid2">${panel("Not post-quantum: devices <span class='dim'>(classical key exchange only)</span>")}${panel("Not post-quantum: servers <span class='dim'>(never negotiated it with anyone)</span>")}</div>` +
     panel("SSH sessions") + panel("Certificates <span class='dim'>(TLS 1.2 and older: TLS 1.3 hides them)</span>") +
     panel("Unencrypted protocols <span class='dim'>(by port, from flows)</span>");
-  const [devB, srvB, ownB, cipB, kxB, sshB, certB, plainB] = body.querySelectorAll(".panel .body");
+  const [scB, devB, srvB, ownB, cipB, kxB, npdB, npsB, sshB, certB, plainB] = body.querySelectorAll(".panel .body");
+  const status = (r) => (r.level === "bad" ? (r.conns ? '<span class="badge bad">FOUND</span>' : '<span class="badge mut">NONE ✓</span>')
+    : r.level === "legacy" ? (r.conns ? '<span class="badge new">LEGACY</span>' : '<span class="badge mut">NONE ✓</span>')
+    : r.level === "good" ? '<span class="dim">good</span>' : '<span class="dim">info</span>');
+  scB.innerHTML = `<div class="tablewrap"><table class="score"><thead><tr><th>Area</th><th>Check</th><th>Status</th><th class="num">Connections</th><th class="num">Devices</th></tr></thead><tbody>${
+    d.scorecard.map((r, i) => `<tr class="${r.level === "bad" && r.conns ? "hit" : ""}"><td>${i && d.scorecard[i - 1].area === r.area ? "" : `<b>${esc(r.area)}</b>`}</td><td>${esc(r.check)}</td><td>${status(r)}</td><td class="num">${num(r.conns)}</td><td class="num">${num(r.devices)}</td></tr>`).join("")}</tbody></table></div>`;
+  table(npdB, d.nonpq_devices, [
+    C.dev, C.vlan,
+    { h: "Post-quantum", k: "pq", cls: "num", f: (r) => (r.pq ? share(r.pq, r.handshakes) : '<span class="badge bad" title="This device never used post-quantum key exchange: its TLS stack likely lacks it">NEVER</span>') },
+    { h: "Classical only", k: "nonpq", cls: "num", f: (r) => num(r.nonpq) },
+    { h: "Servers (classical)", f: (r) => chips(r.servers, serverEnt) }, C.last,
+  ], "nonpq");
+  table(npsB, d.nonpq_servers, [
+    { h: "Server", k: "server", f: (r) => serverEnt(r.server) },
+    { h: "Port", k: "port", f: (r) => ent("port", r.port, null, "", "tcp") },
+    { h: "Where", f: (r) => (r.server_vlan ? ent("vlan", r.server_vlan) : '<span class="dim">internet</span>') },
+    { h: "Groups", f: (r) => chips(r.groups, (g) => `<code>${esc(g || "none")}</code>`) },
+    { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
+    { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) }, C.last,
+  ], "devices");
   const VCOL = { TLSv13: "#4cc3d9", TLSv12: "#8fd694", TLSv11: "#e8c547", TLSv10: "#f0a35e", SSLv3: "#ef6f6c", SSLv2: "#ef6f6c", none: "#6b7b85" };
   if (d.versions.length) stacked(body.querySelector("#cv"), d.versions, d.bucket, Object.keys(TLS_V), VCOL); else body.querySelector("#cv").innerHTML = '<div class="empty">No TLS</div>';
   devB.innerHTML = '<p class="dim">One row per device and problem. The servers show what it was talking to: one old app, or the whole device?</p><div></div>';

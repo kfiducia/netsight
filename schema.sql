@@ -626,15 +626,20 @@ TTL toDateTime(ts) + INTERVAL 400 DAY DELETE;
 -- Grading. Standards, not per-site tuning: SSL and NULL/EXPORT/anonymous/RC4/DES/3DES/MD5 suites are
 -- broken; TLS 1.0/1.1 (RFC 8996), RSA key exchange (no forward secrecy) and small curves are weak; CBC
 -- suites under TLS 1.2 are legacy (still safe in practice, but not what a current stack picks).
+-- One function per check, so the grading below, the Crypto scorecards and your own queries agree.
+CREATE OR REPLACE FUNCTION netsight_tls_broken_cipher AS (cipher) -> match(cipher, '(?i)NULL|EXPORT|_anon_|RC4|DES_|IDEA|MD5');
+CREATE OR REPLACE FUNCTION netsight_tls_no_fs AS (cipher) -> startsWith(cipher, 'TLS_RSA_');
+CREATE OR REPLACE FUNCTION netsight_tls_cbc AS (cipher) -> position(cipher, '_CBC_') > 0;
+CREATE OR REPLACE FUNCTION netsight_tls_small_curve AS (curve) -> curve IN ('secp160r1', 'secp160r2', 'secp192r1',
+    'secp224r1', 'sect163k1', 'sect163r1', 'sect163r2', 'sect193r1', 'sect193r2', 'sect233k1', 'sect233r1');
 CREATE OR REPLACE FUNCTION netsight_tls_issue AS (version, cipher, curve) -> multiIf(
     cipher = '', '',
     version IN ('SSLv2', 'SSLv3'), 'SSL 2/3',
-    match(cipher, '(?i)NULL|EXPORT|_anon_|RC4|DES_|IDEA|MD5'), 'broken cipher suite',
+    netsight_tls_broken_cipher(cipher), 'broken cipher suite',
     version IN ('TLSv10', 'TLSv11', 'DTLSv10'), 'TLS 1.0/1.1',
-    startsWith(cipher, 'TLS_RSA_'), 'RSA key exchange (no forward secrecy)',
-    curve IN ('secp160r1', 'secp160r2', 'secp192r1', 'secp224r1', 'sect163k1', 'sect163r1', 'sect163r2',
-              'sect193r1', 'sect193r2', 'sect233k1', 'sect233r1'), 'small curve',
-    position(cipher, '_CBC_') > 0, 'CBC cipher suite',
+    netsight_tls_no_fs(cipher), 'RSA key exchange (no forward secrecy)',
+    netsight_tls_small_curve(curve), 'small curve',
+    netsight_tls_cbc(cipher), 'CBC cipher suite',
     '');
 -- 'broken' | 'weak' | 'legacy' | 'ok', or 'unknown' when no server reply (no cipher) was seen.
 CREATE OR REPLACE FUNCTION netsight_tls_risk AS (version, cipher, curve) -> multiIf(
@@ -651,16 +656,22 @@ CREATE OR REPLACE FUNCTION netsight_tls_pq AS (curve) -> match(curve, '(?i)mlkem
 -- (diffie-hellman-group*-sha1), SHA-1 host-key signatures (ssh-rsa, ssh-dss) and MD5/SHA-1/96-bit MACs
 -- (with a non-AEAD cipher) are weak; CBC ciphers are legacy. A failed negotiation is reported as such:
 -- often an old client the server no longer accepts, or the reverse.
+CREATE OR REPLACE FUNCTION netsight_ssh_failed AS (kex, hostkey) -> hostkey = 'Algorithm negotiation failed' OR kex = 'Algorithm negotiation failed';
+CREATE OR REPLACE FUNCTION netsight_ssh_broken_cipher AS (cipher) -> match(cipher, '(?i)arcfour|des|blowfish|cast128|^none$');
+CREATE OR REPLACE FUNCTION netsight_ssh_sha1_kex AS (kex) -> match(kex, '(?i)sha1$|group1-');
+CREATE OR REPLACE FUNCTION netsight_ssh_sha1_hostkey AS (hostkey) -> hostkey IN ('ssh-rsa', 'ssh-dss')
+    OR startsWith(hostkey, 'ssh-rsa-cert') OR startsWith(hostkey, 'ssh-dss-cert');
+CREATE OR REPLACE FUNCTION netsight_ssh_weak_mac AS (mac, cipher) -> match(mac, '(?i)md5|sha1|-96') AND NOT match(cipher, '(?i)gcm|poly1305');
+CREATE OR REPLACE FUNCTION netsight_ssh_cbc AS (cipher) -> match(cipher, '(?i)-cbc');
 CREATE OR REPLACE FUNCTION netsight_ssh_issue AS (version, kex, cipher, mac, hostkey) -> multiIf(
     version = 1, 'SSH-1',
-    hostkey = 'Algorithm negotiation failed' OR kex = 'Algorithm negotiation failed', 'negotiation failed',
+    netsight_ssh_failed(kex, hostkey), 'negotiation failed',
     kex = '' AND cipher = '', '',
-    match(cipher, '(?i)arcfour|des|blowfish|cast128|^none$'), 'broken cipher',
-    match(kex, '(?i)sha1$|group1-'), 'SHA-1 key exchange',
-    hostkey IN ('ssh-rsa', 'ssh-dss') OR startsWith(hostkey, 'ssh-rsa-cert') OR startsWith(hostkey, 'ssh-dss-cert'),
-        'SHA-1 host key signature',
-    match(mac, '(?i)md5|sha1|-96') AND NOT match(cipher, '(?i)gcm|poly1305'), 'SHA-1/MD5 MAC',
-    match(cipher, '(?i)-cbc'), 'CBC cipher',
+    netsight_ssh_broken_cipher(cipher), 'broken cipher',
+    netsight_ssh_sha1_kex(kex), 'SHA-1 key exchange',
+    netsight_ssh_sha1_hostkey(hostkey), 'SHA-1 host key signature',
+    netsight_ssh_weak_mac(mac, cipher), 'SHA-1/MD5 MAC',
+    netsight_ssh_cbc(cipher), 'CBC cipher',
     '');
 CREATE OR REPLACE FUNCTION netsight_ssh_risk AS (version, kex, cipher, mac, hostkey) -> multiIf(
     netsight_ssh_issue(version, kex, cipher, mac, hostkey) = 'negotiation failed', 'failed',
