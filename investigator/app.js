@@ -532,7 +532,7 @@ async function viewCrypto(m) {
   const d = await api("crypto");
   if (!m.isConnected) return;
   const s = d.summary;
-  const weakCerts = d.scorecard.filter((r) => r.area === "Certificate" && r.level === "bad").reduce((a, r) => a + r.conns, 0);
+  const weakCerts = s.weak_certs || 0;   // connections whose certificate fails any check, counted once
   // Every number is shown, zeros included: "TLS 1.0: 0" is an answer.
   const kpis = [
     ["TLS 1.3", `${num(s.tls13)} <small>${share(s.tls13, s.handshakes)}</small>`, ""],

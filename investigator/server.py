@@ -842,6 +842,9 @@ def api_crypto(qs):
     score = (ch(scorecard_sql(TLS_CHECKS, "client_mac", "netsight.tls_raw", tw), q.params)
              + ch(scorecard_sql(CERT_CHECKS, "client_mac", cert_src, f"{tw} AND cert_fp != ''"), q.params)
              + ch(scorecard_sql(SSH_CHECKS, "client_mac", "netsight.ssh_raw", sw), q.params))
+    # Connections whose certificate fails any check, each counted once (a key can be small AND SHA-1 signed).
+    any_bad = " OR ".join(f"({c})" for _, _, c, lvl in CERT_CHECKS if lvl == "bad")
+    wc = ch(f"SELECT countIf({any_bad}) AS weak_certs__ FROM {cert_src} WHERE {tw} AND cert_fp != ''", q.params)
     # Not post-quantum: per device (whose stack lacks it) and per server (which never negotiated it with anyone,
     # so most likely doesn't offer it).
     nonpq_devices = ch(f"""
@@ -859,7 +862,7 @@ def api_crypto(qs):
         FROM netsight.tls_raw WHERE {tw} AND cipher != ''
         GROUP BY server, named__ HAVING countIf(netsight_tls_pq(curve)) = 0
         ORDER BY devices__ DESC, conns__ DESC LIMIT 300""", q.params)
-    return {"summary": {**(summary[0] if summary else {}), **(ssh_summary[0] if ssh_summary else {})},
+    return {"summary": {**(summary[0] if summary else {}), **(ssh_summary[0] if ssh_summary else {}), **(wc[0] if wc else {})},
             "bucket": b, "versions": versions, "scorecard": score, "devices": devices, "servers": servers,
             "own": own, "ciphers": ciphers, "kx": kx, "nonpq_devices": nonpq_devices, "nonpq_servers": nonpq_servers,
             "ssh": ssh, "certs": certs, "plaintext": plain, "ignored": ignored, "ignored_ssh": ignored_ssh}
