@@ -81,10 +81,57 @@ class TestParsers(unittest.TestCase):
             dp.ZeekSSH("s").feed(json.dumps(dict(SSH, ts=0)))
 
 
+class TestOtherProtocolParsers(unittest.TestCase):
+    """SMB / Kerberos / NTLM / RDP / SNMP lines -> proto_crypto_raw rows, never carrying names or secrets."""
+    BASE = {"ts": 1796694315.0, "uid": "CP1", "id.orig_h": "192.168.1.21", "id.orig_p": 50000,
+            "id.resp_h": "192.168.1.10", "id.resp_p": 445, "id.orig_h_mac": "02:00:00:00:00:21"}
+
+    def row(self, parser, **extra):
+        [r] = parser("s").feed(json.dumps(dict(self.BASE, **extra)))
+        return r
+
+    def test_smb(self):
+        r = self.row(dp.ZeekSMB, dialect="3.1.1", encrypted=True, signed=True, start=1796694300.0)
+        self.assertEqual((r["protocol"], r["version"], r["algo"], r["detail"]), ("smb", "3.1.1", "encrypted", "signed"))
+        r = self.row(dp.ZeekSMB, dialect="SMB1")
+        self.assertEqual((r["version"], r["algo"], r["detail"]), ("SMB1", "plaintext", "unsigned"))
+
+    def test_kerberos_ntlm_rdp_snmp_drop_names_and_secrets(self):
+        r = self.row(dp.ZeekKerberos, request_type="TGS", cipher="rc4-hmac", success=True, client="alice/EXAMPLE")
+        self.assertEqual((r["protocol"], r["version"], r["algo"], r["ok"]), ("kerberos", "TGS", "rc4-hmac", 1))
+        r2 = self.row(dp.ZeekNTLM, success=False, username="alice", hostname="laptop", domainname="EXAMPLE")
+        self.assertEqual((r2["protocol"], r2["ok"]), ("ntlm", 0))
+        r3 = self.row(dp.ZeekRDP, security_protocol="RDP", encryption_method="128bit", result="Success", cookie="alice")
+        self.assertEqual((r3["version"], r3["algo"], r3["ok"]), ("RDP", "128bit", 1))
+        r4 = self.row(dp.ZeekSNMP, version="2c", community="s3cr3t")
+        self.assertEqual(r4["version"], "2c")
+        for r in (r, r2, r3, r4):
+            text = json.dumps(r)
+            for secret in ("alice", "laptop", "EXAMPLE", "s3cr3t"):
+                self.assertNotIn(secret, text)
+
+    def test_tls_transport(self):
+        [r] = dp.ZeekSSL("s").feed(json.dumps(dict(SSL, transport="udp")))
+        self.assertEqual(r["transport"], "udp")
+        [r] = dp.ZeekSSL("s").feed(json.dumps(SSL))
+        self.assertEqual(r["transport"], "")
+
+    def test_rows_fit_the_table(self):
+        with open(os.path.join(REPO_ROOT, "schema.sql")) as fh:
+            schema = fh.read()
+        block = re.search(r"CREATE TABLE IF NOT EXISTS netsight\.proto_crypto_raw\s*\((.*?)\)\s*ENGINE", schema, re.S)
+        cols = {ln.split()[0] for ln in block.group(1).splitlines() if ln.strip()}
+        for p in (dp.ZeekSMB, dp.ZeekKerberos, dp.ZeekNTLM, dp.ZeekRDP, dp.ZeekSNMP):
+            self.assertEqual(set(self.row(p)) - cols, set(), p.__name__)
+        self.assertIn("ADD COLUMN IF NOT EXISTS transport", schema)
+
+
 class TestIngestWiring(Captured):
     def test_config_and_tables(self):
         cfg = ingest.load_config({"NETSIGHT_INGEST": json.dumps([
             {"name": n, "source": "loki", "parser": n} for n in ("zeek_ssl", "zeek_ssh", "zeek_x509")])})
+        cfg += ingest.load_config({"NETSIGHT_INGEST": json.dumps([
+            {"name": n, "source": "loki", "parser": n} for n in ("zeek_smb", "zeek_kerberos", "zeek_ntlm", "zeek_rdp", "zeek_snmp")])})
         for c in cfg:
             table = dp.PARSERS[c["parser"]].table
             self.assertIn(table, ingest.TABLES)
@@ -176,8 +223,8 @@ class TestInvestigatorCryptoTab(unittest.TestCase):
         d = self.server.api_crypto({"f": ["device:=:02:00:00:00:00:21", "domain:=:example.com", "port:=:443",
                                           "asn:=:64500", "lip:!=:192.168.1.21"]})
         self.assertEqual(set(d), {"summary", "bucket", "versions", "scorecard", "devices", "servers", "own", "ciphers",
-                                  "kx", "nonpq_devices", "nonpq_servers", "ssh", "certs", "plaintext", "ignored",
-                                  "ignored_ssh"})
+                                  "kx", "nonpq_devices", "nonpq_servers", "ssh", "certs", "plaintext", "other",
+                                  "ignored", "ignored_ssh"})
         self.assertEqual(d["ignored"], ["asn"])          # not a TLS/SSH column; reported, not silently dropped
         self.assertEqual(d["ignored_ssh"], ["asn", "domain"])   # SSH has no SNI name
         tls_sql, params = self.calls[0]
@@ -240,7 +287,7 @@ class TestScorecardsAgree(unittest.TestCase):
         load = lambda name, path: (lambda s: (s.loader.exec_module(m := importlib.util.module_from_spec(s)), m)[1])(  # noqa: E731
             importlib.util.spec_from_file_location(name, os.path.join(REPO_ROOT, *path)))
         server, build = load("score_server", ("investigator", "server.py")), load("score_build", ("dashboards", "build.py"))
-        for name in ("TLS_CHECKS", "CERT_CHECKS", "SSH_CHECKS"):
+        for name in ("TLS_CHECKS", "CERT_CHECKS", "SSH_CHECKS", "OTHER_CHECKS"):
             self.assertEqual(getattr(server, name), getattr(build, name), name)
         with open(os.path.join(REPO_ROOT, "schema.sql")) as fh:
             schema = fh.read()

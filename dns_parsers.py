@@ -3,8 +3,8 @@ the Zeek TLS/SSH/certificate tables).
 
 Each parser is a class with:
     table      "dns" (-> netsight.dns_raw), "hostmap" (-> netsight.hostmap_raw), "appid" (-> netsight.appid_raw),
-               "appstats" (-> netsight.appid_stats), "tls" (-> netsight.tls_raw), "ssh" (-> netsight.ssh_raw)
-               or "x509" (-> netsight.x509_raw)
+               "appstats" (-> netsight.appid_stats), "tls" (-> netsight.tls_raw), "ssh" (-> netsight.ssh_raw),
+               "x509" (-> netsight.x509_raw) or "proto" (-> netsight.proto_crypto_raw)
     feed(line) -> list of rows (may be empty: stateful parsers wait for the reply); the HTTP API parsers
                   (adguard_api, pihole_api) take one decoded JSON item (a dict) instead of a line
     flush()    -> rows still pending (called when a source goes quiet, and before exit)
@@ -154,7 +154,7 @@ class ZeekSSL(Parser):
                  "established": bool(d.get("established")), "history": _s(d.get("ssl_history"), 50),
                  "cert_fp": _s(fps[0] if isinstance(fps, list) and fps else "", 128),
                  "ja3": _s(d.get("ja3"), 64), "ja4": _s(d.get("ja4"), 64), "ja3s": _s(d.get("ja3s"), 64),
-                 "sensor": self.sensor}]
+                 "transport": _s(d.get("transport"), 8), "sensor": self.sensor}]
 
 
 class ZeekSSH(Parser):
@@ -201,6 +201,80 @@ class ZeekX509(Parser):
                  "san_dns": [_s(x, 255) for x in san][:50] if isinstance(san, list) else [],
                  "is_ca": bool(d.get("basic_constraints.ca")), "host_cert": bool(d.get("host_cert", True)),
                  "sensor": self.sensor}]
+
+
+def _ok(v):
+    """Zeek's success field -> 1 / 0, or -1 when not logged."""
+    return -1 if v is None else int(bool(v))
+
+
+class _ZeekProto(Parser):
+    """Other protocols whose crypto Netsight grades, one row per connection into netsight.proto_crypto_raw:
+    protocol, version, algo (cipher or encryption), detail, ok (success: 1 / 0 / -1 unknown). Only these
+    fields are read: user names, host names, cookies and SNMP community strings in the line are ignored
+    (ship the sanitized netsight_*.log copies anyway, so they never leave the sensor)."""
+    table = "proto"
+    fill_mac = True
+    protocol = ""
+
+    def fields(self, d):
+        raise NotImplementedError
+
+    def feed(self, line):
+        d = json.loads(line)
+        if not d.get("uid"):
+            return []
+        version, algo, detail, ok = self.fields(d)
+        return [{"ts": _zeek_ts(d), "uid": _s(d["uid"], 64), **_zeek_client(d), "protocol": self.protocol,
+                 "version": _s(version, 30), "algo": _s(algo, 60), "detail": _s(detail, 60), "ok": ok,
+                 "sensor": self.sensor}]
+
+
+class ZeekSMB(_ZeekProto):
+    """netsight_smb.log (narwall-lite's netsight-crypto.zeek): dialect ("SMB1" ... "3.1.1", "2+" when the
+    negotiation wasn't seen), encrypted, signed."""
+    protocol = "smb"
+
+    def fields(self, d):
+        return (d.get("dialect") or "", "encrypted" if d.get("encrypted") else "plaintext",
+                "signed" if d.get("signed") else "unsigned", -1)
+
+
+class ZeekKerberos(_ZeekProto):
+    """kerberos.log (or its sanitized copy): request type (AS/TGS) and the ticket's cipher, e.g.
+    aes256-cts-hmac-sha1-96 or rc4-hmac. The client principal is never read."""
+    protocol = "kerberos"
+
+    def fields(self, d):
+        return d.get("request_type") or "", d.get("cipher") or "", d.get("error_msg") or "", _ok(d.get("success"))
+
+
+class ZeekNTLM(_ZeekProto):
+    """ntlm.log (or its sanitized copy): that NTLM authentication happened, and whether it succeeded. User,
+    host and domain names are never read."""
+    protocol = "ntlm"
+
+    def fields(self, d):
+        return "", "", "", _ok(d.get("success"))
+
+
+class ZeekRDP(_ZeekProto):
+    """rdp.log (or its sanitized copy): security protocol (RDP = no TLS; SSL, HYBRID = CredSSP, ...), encryption
+    level and method. The cookie (a user name) and client name are never read."""
+    protocol = "rdp"
+
+    def fields(self, d):
+        result = d.get("result") or ""
+        return (d.get("security_protocol") or "", d.get("encryption_method") or "", d.get("encryption_level") or "",
+                -1 if not result else int(result.lower() == "success"))
+
+
+class ZeekSNMP(_ZeekProto):
+    """snmp.log (or its sanitized copy): the version ("1", "2c", "3"). The community string is never read."""
+    protocol = "snmp"
+
+    def fields(self, d):
+        return str(d.get("version") or ""), "", "", -1
 
 
 class NetHostmap(Parser):
@@ -620,6 +694,11 @@ PARSERS = {
     "zeek_ssl": ZeekSSL,
     "zeek_ssh": ZeekSSH,
     "zeek_x509": ZeekX509,
+    "zeek_smb": ZeekSMB,
+    "zeek_kerberos": ZeekKerberos,
+    "zeek_ntlm": ZeekNTLM,
+    "zeek_rdp": ZeekRDP,
+    "zeek_snmp": ZeekSNMP,
     "net_hostmap": NetHostmap,
     "adguard": AdGuardQueryLog,
     "adguard_api": AdGuardApi,

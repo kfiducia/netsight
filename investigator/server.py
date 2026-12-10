@@ -667,6 +667,7 @@ TLS_CHECKS = [
     ("TLS version", "TLS 1.0 / 1.1 (deprecated)", "version IN ('TLSv10', 'TLSv11', 'DTLSv10')", "bad"),
     ("TLS version", "SSL 2 / 3 (broken)", "version IN ('SSLv2', 'SSLv3')", "bad"),
     ("TLS version", "No server reply (nothing negotiated)", "cipher = ''", "info"),
+    ("TLS version", "Over UDP: QUIC / DTLS (always TLS 1.3 for QUIC)", "transport = 'udp'", "info"),
     ("Cipher suite", "Broken: NULL, export, anonymous, RC4, DES/3DES, MD5", "netsight_tls_broken_cipher(cipher)", "bad"),
     ("Cipher suite", "No forward secrecy (RSA key exchange)", "netsight_tls_no_fs(cipher)", "bad"),
     ("Cipher suite", "CBC mode", "netsight_tls_cbc(cipher)", "legacy"),
@@ -691,6 +692,21 @@ CERT_CHECKS = [
      "OR c.key_type IN ('ed25519', 'ed448')", "quantum"),
     ("Certificate", "Seen (TLS 1.2 and older)", "1", "info"),
 ]
+# Other protocols (netsight.proto_crypto_raw; needs the sensor's SMB/Kerberos/NTLM/RDP/SNMP logs).
+OTHER_CHECKS = [
+    ("SMB", "SMB1 (broken: no integrity, the WannaCry-era protocol)", "protocol = 'smb' AND version = 'SMB1'", "bad"),
+    ("SMB", "SMB 2.0 / 2.1 (no encryption support)", "protocol = 'smb' AND version IN ('2.0.2', '2.1', '2.x')", "legacy"),
+    ("SMB", "SMB 3 without encryption (file contents in the clear)", "protocol = 'smb' AND startsWith(version, '3') AND algo != 'encrypted'", "legacy"),
+    ("SMB", "SMB 3 encrypted", "protocol = 'smb' AND algo = 'encrypted'", "good"),
+    ("SMB", "Unsigned (no tamper protection)", "protocol = 'smb' AND detail = 'unsigned' AND version != 'SMB1'", "legacy"),
+    ("Windows auth", "Kerberos with RC4 or DES", "protocol = 'kerberos' AND match(algo, '(?i)rc4|des')", "bad"),
+    ("Windows auth", "Kerberos with AES", "protocol = 'kerberos' AND match(algo, '(?i)aes')", "good"),
+    ("Windows auth", "NTLM (relayable; Microsoft is retiring it)", "protocol = 'ntlm'", "legacy"),
+    ("RDP", "Standard RDP security (no TLS)", "protocol = 'rdp' AND upper(version) = 'RDP'", "bad"),
+    ("RDP", "RDP over TLS / CredSSP", "protocol = 'rdp' AND version != '' AND upper(version) != 'RDP'", "good"),
+    ("SNMP", "SNMP v1 / v2c (community string in the clear)", "protocol = 'snmp' AND version IN ('1', '2c', '0', '2')", "bad"),
+    ("SNMP", "SNMP v3", "protocol = 'snmp' AND version = '3'", "good"),
+]
 SSH_CHECKS = [
     ("SSH", "SSH-1", "version = 1", "bad"),
     ("SSH", "Broken cipher (arcfour, DES/3DES, blowfish, CAST, none)", "netsight_ssh_broken_cipher(cipher_alg)", "bad"),
@@ -705,6 +721,16 @@ SSH_CHECKS = [
     ("SSH", "Classical host key (Ed25519, ECDSA, RSA): quantum-vulnerable, NIST disallows after 2035",
      "match(host_key_alg, '^(ssh-ed25519|ssh-ed448|ecdsa-|rsa-sha2|ssh-rsa|ssh-dss)')", "quantum"),
 ]
+
+
+def proto_risk_sql(checks):
+    """(risk, issue) of a proto_crypto_raw row from OTHER_CHECKS, worst level first: bad -> 'weak',
+    legacy -> 'legacy', good -> 'ok'; 'unknown' when no check matches. Conditions are constants."""
+    order = {"bad": 0, "legacy": 1, "good": 2}
+    risk = {"bad": "weak", "legacy": "legacy", "good": "ok"}
+    arms = [f"{cond}, ('{risk[lvl]}', '{label}')" for _, label, cond, lvl in
+            sorted((c for c in checks if c[3] in order), key=lambda c: order[c[3]])]
+    return f"multiIf({', '.join(arms)}, ('unknown', ''))"
 
 
 def scorecard_sql(checks, mac, source, where):
@@ -857,7 +883,18 @@ def api_crypto(qs):
                 "FROM netsight.x509_raw FINAL) AS c ON c.fingerprint = t.cert_fp")
     score = (ch(scorecard_sql(TLS_CHECKS, "client_mac", "netsight.tls_raw", tw), q.params)
              + ch(scorecard_sql(CERT_CHECKS, "client_mac", cert_src, f"{tw} AND cert_fp != ''"), q.params)
-             + ch(scorecard_sql(SSH_CHECKS, "client_mac", "netsight.ssh_raw", sw), q.params))
+             + ch(scorecard_sql(SSH_CHECKS, "client_mac", "netsight.ssh_raw", sw), q.params)
+             + ch(scorecard_sql(OTHER_CHECKS, "client_mac", "netsight.proto_crypto_raw", sw), q.params))
+    other = ch(f"""
+        SELECT protocol, client_mac AS mac, {CLIENT_DEVICE} AS device__, any(vlan) AS vlan__,
+               replaceOne(toString(server_ip), '::ffff:', '') AS addr, server_port AS port,
+               dictGetOrDefault('netsight.ip_device', 'mac', tuple(server_ip), '') AS server_mac__,
+               netsight_device_label(server_mac__, dictGetOrDefault('netsight.ip_device', 'host', tuple(server_ip), '')) AS server_device__,
+               version, algo, detail, {proto_risk_sql(OTHER_CHECKS)}.1 AS risk__, {proto_risk_sql(OTHER_CHECKS)}.2 AS issue__,
+               count() AS conns__, countIf(ok = 0) AS failed__, toUnixTimestamp(max(ts)) AS last__
+        FROM netsight.proto_crypto_raw WHERE {sw}
+        GROUP BY protocol, mac, server_ip, addr, port, version, algo, detail
+        ORDER BY {rank('risk__')}, conns__ DESC LIMIT 300""", q.params)
     # Connections whose certificate fails any check, each counted once (a key can be small AND SHA-1 signed).
     any_bad = " OR ".join(f"({c})" for _, _, c, lvl in CERT_CHECKS if lvl == "bad")
     wc = ch(f"SELECT countIf({any_bad}) AS weak_certs__ FROM {cert_src} WHERE {tw} AND cert_fp != ''", q.params)
@@ -890,7 +927,7 @@ def api_crypto(qs):
     return {"summary": {**(summary[0] if summary else {}), **(ssh_summary[0] if ssh_summary else {}), **(wc[0] if wc else {})},
             "bucket": b, "versions": versions, "scorecard": score, "devices": devices, "servers": servers,
             "own": own, "ciphers": ciphers, "kx": kx, "nonpq_devices": nonpq_devices, "nonpq_servers": nonpq_servers,
-            "ssh": ssh, "certs": certs, "plaintext": plain, "ignored": ignored, "ignored_ssh": ignored_ssh}
+            "ssh": ssh, "certs": certs, "plaintext": plain, "other": other, "ignored": ignored, "ignored_ssh": ignored_ssh}
 
 
 def api_alerts(qs):
@@ -2184,7 +2221,7 @@ def _t_crypto(a, ctx):
     d = api_crypto(ask_qs(a, ctx))
     lim = _ask_limit(a, 30, 100)
     out = {"summary": d["summary"], "scorecard": d["scorecard"]}   # every check, zero rows included
-    for k in ("devices", "servers", "own", "ciphers", "kx", "nonpq_devices", "nonpq_servers", "ssh", "certs", "plaintext"):
+    for k in ("devices", "servers", "own", "ciphers", "kx", "nonpq_devices", "nonpq_servers", "ssh", "certs", "plaintext", "other"):
         out[k] = [ask_row(r, ctx["tz"]) for r in d[k][:lim]]
     if d["ignored"] or d["ignored_ssh"]:
         out["ignored_filters"] = {"tls": d["ignored"], "ssh": d["ignored_ssh"]}

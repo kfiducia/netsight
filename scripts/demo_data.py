@@ -136,6 +136,11 @@ CERTS = {"c-nest": ("home.nest.com", "ecdsa", 256, "ecdsa-with-SHA256", 200),
 LOCAL_TLS = [("macbook-air", "nas", "TLSv12", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "x25519", "c-nas", range(20, 22)),
              ("pixel-8", "printer", "TLSv10", "TLS_RSA_WITH_AES_128_CBC_SHA", "", "c-printer", range(8, 9))]
 # SSH sessions: (client, server device or remote, client software, server software, kex, cipher, mac, host key)
+# Other protocols the Crypto tab grades (netsight-crypto.zeek's logs): (log, client, server, port, fields, per hour)
+OTHER = [("smb", "printer", "nas", 445, {"dialect": "SMB1", "encrypted": False, "signed": False}, 0.5),   # scan to folder
+         ("ntlm", "printer", "nas", 445, {"success": True}, 0.5),
+         ("smb", "living-room-tv", "nas", 445, {"dialect": "3.1.1", "encrypted": False, "signed": True}, 2),
+         ("snmp", "nas", "printer", 161, {"version": "2c"}, 4)]                                              # printer monitoring
 SSH = [("macbook-air", "nas", "SSH-2.0-OpenSSH_10.0", "SSH-2.0-OpenSSH_9.9", "mlkem768x25519-sha256",
         "chacha20-poly1305@openssh.com", "umac-128-etm@openssh.com", "ssh-ed25519"),
        ("work-laptop", "github", "SSH-2.0-OpenSSH_9.6", "SSH-2.0-babeld-demo", "curve25519-sha256",
@@ -196,14 +201,14 @@ def main():
          "reputation": 88, "feed_count": 1, "categories": ["malware"], "feeds": ["demo"], "max_confidence": 80,
          "snapshot": "demo", "checked": fmt(now)[:19]}])
 
-    dns, flows, zeek, uid = [], [], {"ssl": [], "ssh": [], "x509": []}, 0
+    dns, flows, zeek, uid = [], [], {"ssl": [], "ssh": [], "x509": [], "smb": [], "ntlm": [], "snmp": []}, 0
 
     def tls(a, dev, sip, sport, sname, version, cipher, curve, cert):
         mac, ip = DEVICES[dev]
         zeek["ssl"].append({"ts": a, "uid": f"CT{len(zeek['ssl']):08d}", "id.orig_h": ip, "id.orig_p": rng.randrange(49152, 65535),
                             "id.resp_h": sip, "id.resp_p": sport, "version": version, "cipher": cipher, "curve": curve,
                             "server_name": sname, "resumed": False, "established": True, "ssl_history": "CsiI",
-                            "cert_chain_fps": [cert_fp(cert)] if cert else [],
+                            "cert_chain_fps": [cert_fp(cert)] if cert else [], "transport": "tcp",
                             "id.orig_h_mac": mac, "id.orig_h_host": dev})
     for t in range(start, now, STEP):
         hour = time.gmtime(t + tz).tm_hour
@@ -248,6 +253,12 @@ def main():
         for client, server, v, c, k, cert, hours in LOCAL_TLS:
             if hour in hours:
                 tls(t + rng.randrange(STEP), client, DEVICES[server][1], 443, "", v, c, k, cert)
+        for log, client, server, port, fields, per_hour in OTHER:
+            if rng.random() < per_hour * STEP / 3600:
+                mac, ip = DEVICES[client]
+                zeek[log].append({"ts": t + rng.randrange(STEP), "uid": f"CO{sum(map(len, zeek.values())):08d}",
+                                  "id.orig_h": ip, "id.orig_p": rng.randrange(49152, 65535), "id.resp_h": DEVICES[server][1],
+                                  "id.resp_p": port, "id.orig_h_mac": mac, "id.orig_h_host": client, **fields})
         for client, server, csw, ssw, kex, cipher, mac_alg, hostkey in SSH:
             if rng.random() < 0.04:
                 mac, ip = DEVICES[client]
@@ -296,7 +307,8 @@ def main():
                               "certificate.not_valid_before": now - 400 * 86400, "certificate.not_valid_after": now + days * 86400,
                               "basic_constraints.ca": False, "host_cert": True, "san.dns": [cn]})
     for kind, table, parser in (("ssl", "tls_raw", dns_parsers.ZeekSSL), ("ssh", "ssh_raw", dns_parsers.ZeekSSH),
-                                ("x509", "x509_raw", dns_parsers.ZeekX509)):
+                                ("x509", "x509_raw", dns_parsers.ZeekX509), ("smb", "proto_crypto_raw", dns_parsers.ZeekSMB),
+                                ("ntlm", "proto_crypto_raw", dns_parsers.ZeekNTLM), ("snmp", "proto_crypto_raw", dns_parsers.ZeekSNMP)):
         p = parser("demo")
         post(f"INSERT INTO netsight.{table} FORMAT JSONEachRow", [r for z in zeek[kind] for r in p.feed(json.dumps(z))])
     labels = os.environ.get("LABELS_FILE")

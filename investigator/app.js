@@ -559,8 +559,21 @@ async function viewCrypto(m) {
     `<div class="grid2">${panel("Cipher suites")}${panel("Key exchange")}</div>` +
     `<div class="grid2">${panel("Not post-quantum: devices <span class='dim'>(classical key exchange only)</span>")}${panel("Not post-quantum: servers <span class='dim'>(never negotiated it with anyone)</span>")}</div>` +
     panel("SSH sessions") + panel("Certificates <span class='dim'>(TLS 1.2 and older: TLS 1.3 hides them)</span>") +
+    panel("Other protocols <span class='dim'>(SMB, Kerberos, NTLM, RDP, SNMP)</span>") +
     panel("Unencrypted protocols <span class='dim'>(by port, from flows)</span>");
-  const [scB, devB, srvB, ownB, cipB, kxB, npdB, npsB, sshB, certB, plainB] = body.querySelectorAll(".panel .body");
+  const [scB, devB, srvB, ownB, cipB, kxB, npdB, npsB, sshB, certB, otherB, plainB] = body.querySelectorAll(".panel .body");
+  otherB.innerHTML = '<p class="dim">Needs the sensor\'s SMB, Kerberos, NTLM, RDP and SNMP logs (README, "TLS and SSH crypto"). SMB between two devices on the same VLAN never crosses the router, so it isn\'t seen.</p><div></div>';
+  table(otherB.lastElementChild, d.other, [
+    { h: "Protocol", k: "protocol", f: (r) => `<b>${esc(r.protocol.toUpperCase())}</b>` },
+    C.dev,
+    { h: "Server", k: "addr", f: (r) => (r.server_mac ? devEnt(r.server_mac, r.server_device) + " " : "") + ent("ip", r.addr) },
+    { h: "Port", k: "port", f: (r) => ent("port", r.port, null, "", "tcp") },
+    { h: "Risk", k: "risk", v: rankOf, f: (r) => riskBadge(r.risk, r.issue) },
+    { h: "Version", k: "version", f: (r) => (r.version ? `<code>${esc(r.version)}</code>` : '<span class="dim">—</span>') },
+    { h: "Encryption / cipher", f: (r) => [r.algo, r.detail].filter(Boolean).map((x) => `<code>${esc(x)}</code>`).join(" ") || '<span class="dim">—</span>' },
+    { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) + (r.failed ? ` <span class="badge mut" title="Failed authentications">${num(r.failed)} failed</span>` : "") },
+    C.last,
+  ], "risk");
   const status = (r) => (r.level === "bad" ? (r.conns ? '<span class="badge bad">FOUND</span>' : '<span class="badge mut">NONE ✓</span>')
     : r.level === "legacy" ? (r.conns ? '<span class="badge new">LEGACY</span>' : '<span class="badge mut">NONE ✓</span>')
     : r.level === "quantum" ? (r.conns ? '<span class="badge new" title="Safe today, but breakable by a future quantum computer. NIST IR 8547 schedules it: 112-bit (RSA-2048) deprecated after 2030, all classical RSA/ECC/x25519 disallowed after 2035. Key exchange matters first: recorded traffic can be decrypted later.">QUANTUM-VULNERABLE</span>' : '<span class="badge mut">NONE ✓</span>')

@@ -61,11 +61,11 @@ IDLE_S = float(os.environ.get("IDLE_SECONDS", "15"))
 MAX_WINDOW_S = float(os.environ.get("MAX_WINDOW_SECONDS", "3600"))
 TABLES = {"dns": "netsight.dns_raw", "hostmap": "netsight.hostmap_raw", "appid": "netsight.appid_raw",
           "appstats": "netsight.appid_stats", "tls": "netsight.tls_raw", "ssh": "netsight.ssh_raw",
-          "x509": "netsight.x509_raw"}
+          "x509": "netsight.x509_raw", "proto": "netsight.proto_crypto_raw"}
 # Tables with millisecond row times whose daily rollup counts at insert: the file source drops rows at or
 # before its cursor. (A Loki source still re-reads a few boundary rows after a restart or a full page, which
 # collapse in the raw table but are counted again by the rollup, as for DNS.)
-EXACT_TABLES = {"dns", "tls", "ssh", "x509"}
+EXACT_TABLES = {"dns", "tls", "ssh", "x509", "proto"}
 # Resume cursor per table: epoch ms of the newest row this source stored.
 CURSORS = {
     "dns": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.dns_raw WHERE sensor = {s:String}",
@@ -75,6 +75,7 @@ CURSORS = {
     "tls": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.tls_raw WHERE sensor = {s:String}",
     "ssh": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.ssh_raw WHERE sensor = {s:String}",
     "x509": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.x509_raw WHERE sensor = {s:String}",
+    "proto": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.proto_crypto_raw WHERE sensor = {s:String}",
 }
 
 
@@ -134,7 +135,7 @@ def fill_macs(rows):
 def insert(parser, rows):
     if not rows:
         return
-    if parser.fill_mac and parser.table in ("dns", "tls", "ssh"):
+    if parser.fill_mac and parser.table in ("dns", "tls", "ssh", "proto"):
         rows = fill_macs(rows)
     ch_insert(TABLES[parser.table], rows)
 
