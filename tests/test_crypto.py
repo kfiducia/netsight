@@ -207,6 +207,13 @@ class TestInvestigatorCryptoTab(unittest.TestCase):
         self.assertEqual(sql.count("countIf("), len(self.server.TLS_CHECKS))
         self.assertIn("ARRAY JOIN xs AS x", sql)     # one row per check, zero counts included
 
+    def test_non_pq_tables_say_who_lacks_it(self):
+        self.server.api_crypto({})
+        dev = next(s for s, _ in self.calls if "AS to_pq_servers__" in s)
+        self.assertIn("'device'", dev)            # classical even to servers that do PQ with others
+        srv = next(s for s, _ in self.calls if "AS pq_capable_devices__" in s)
+        self.assertIn("'server'", srv)            # its clients do PQ elsewhere
+
     def test_bad_port_is_refused(self):
         with self.assertRaises(self.server.BadRequest):
             self.server.api_crypto({"f": ["port:=:https"]})

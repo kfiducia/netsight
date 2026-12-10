@@ -641,6 +641,12 @@ TLS_ISSUE = "netsight_tls_issue(version, cipher, curve)"
 SSH_ARGS = "version, kex_alg, cipher_alg, mac_alg, host_key_alg"
 RISK_ORDER = "['broken', 'failed', 'weak', 'legacy', 'ok', 'unknown']"
 TLS_SERVER = "if(server_name != '', server_name, replaceOne(toString(server_ip), '::ffff:', ''))"
+# Who lacks post-quantum, per device (over its classical connections, given pq__ and to_pq_servers__):
+#   device     never PQ, and classical even to servers that do PQ with other devices: its TLS stack lacks it
+#   some apps  does PQ, but some apps on it went classical to servers that offer PQ (an older library)
+#   sites      its classical connections all went to servers that never did PQ: the sites don't offer it
+#   untested   never PQ, but every server it used lacks PQ too, so its own support can't be seen
+PQ_CAUSE_DEVICE = "multiIf(to_pq_servers__ > 0 AND pq__ = 0, 'device', to_pq_servers__ > 0, 'some apps', pq__ = 0, 'untested', 'sites')"
 CLIENT_DEVICE = ("netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(client_mac), "
                  "if(any(client_host) != '', any(client_host), client_mac)))")
 # Services that send their contents in the clear, by the port they listen on (a guess from the port alone).
@@ -857,9 +863,13 @@ def api_crypto(qs):
     wc = ch(f"SELECT countIf({any_bad}) AS weak_certs__ FROM {cert_src} WHERE {tw} AND cert_fp != ''", q.params)
     # Not post-quantum: per device (whose stack lacks it) and per server (which never negotiated it with anyone,
     # so most likely doesn't offer it).
+    pq_servers = f"(SELECT {TLS_SERVER} FROM netsight.tls_raw WHERE {tw} AND netsight_tls_pq(curve))"
+    pq_clients = f"(SELECT client_mac FROM netsight.tls_raw WHERE {tw} AND client_mac != '' AND netsight_tls_pq(curve))"
     nonpq_devices = ch(f"""
         SELECT client_mac AS mac, {CLIENT_DEVICE} AS device__, any(vlan) AS vlan__, countIf(cipher != '') AS handshakes__,
                countIf(netsight_tls_pq(curve)) AS pq__, countIf(cipher != '' AND NOT netsight_tls_pq(curve)) AS nonpq__,
+               countIf(cipher != '' AND NOT netsight_tls_pq(curve) AND {TLS_SERVER} IN {pq_servers}) AS to_pq_servers__,
+               {PQ_CAUSE_DEVICE} AS cause__,
                arraySlice(groupUniqArrayIf({TLS_SERVER}, cipher != '' AND NOT netsight_tls_pq(curve)), 1, 8) AS servers__,
                toUnixTimestamp(max(ts)) AS last__
         FROM netsight.tls_raw WHERE {tw} AND client_mac != ''
@@ -868,6 +878,8 @@ def api_crypto(qs):
         SELECT {TLS_SERVER} AS server, server_name != '' AS named__, any(server_port) AS port__,
                any(server_vlan) AS server_vlan__, count() AS conns__,
                uniqExactIf(client_mac, client_mac != '') AS devices__,
+               uniqExactIf(client_mac, client_mac IN {pq_clients}) AS pq_capable_devices__,
+               if(pq_capable_devices__ > 0, 'server', 'unclear') AS cause__,
                arraySlice(groupUniqArray(curve), 1, 4) AS groups__, toUnixTimestamp(max(ts)) AS last__
         FROM netsight.tls_raw WHERE {tw} AND cipher != ''
         GROUP BY server, named__ HAVING countIf(netsight_tls_pq(curve)) = 0

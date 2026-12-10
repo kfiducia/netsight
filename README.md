@@ -284,7 +284,9 @@ filters (device, VLAN, and the server's IP, hostname, domain or port; `lip` is t
 **scorecard** that lists every check with its connections and devices, zeros included ("TLS 1.0/1.1: 0",
 "RSA key under 2048 bits: 0"), so an absence is stated rather than implied, then totals, TLS versions
 over time, devices and servers on old crypto, your own TLS servers, cipher suites, key exchange, SSH sessions,
-certificates, devices and servers that aren't post-quantum, and unencrypted protocols, worst first. The Grafana
+certificates, devices and servers that aren't post-quantum (with who lacks it: the device, some apps on it, or
+the site, worked out from which devices and servers do post-quantum with anyone else), and unencrypted
+protocols, worst first. The Grafana
 **Netsight — Crypto** dashboard has the same plus a 13-month trend: the shares of TLS 1.3 and post-quantum key exchange, devices and
 servers on old crypto, your own TLS services (NAS, printer and camera UIs) and the worst they negotiated,
 cipher suites, key-exchange groups, a 13-month trend, every SSH session, certificates, and connections to
