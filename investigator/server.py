@@ -635,6 +635,164 @@ def api_dns_servers(qs):
     return {"lookups": lookups, "tls": tls, "ignored": ignored}
 
 
+# ── Crypto (TLS / SSH handshakes; schema.sql tls_raw, ssh_raw, x509_raw and the netsight_*_risk grading) ──
+TLS_RISK = "netsight_tls_risk(version, cipher, curve)"
+TLS_ISSUE = "netsight_tls_issue(version, cipher, curve)"
+SSH_ARGS = "version, kex_alg, cipher_alg, mac_alg, host_key_alg"
+RISK_ORDER = "['broken', 'failed', 'weak', 'legacy', 'ok', 'unknown']"
+TLS_SERVER = "if(server_name != '', server_name, replaceOne(toString(server_ip), '::ffff:', ''))"
+CLIENT_DEVICE = ("netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(client_mac), "
+                 "if(any(client_host) != '', any(client_host), client_mac)))")
+# Services that send their contents in the clear, by the port they listen on (a guess from the port alone).
+PLAINTEXT_PORTS = {21: "FTP", 23: "Telnet", 69: "TFTP", 80: "HTTP", 110: "POP3", 143: "IMAP", 161: "SNMP",
+                   389: "LDAP", 512: "rexec", 513: "rlogin", 514: "rsh", 1883: "MQTT", 5900: "VNC"}
+PLAINTEXT_UDP = (69, 161)
+
+
+def crypto_where(q):
+    """WHERE parts for tls_raw / ssh_raw from the request's filters (both tables share these columns),
+    and the filter keys that don't apply. ip/host/domain/port are the server side, lip the client."""
+    parts, ignored = [q.time_sql()], []
+    for key, op, val in q.filters:
+        if key == "device":
+            c = f"client_mac = {q.p(val)}"
+        elif key == "name":
+            c = (f"positionCaseInsensitive(dictGetOrDefault('netsight.mac_name', 'host', tuple(client_mac), "
+                 f"client_host), {q.p(val)}) > 0")
+        elif key == "vlan":
+            c = f"(vlan = {q.p(val)} OR server_vlan = {q.p(val)})"
+        elif key == "ip":
+            c = f"replaceOne(toString(server_ip), '::ffff:', '') = {q.p(val)}"
+        elif key == "lip":
+            c = f"replaceOne(toString(client_ip), '::ffff:', '') = {q.p(val)}"
+        elif key in ("port", "svcport"):
+            if not val.isdigit():
+                raise BadRequest(f"{key} must be a number")
+            c = f"server_port = {q.p(int(val), 'UInt16')}"
+        else:
+            ignored.append(key)
+            continue
+        parts.append(c if op == "=" else f"NOT ({c})")
+    return parts, sorted(set(ignored))
+
+
+def tls_where(q):
+    """crypto_where plus the TLS-only name filters (the SNI name the client asked for)."""
+    parts, ignored = crypto_where(q)
+    for key, op, val in q.filters:
+        if key == "host":
+            c = f"positionCaseInsensitive(server_name, {q.p(val)}) > 0"
+        elif key == "domain":
+            c = f"(server_name = {q.p(val)} OR endsWith(server_name, {q.p('.' + val)}))"
+        else:
+            continue
+        ignored = [k for k in ignored if k != key]
+        parts.append(c if op == "=" else f"NOT ({c})")
+    return " AND ".join(parts), ignored
+
+
+def api_crypto(qs):
+    """The Crypto tab: what TLS and SSH handshakes negotiated in range, graded (schema.sql), plus
+    connections to ports of unencrypted protocols (from flows). Empty without Zeek TLS/SSH logs."""
+    q = Q(qs)
+    tw, ignored = tls_where(q)
+    sparts, _ = crypto_where(q)
+    sw = " AND ".join(sparts)
+    rank = lambda col: f"indexOf({RISK_ORDER}, {col})"  # noqa: E731
+    b = q.bucket(90)
+    summary = ch(f"""
+        SELECT count() AS tls__, countIf(version != '') AS handshakes__,
+               countIf(version = 'TLSv13') AS tls13__, countIf(netsight_tls_pq(curve)) AS pq__,
+               countIf({TLS_RISK} IN ('broken', 'weak')) AS weak__, countIf({TLS_RISK} = 'legacy') AS legacy__,
+               uniqExactIf(client_mac, client_mac != '') AS devices__,
+               uniqExactIf(client_mac, client_mac != '' AND {TLS_RISK} IN ('broken', 'weak')) AS weak_devices__
+        FROM netsight.tls_raw WHERE {tw}""", q.params)
+    ssh_summary = ch(f"""
+        SELECT count() AS ssh__, countIf(netsight_ssh_risk({SSH_ARGS}) IN ('broken', 'weak', 'failed')) AS ssh_weak__
+        FROM netsight.ssh_raw WHERE {sw}""", q.params)
+    versions = ch(f"""
+        SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL {q.p(b, 'UInt32')} SECOND)) AS t,
+               if(version = '', 'none', version) AS v, count() AS n__
+        FROM netsight.tls_raw WHERE {tw} GROUP BY t, v ORDER BY t""", q.params)
+    devices = ch(f"""
+        SELECT client_mac AS mac, {CLIENT_DEVICE} AS device__, any(vlan) AS vlan__, {TLS_RISK} AS risk__,
+               {TLS_ISSUE} AS issue__, groupUniqArray(version) AS versions__,
+               arraySlice(groupUniqArray(cipher), 1, 4) AS ciphers__,
+               arraySlice(groupUniqArray({TLS_SERVER}), 1, 8) AS servers__,
+               count() AS conns__, toUnixTimestamp(min(ts)) AS first__, toUnixTimestamp(max(ts)) AS last__
+        FROM netsight.tls_raw WHERE {tw} AND client_mac != '' AND {TLS_RISK} IN ('broken', 'weak', 'legacy')
+        GROUP BY mac, risk__, issue__ ORDER BY {rank('risk__')}, conns__ DESC LIMIT 300""", q.params)
+    servers = ch(f"""
+        SELECT {TLS_SERVER} AS server, server_name != '' AS named__,
+               replaceOne(toString(any(server_ip)), '::ffff:', '') AS ip__, any(server_port) AS port__,
+               any(server_vlan) AS server_vlan__, {TLS_RISK} AS risk__, {TLS_ISSUE} AS issue__,
+               groupUniqArray(version) AS versions__, arraySlice(groupUniqArray(cipher), 1, 3) AS ciphers__,
+               uniqExactIf(client_mac, client_mac != '') AS devices__, count() AS conns__,
+               toUnixTimestamp(max(ts)) AS last__
+        FROM netsight.tls_raw WHERE {tw} AND {TLS_RISK} IN ('broken', 'weak', 'legacy')
+        GROUP BY server, named__, risk__, issue__ ORDER BY {rank('risk__')}, devices__ DESC, conns__ DESC LIMIT 300""", q.params)
+    own = ch(f"""
+        SELECT replaceOne(toString(server_ip), '::ffff:', '') AS ip, server_port AS port,
+               dictGetOrDefault('netsight.ip_device', 'mac', tuple(server_ip), '') AS mac__,
+               netsight_device_label(mac__, dictGetOrDefault('netsight.ip_device', 'host', tuple(server_ip), '')) AS device__,
+               any(server_vlan) AS vlan__, groupUniqArray(version) AS versions__,
+               arraySlice(groupUniqArray(cipher), 1, 4) AS ciphers__,
+               arrayElement(arraySort(x -> indexOf({RISK_ORDER}, x), groupUniqArray({TLS_RISK})), 1) AS worst__,
+               uniqExactIf(client_mac, client_mac != '') AS clients__, count() AS conns__,
+               toUnixTimestamp(max(ts)) AS last__
+        FROM netsight.tls_raw WHERE {tw} AND server_vlan != ''
+        GROUP BY server_ip, server_port ORDER BY {rank('worst__')}, conns__ DESC LIMIT 200""", q.params)
+    ciphers = ch(f"""
+        SELECT version, cipher, {TLS_RISK} AS risk__, {TLS_ISSUE} AS issue__, count() AS conns__,
+               uniqExactIf(client_mac, client_mac != '') AS devices__
+        FROM netsight.tls_raw WHERE {tw} AND cipher != ''
+        GROUP BY version, cipher, risk__, issue__ ORDER BY {rank('risk__')}, conns__ DESC LIMIT 200""", q.params)
+    kx = ch(f"""
+        SELECT curve, netsight_tls_pq(curve) AS pq__, count() AS conns__,
+               uniqExactIf(client_mac, client_mac != '') AS devices__
+        FROM netsight.tls_raw WHERE {tw} AND cipher != ''
+        GROUP BY curve, pq__ ORDER BY conns__ DESC LIMIT 100""", q.params)
+    ssh = ch(f"""
+        SELECT client_mac AS mac, {CLIENT_DEVICE} AS device__, any(vlan) AS vlan__,
+               replaceOne(toString(server_ip), '::ffff:', '') AS addr, server_port AS port,
+               dictGetOrDefault('netsight.ip_device', 'mac', tuple(server_ip), '') AS server_mac__,
+               netsight_device_label(server_mac__, dictGetOrDefault('netsight.ip_device', 'host', tuple(server_ip), '')) AS server_device__,
+               netsight_ssh_risk({SSH_ARGS}) AS risk__, netsight_ssh_issue({SSH_ARGS}) AS issue__,
+               netsight_ssh_pq(kex_alg) AS pq__, any(client) AS client_sw__, any(server) AS server_sw__,
+               kex_alg, cipher_alg, any(mac_alg) AS mac_alg__, any(host_key_alg) AS host_key__,
+               count() AS sessions__, toUnixTimestamp(max(ts)) AS last__
+        FROM netsight.ssh_raw WHERE {sw}
+        GROUP BY mac, server_ip, addr, port, risk__, issue__, pq__, kex_alg, cipher_alg
+        ORDER BY {rank('risk__')}, sessions__ DESC LIMIT 200""", q.params)
+    certs = ch(f"""
+        SELECT c.subject AS subject, c.issuer AS issuer, c.key_type AS key_type, c.key_length AS key_length,
+               c.sig_alg AS sig_alg, toUnixTimestamp(c.not_after) AS expires,
+               netsight_cert_issue(c.key_type, c.key_length, c.sig_alg, c.is_ca, c.not_after, t.last_dt) AS issue,
+               t.servers AS servers, t.devices AS devices, t.conns AS conns
+        FROM (
+            SELECT cert_fp, arraySlice(groupUniqArray({TLS_SERVER}), 1, 4) AS servers,
+                   uniqExactIf(client_mac, client_mac != '') AS devices, count() AS conns, toDateTime(max(ts)) AS last_dt
+            FROM netsight.tls_raw WHERE {tw} AND cert_fp != '' GROUP BY cert_fp
+        ) AS t INNER JOIN (SELECT * FROM netsight.x509_raw FINAL) AS c ON c.fingerprint = t.cert_fp
+        ORDER BY issue = '', conns DESC LIMIT 200""", q.params)
+    # Fixed constants of this module (not request input), so inlined.
+    ports = "[" + ", ".join(f"toUInt16({p})" for p in PLAINTEXT_PORTS) + "]"
+    names = "[" + ", ".join(f"'{n}'" for n in PLAINTEXT_PORTS.values()) + "]"
+    udp = "[" + ", ".join(f"toUInt16({p})" for p in PLAINTEXT_UDP) + "]"
+    plain = ch(f"""
+        SELECT mac, any(device) AS device__, any(vlan) AS vlan__, proto, rport,
+               transform(rport, {ports}, {names}, '') AS protocol__, direction = 'internal' AS internal__,
+               arraySlice(groupUniqArray(if(direction = 'internal', rname, if(rname != '', rname, rip))), 1, 6) AS servers__,
+               uniqExact(local_ip, local_port, rip, rport) AS conns__, sum(down + up) AS bytes__,
+               toUnixTimestamp(max(ts)) AS last__
+        FROM netsight.conn
+        WHERE {q.where(extra=f"direction IN ('out', 'internal') AND has({ports}, rport) AND (upper(proto) = 'UDP') = has({udp}, rport)")}
+        GROUP BY mac, proto, rport, internal__ ORDER BY conns__ DESC LIMIT 200""", q.params)
+    return {"summary": {**(summary[0] if summary else {}), **(ssh_summary[0] if ssh_summary else {})},
+            "bucket": b, "versions": versions, "devices": devices, "servers": servers, "own": own,
+            "ciphers": ciphers, "kx": kx, "ssh": ssh, "certs": certs, "plaintext": plain, "ignored": ignored}
+
+
 def api_alerts(qs):
     q = Q(qs)
     needles = [v for k, op, v in q.filters if op == "=" and k in ("ip", "lip", "domain", "host", "device")]
@@ -1922,6 +2080,17 @@ def _t_dns_servers(a, ctx):
             "dns_over_tls": [ask_row(r, ctx["tz"]) for r in d["tls"][:50]]}
 
 
+def _t_crypto(a, ctx):
+    d = api_crypto(ask_qs(a, ctx))
+    lim = _ask_limit(a, 30, 100)
+    out = {"summary": d["summary"]}
+    for k in ("devices", "servers", "own", "ciphers", "kx", "ssh", "certs", "plaintext"):
+        out[k] = [ask_row(r, ctx["tz"]) for r in d[k][:lim]]
+    if d["ignored"]:
+        out["ignored_filters"] = d["ignored"]
+    return out
+
+
 def _t_hunt(a, ctx):
     name = a.get("name")
     if not isinstance(name, str) or name not in HUNTS:
@@ -2052,6 +2221,11 @@ ASK_TOOLS = {
                                       {"limit": _LIMIT})),
     "dns_servers": (_t_dns_servers, _ask_tool("dns_servers", "Devices that sent DNS to servers other than the "
                                               "owner's resolvers (plain DNS with names, and DNS-over-TLS).")),
+    "crypto": (_t_crypto, _ask_tool("crypto", "TLS and SSH crypto: what handshakes negotiated (TLS version, cipher "
+                                    "suite, key exchange incl. post-quantum; SSH algorithms), graded broken/weak/legacy/ok, "
+                                    "per device, per server, your own TLS servers, certificates, and connections to "
+                                    "unencrypted protocols (Telnet, FTP, HTTP...). Filters: device, name, vlan, ip/host/domain/port "
+                                    "(the server), lip (the client).", {"limit": _LIMIT})),
     "hunt": (_t_hunt, _ask_tool("hunt", "Run a ready-made hunt over internet traffic. " + "; ".join(
         f"{k}: {v}" for k, v in HUNTS.items()), {"name": {"type": "string", "enum": list(HUNTS)}, "limit": _LIMIT},
         ["name"])),
@@ -2273,6 +2447,7 @@ def _ask(cfg, remote, question, history, tz, user):
 ROUTES = {"/api/summary": api_summary, "/api/series": api_series, "/api/sankey": api_sankey,
           "/api/group": api_group, "/api/connections": api_connections,
           "/api/conversations": api_conversations, "/api/dns": api_dns, "/api/dns_servers": api_dns_servers,
+          "/api/crypto": api_crypto,
           "/api/alerts": api_alerts, "/api/entity": api_entity, "/api/hunt": api_hunt,
           "/api/suggest": api_suggest, "/api/intel": api_intel}
 # Per-user handlers: fn(user, json_body). POSTs change state or spend LLM tokens, so they also get

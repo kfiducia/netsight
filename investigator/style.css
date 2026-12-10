@@ -122,6 +122,7 @@ tr.detail th { position: static; background: var(--sunk); }
 .info { border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 12px; }
 .info:hover { color: var(--accent); }
 .list { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+td code { font: 11.5px var(--f-mono); word-break: break-all; }
 .dim { color: var(--muted); }
 
 /* ── hunt ── */

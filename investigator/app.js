@@ -497,6 +497,140 @@ async function viewDNS(m) {
   ], "last");
 }
 
+// ── Crypto (TLS / SSH handshakes; grading from schema.sql) ────────────────────────────────────
+const TLS_V = { TLSv13: "TLS 1.3", TLSv12: "TLS 1.2", TLSv11: "TLS 1.1", TLSv10: "TLS 1.0", SSLv3: "SSL 3", SSLv2: "SSL 2", DTLSv12: "DTLS 1.2", DTLSv10: "DTLS 1.0", none: "no reply" };
+const tlsV = (v) => TLS_V[v] || v || "—";
+const RISK = { broken: ["bad", "Broken: trivially attackable (SSL, RC4, DES/3DES, NULL/export suites, SSH-1)"],
+  failed: ["bad", "The two sides couldn't agree on algorithms: often one of them is too old for the other"],
+  weak: ["bad", "Weak: deprecated (TLS 1.0/1.1), no forward secrecy (RSA key exchange), or SHA-1 in SSH/certificates"],
+  legacy: ["new", "Legacy: CBC cipher suites. Still safe in practice, but not what a current stack picks"],
+  ok: ["mut", "Modern"], unknown: ["mut", "No server reply seen, so nothing was negotiated"] };
+const riskBadge = (r, issue) => `<span class="badge ${(RISK[r] || RISK.unknown)[0]}" title="${esc((RISK[r] || RISK.unknown)[1])}">${esc((r || "unknown").toUpperCase())}</span>${issue ? ` <span class="dim">${esc(issue)}</span>` : ""}`;
+const RISK_RANK = ["broken", "failed", "weak", "legacy", "ok", "unknown"];
+const rankOf = (r) => -RISK_RANK.indexOf(r.risk ?? r.worst);   // tables sort descending: worst first
+const pq = (on) => (on ? ' <span class="badge new" title="Post-quantum hybrid key exchange: safe against recording now and decrypting later with a quantum computer">PQ</span>' : "");
+const isIp = (s) => /^[0-9a-f:.]+$/i.test(s);
+const serverEnt = (s) => (isIp(s) ? ent("ip", s) : ent("host", s));
+const chips = (xs, f) => `<div class="list">${(xs || []).filter((x) => x !== "").map(f).join("")}</div>`;
+const share = (a, b) => (b ? Math.round((100 * a) / b) + "%" : "—");
+
+function stacked(el, rows, bucket, order, colors) {
+  const keys = [...new Set(rows.map((r) => r.v))].sort((a, b) => order.indexOf(a) - order.indexOf(b));
+  const c = chart(el);
+  c.setOption({
+    backgroundColor: "transparent", animation: false, grid: { left: 50, right: 16, top: 28, bottom: 28 },
+    tooltip: { trigger: "axis" }, legend: { top: 0, right: 0, textStyle: { color: css("--muted") } },
+    xAxis: { type: "time", ...axisStyle() }, yAxis: { type: "value", ...axisStyle() },
+    series: keys.map((k) => ({ name: tlsV(k), type: "bar", stack: "v", barCategoryGap: "10%", itemStyle: { color: colors[k] || "#6b7b85" },
+      data: rows.filter((r) => r.v === k).map((r) => [r.t * 1000, r.n]) })),
+  });
+  c.on("click", (p) => { const t = p.value[0] / 1000; S.r = null; S.from = t - bucket; S.to = t + 2 * bucket; writeState(); render(); });
+}
+
+async function viewCrypto(m) {
+  m.innerHTML = `<div class="kpis" id="ckpis"><div class="loading sm">Loading…</div></div><div id="cbody">${LOADING}</div>`;
+  const d = await api("crypto");
+  if (!m.isConnected) return;
+  const s = d.summary;
+  const kpis = [
+    ["TLS connections", num(s.tls), ""], ["TLS 1.3", share(s.tls13, s.handshakes), ""],
+    ["Post-quantum", share(s.pq, s.handshakes), ""],
+    ["Devices on weak TLS", num(s.weak_devices), s.weak_devices ? "bad" : ""],
+    ["Weak/broken TLS", num(s.weak), s.weak ? "bad" : ""], ["Legacy (CBC)", num(s.legacy), ""],
+    ["SSH sessions", num(s.ssh), ""], ["Weak SSH", num(s.ssh_weak), s.ssh_weak ? "bad" : ""]];
+  m.querySelector("#ckpis").innerHTML = kpis.map(([l, v, c]) => `<div class="kpi"><div class="l">${l}</div><div class="v ${c}">${v}</div></div>`).join("");
+  const body = m.querySelector("#cbody");
+  if (!s.tls && !s.ssh && !d.plaintext.length) {
+    body.innerHTML = `<div class="empty">No TLS or SSH handshakes in this range. They come from Zeek's ssl.log / ssh.log (README, "TLS and SSH crypto").</div>`;
+    return;
+  }
+  const note = d.ignored.length ? `<p class="dim">Not applied to TLS/SSH: ${d.ignored.map(esc).join(", ")}.</p>` : "";
+  body.innerHTML = note +
+    `<div class="panel"><h3>TLS versions <span class="ctl dim">click a bar to zoom</span></h3><div class="chart" id="cv">${LOADING}</div></div>` +
+    panel("Devices on old crypto <span class='dim'>(TLS: broken, weak or legacy)</span>") +
+    panel("Servers that negotiated old TLS <span class='dim'>(fine for other devices? then it's the client)</span>") +
+    panel("Your own TLS servers <span class='dim'>(NAS, printer, camera, router UIs)</span>") +
+    `<div class="grid2">${panel("Cipher suites")}${panel("Key exchange")}</div>` +
+    panel("SSH sessions") + panel("Certificates <span class='dim'>(TLS 1.2 and older: TLS 1.3 hides them)</span>") +
+    panel("Unencrypted protocols <span class='dim'>(by port, from flows)</span>");
+  const [devB, srvB, ownB, cipB, kxB, sshB, certB, plainB] = body.querySelectorAll(".panel .body");
+  const VCOL = { TLSv13: "#4cc3d9", TLSv12: "#8fd694", TLSv11: "#e8c547", TLSv10: "#f0a35e", SSLv3: "#ef6f6c", SSLv2: "#ef6f6c", none: "#6b7b85" };
+  if (d.versions.length) stacked(body.querySelector("#cv"), d.versions, d.bucket, Object.keys(TLS_V), VCOL); else body.querySelector("#cv").innerHTML = '<div class="empty">No TLS</div>';
+  devB.innerHTML = '<p class="dim">One row per device and problem. The servers show what it was talking to: one old app, or the whole device?</p><div></div>';
+  table(devB.lastElementChild, d.devices, [
+    C.dev, C.vlan,
+    { h: "Risk", k: "risk", v: rankOf, f: (r) => riskBadge(r.risk, r.issue) },
+    { h: "Versions", f: (r) => esc(r.versions.map(tlsV).join(", ")) },
+    { h: "Cipher suites", f: (r) => chips(r.ciphers, (c) => `<code>${esc(c)}</code>`) },
+    { h: "Talking to", f: (r) => chips(r.servers, serverEnt) },
+    { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) }, C.last,
+  ], "risk");
+  table(srvB, d.servers, [
+    { h: "Server", k: "server", f: (r) => serverEnt(r.server) + (r.named ? ` <span class="dim">${esc(r.ip)}</span>` : "") },
+    { h: "Port", k: "port", f: (r) => ent("port", r.port, null, "", "tcp") },
+    { h: "Where", f: (r) => (r.server_vlan ? ent("vlan", r.server_vlan) : '<span class="dim">internet</span>') },
+    { h: "Risk", k: "risk", v: rankOf, f: (r) => riskBadge(r.risk, r.issue) },
+    { h: "Versions", f: (r) => esc(r.versions.map(tlsV).join(", ")) },
+    { h: "Cipher suites", f: (r) => chips(r.ciphers, (c) => `<code>${esc(c)}</code>`) },
+    { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
+    { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) }, C.last,
+  ], "risk");
+  ownB.innerHTML = '<p class="dim">The worst each one negotiated. To see everything a server still <i>accepts</i>, scan it: <code>nmap --script ssl-enum-ciphers -p &lt;port&gt; &lt;address&gt;</code>.</p><div></div>';
+  table(ownB.lastElementChild, d.own, [
+    { h: "Server", k: "ip", f: (r) => (r.mac ? devEnt(r.mac, r.device) + " " : "") + ent("ip", r.ip) },
+    { h: "Port", k: "port", f: (r) => ent("port", r.port, null, "", "tcp") }, C.vlan,
+    { h: "Worst", k: "worst", v: rankOf, f: (r) => riskBadge(r.worst) },
+    { h: "Versions", f: (r) => esc(r.versions.map(tlsV).join(", ")) },
+    { h: "Cipher suites", f: (r) => chips(r.ciphers, (c) => `<code>${esc(c)}</code>`) },
+    { h: "Clients", k: "clients", cls: "num", f: (r) => num(r.clients) },
+    { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) }, C.last,
+  ], "worst");
+  table(cipB, d.ciphers, [
+    { h: "Version", k: "version", f: (r) => esc(tlsV(r.version)) },
+    { h: "Cipher suite", k: "cipher", f: (r) => `<code>${esc(r.cipher)}</code>` },
+    { h: "Risk", k: "risk", v: rankOf, f: (r) => riskBadge(r.risk, r.issue) },
+    { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) },
+    { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
+  ], "risk");
+  const kxTotal = d.kx.reduce((a, r) => a + r.conns, 0);
+  table(kxB, d.kx, [
+    { h: "Group", k: "curve", f: (r) => (r.curve ? `<code>${esc(r.curve)}</code>` : '<span class="dim" title="TLS 1.2 RSA or finite-field DHE key exchange names no group">none named</span>') + pq(r.pq) },
+    { h: "Share", k: "conns", cls: "num", f: (r) => share(r.conns, kxTotal) },
+    { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) },
+    { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
+  ], "conns");
+  table(sshB, d.ssh, [
+    C.dev,
+    { h: "Server", k: "addr", f: (r) => (r.server_mac ? devEnt(r.server_mac, r.server_device) + " " : "") + ent("ip", r.addr) },
+    { h: "Port", k: "port", f: (r) => ent("port", r.port, null, "", "tcp") },
+    { h: "Risk", k: "risk", v: rankOf, f: (r) => riskBadge(r.risk, r.issue) + pq(r.pq) },
+    { h: "Software", f: (r) => `<div class="list"><span class="dim">${esc(r.client_sw || "?")}</span><span class="dim">→ ${esc(r.server_sw || "?")}</span></div>` },
+    { h: "Key exchange", k: "kex_alg", f: (r) => `<code>${esc(r.kex_alg)}</code>` },
+    { h: "Cipher / MAC", f: (r) => `<code>${esc(r.cipher_alg)}</code> <code class="dim">${esc(r.mac_alg)}</code>` },
+    { h: "Host key", f: (r) => `<code>${esc(r.host_key)}</code>` },
+    { h: "Sessions", k: "sessions", cls: "num", f: (r) => num(r.sessions) }, C.last,
+  ], "risk");
+  table(certB, d.certs, [
+    { h: "Subject", k: "subject", f: (r) => esc(r.subject) },
+    { h: "Issuer", f: (r) => `<span class="dim">${esc(r.issuer)}</span>` },
+    { h: "Key", f: (r) => esc(`${r.key_type} ${r.key_length}`) },
+    { h: "Signature", f: (r) => `<code>${esc(r.sig_alg)}</code>` },
+    { h: "Expires", k: "expires", cls: "t", f: (r) => when(r.expires) },
+    { h: "Problem", k: "issue", f: (r) => (r.issue ? `<span class="badge bad">${esc(r.issue.toUpperCase())}</span>` : '<span class="dim">—</span>') },
+    { h: "Servers", f: (r) => chips(r.servers, serverEnt) },
+    { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
+    { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) },
+  ], "issue");
+  plainB.innerHTML = '<p class="dim">No crypto at all: connections to ports of protocols that send their contents (often logins) in the clear. A guess from the port; HTTP is usually harmless (redirects, OS checks), the rest deserves a look.</p><div></div>';
+  table(plainB.lastElementChild, d.plaintext, [
+    C.dev, C.vlan,
+    { h: "Protocol", k: "rport", f: (r) => ent("port", r.rport, `${r.proto.toLowerCase()}/${r.rport}`, "", r.proto.toLowerCase()) },
+    { h: "To", f: (r) => (r.internal ? "your network" : '<span class="dim">internet</span>') },
+    { h: "Servers", f: (r) => chips(r.servers, (x) => (r.internal ? `<span>${esc(x)}</span>` : serverEnt(x))) },
+    { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) }, C.bytes, C.last,
+  ], "conns");
+}
+
 function alertSummary(lt, e) {
   const ip = (x) => (x ? ent("ip", x) : "");
   if (lt === "snort") return `<b>${esc(e.msg)}</b> <span class="badge mut">sid ${esc(e.sid)}</span><br>${ip(e.src)}${e.src_host ? ` (${esc(e.src_host)})` : ""}:${esc(e.sport)} → ${ip(e.dst)}${e.dst_host ? ` (${esc(e.dst_host)})` : ""}:${esc(e.dport)} <span class="dim">${esc(e.proto)} · ${esc(e.classification)}</span>`;
@@ -952,7 +1086,7 @@ async function viewAsk(m) {
 
 // ── shell ──────────────────────────────────────────────────────────────────────────────────
 function toast(msg, ms = 3500) { const t = document.getElementById("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), ms); }
-const VIEWS = { overview: viewOverview, connections: viewConnections, remotes: (m) => viewRemotes(m), devices: (m) => viewRemotes(m, "device"), dns: viewDNS, alerts: viewAlerts, hunt: viewHunt, ask: viewAsk };
+const VIEWS = { overview: viewOverview, connections: viewConnections, remotes: (m) => viewRemotes(m), devices: (m) => viewRemotes(m, "device"), dns: viewDNS, crypto: viewCrypto, alerts: viewAlerts, hunt: viewHunt, ask: viewAsk };
 let renderSeq = 0;
 async function render() {
   const seq = ++renderSeq;

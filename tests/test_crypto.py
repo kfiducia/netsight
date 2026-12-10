@@ -152,3 +152,50 @@ class TestSchemaAndDashboard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestInvestigatorCryptoTab(unittest.TestCase):
+    """GET /api/crypto (the Investigator's Crypto tab) with ClickHouse stubbed: which filters apply to the
+    TLS/SSH tables, and that every section comes back."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.mkdtemp(prefix="crypto-tab-test-")
+        os.environ.setdefault("STATIC_DIR", tmp)
+        os.environ.setdefault("LABELS_FILE", os.path.join(tmp, "labels.json"))
+        spec = importlib.util.spec_from_file_location("crypto_tab_server", os.path.join(REPO_ROOT, "investigator", "server.py"))
+        cls.server = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.server)
+        cls.calls = []
+        cls.server.ch = lambda sql, params=None, **kw: cls.calls.append((sql, params or {})) or []
+
+    def setUp(self):
+        self.calls.clear()
+
+    def test_sections_and_filters(self):
+        d = self.server.api_crypto({"f": ["device:=:02:00:00:00:00:21", "domain:=:example.com", "port:=:443",
+                                          "asn:=:64500", "lip:!=:192.168.1.21"]})
+        self.assertEqual(set(d), {"summary", "bucket", "versions", "devices", "servers", "own", "ciphers", "kx",
+                                  "ssh", "certs", "plaintext", "ignored"})
+        self.assertEqual(d["ignored"], ["asn"])          # not a TLS/SSH column; reported, not silently dropped
+        tls_sql, params = self.calls[0]
+        self.assertIn("FROM netsight.tls_raw", tls_sql)
+        self.assertIn("client_mac = {", tls_sql)
+        self.assertIn("endsWith(server_name, {", tls_sql)   # domain = the SNI name or a subdomain of it
+        self.assertIn("server_port = {", tls_sql)
+        self.assertIn("NOT (replaceOne(toString(client_ip)", tls_sql)
+        self.assertIn(".example.com", params.values())
+        ssh_sql = self.calls[1][0]
+        self.assertIn("FROM netsight.ssh_raw", ssh_sql)
+        self.assertNotIn("server_name", ssh_sql)            # SSH has no SNI: the name filters don't apply there
+        plain_sql = self.calls[-1][0]
+        self.assertIn("FROM netsight.conn", plain_sql)
+        self.assertIn("has([toUInt16(21)", plain_sql)
+
+    def test_bad_port_is_refused(self):
+        with self.assertRaises(self.server.BadRequest):
+            self.server.api_crypto({"f": ["port:=:https"]})
+
+    def test_route_and_ask_tool(self):
+        self.assertIs(self.server.ROUTES["/api/crypto"], self.server.api_crypto)
+        self.assertIn("crypto", self.server.ASK_TOOLS)
