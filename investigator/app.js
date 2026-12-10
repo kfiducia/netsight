@@ -502,9 +502,9 @@ const TLS_V = { TLSv13: "TLS 1.3", TLSv12: "TLS 1.2", TLSv11: "TLS 1.1", TLSv10:
 const tlsV = (v) => TLS_V[v] || v || "—";
 const RISK = { broken: ["bad", "Broken: trivially attackable (SSL, RC4, DES/3DES, NULL/export suites, SSH-1)"],
   failed: ["bad", "The two sides couldn't agree on algorithms: often one of them is too old for the other"],
-  weak: ["bad", "Weak: deprecated (TLS 1.0/1.1), no forward secrecy (RSA key exchange), or SHA-1 in SSH/certificates"],
+  weak: ["bad", "Weak: deprecated (TLS 1.0/1.1), no forward secrecy (RSA or static DH key exchange), or SHA-1 in SSH/certificates"],
   legacy: ["new", "Legacy: CBC cipher suites. Still safe in practice, but not what a current stack picks"],
-  ok: ["mut", "Modern"], unknown: ["mut", "No server reply seen, so nothing was negotiated"] };
+  ok: ["mut", "Modern"], unknown: ["mut", "Not enough logged to grade: no server reply, or the key exchange's details weren't logged"] };
 const riskBadge = (r, issue) => `<span class="badge ${(RISK[r] || RISK.unknown)[0]}" title="${esc((RISK[r] || RISK.unknown)[1])}">${esc((r || "unknown").toUpperCase())}</span>${issue ? ` <span class="dim">${esc(issue)}</span>` : ""}`;
 const RISK_RANK = ["broken", "failed", "weak", "legacy", "ok", "unknown"];
 const rankOf = (r) => -RISK_RANK.indexOf(r.risk ?? r.worst);   // tables sort descending: worst first

@@ -189,7 +189,13 @@ class TestSchemaAndDashboard(unittest.TestCase):
             self.assertIn(label, kx)
         self.assertLess(kx.index("TLS_RSA_"), kx.index("resumed,"))   # a resumed RSA session is still RSA
         nofs = self.schema[self.schema.index("FUNCTION netsight_tls_no_fs AS"):].split(";")[0]
-        self.assertIn("RSA|DH|ECDH", nofs)
+        rx = re.compile(re.search(r"match\(cipher, '([^']+)'\)", nofs).group(1))
+        for suite in ("TLS_RSA_WITH_AES_128_CBC_SHA", "TLS_DH_RSA_WITH_AES_128_GCM_SHA256",
+                      "TLS_ECDH_ECDSA_WITH_AES_128_GCM_SHA256", "TLS_RSA_PSK_WITH_AES_128_GCM_SHA256"):
+            self.assertTrue(rx.search(suite), suite)
+        for suite in ("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256",
+                      "TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256", "TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"):
+            self.assertFalse(rx.search(suite), suite)
         risk = self.schema[self.schema.index("FUNCTION netsight_tls_kx_risk AS"):].split(";")[0]
         self.assertIn("'no forward secrecy'", risk)
 

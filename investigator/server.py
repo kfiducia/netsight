@@ -843,9 +843,9 @@ def api_crypto(qs):
     kx = ch(f"""
         SELECT kx__, pq__, risk__, issue__, sum(n) AS conns__,
                length(groupUniqArrayArray(macs)) AS devices__,
-               arraySlice(arrayFilter(x -> x != '', groupUniqArray(if(c.key_type != '',
-                   concat(upper(c.key_type), '-', toString(c.key_length)), ''))), 1, 4) AS cert_keys__,
-               arraySlice(groupUniqArrayArray(macs), 1, 6) AS macs__,
+               arraySlice(arraySort(arrayFilter(x -> x != '', groupUniqArray(if(c.key_type != '',
+                   concat(upper(c.key_type), '-', toString(c.key_length)), '')))), 1, 4) AS cert_keys__,
+               arraySlice(arraySort(groupUniqArrayArray(macs)), 1, 6) AS macs__,
                arrayMap(m -> netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(m), m)), macs__) AS names__
         FROM (
             SELECT netsight_tls_kx(cipher, curve, resumed) AS kx__, netsight_tls_pq(curve) AS pq__,

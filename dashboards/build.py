@@ -669,7 +669,7 @@ crypto_panels = [
                count() AS conns, uniqExact(client_mac) AS devices
         FROM netsight.tls_raw WHERE {TLS_V} AND $__timeFilter(ts)
         GROUP BY v, suite, risk, issue ORDER BY {RISK_RANK.format('risk')}, conns DESC LIMIT 200""", grid(0, 34, 14, 9)),
-    table("Key exchange", f"""
+    table("Key exchange: who uses what", f"""
         SELECT netsight_tls_kx(cipher, curve, resumed) AS key_exchange, netsight_tls_pq(curve) AS post_quantum,
                netsight_tls_kx_risk(cipher, curve, resumed) AS risk, netsight_tls_kx_issue(cipher, curve, resumed) AS issue,
                count() AS conns, uniqExact(client_mac) AS devices,
