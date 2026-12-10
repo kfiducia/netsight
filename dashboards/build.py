@@ -792,18 +792,26 @@ scorecard = {**table("Scorecard (every check, zeros included)", SCORE_SQL, grid(
                          "FOUND": {"color": "red", "index": 0}, "legacy": {"color": "yellow", "index": 1},
                          "quantum-vulnerable": {"color": "orange", "index": 3},
                          "none ✓": {"color": "green", "index": 2}}}]}]}]}}
+# Reference sets over every network in range (not the VLAN picker): who else gets post-quantum from a server.
+PQ_SERVERS = "(SELECT if(server_name != '', server_name, replaceOne(toString(server_ip), '::ffff:', '')) FROM netsight.tls_raw WHERE $__timeFilter(ts) AND netsight_tls_pq(curve))"
+PQ_CLIENTS = "(SELECT client_mac FROM netsight.tls_raw WHERE $__timeFilter(ts) AND client_mac != '' AND netsight_tls_pq(curve))"
 NONPQ_DEV_SQL = f"""
     SELECT client_mac AS mac, any({DEVICE_NAME.format(m='client_mac', h='client_host')}) AS name, any(vlan) AS vlan_name,
            countIf(cipher != '') AS handshakes, countIf(netsight_tls_pq(curve)) AS post_quantum,
            countIf(cipher != '' AND NOT netsight_tls_pq(curve)) AS classical_only,
+           countIf(cipher != '' AND NOT netsight_tls_pq(curve) AND {SERVER} IN {PQ_SERVERS}) AS to_pq_capable_sites,
+           multiIf(to_pq_capable_sites > 0 AND post_quantum = 0, 'device', to_pq_capable_sites > 0, 'some apps',
+                   post_quantum = 0, 'untested', 'sites') AS who_lacks_it,
            arrayStringConcat(arraySlice(groupUniqArrayIf({SERVER}, cipher != '' AND NOT netsight_tls_pq(curve)), 1, 6), ', ') AS servers
     FROM netsight.tls_raw WHERE vlan IN {V} AND client_mac != '' AND $__timeFilter(ts)
-    GROUP BY mac HAVING classical_only > 0 ORDER BY post_quantum = 0 DESC, classical_only DESC LIMIT 200"""
+    GROUP BY mac HAVING classical_only > 0
+    ORDER BY indexOf(['device', 'some apps', 'untested', 'sites'], who_lacks_it), classical_only DESC LIMIT 200"""
 NONPQ_SRV_SQL = f"""
     SELECT {SERVER} AS server, any(server_port) AS port,
            if(any(server_vlan) != '', concat('yours (', any(server_vlan), ')'), 'internet') AS where,
            arrayStringConcat(groupUniqArray(4)(if(curve = '', 'none', curve)), ', ') AS key_exchange,
-           uniqExactIf(client_mac, client_mac != '') AS devices, count() AS conns
+           uniqExactIf(client_mac, client_mac != '') AS devices, count() AS conns,
+           if(uniqExactIf(client_mac, client_mac IN {PQ_CLIENTS}) > 0, 'server', 'unclear') AS who_lacks_it
     FROM netsight.tls_raw WHERE {TLS_V} AND cipher != '' AND $__timeFilter(ts)
     GROUP BY server HAVING countIf(netsight_tls_pq(curve)) = 0 ORDER BY devices DESC, conns DESC LIMIT 200"""
 # Make room under the stat row: everything from y=7 moves down by the scorecard's height, and by the
