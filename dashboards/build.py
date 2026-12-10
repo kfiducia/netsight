@@ -720,6 +720,97 @@ crypto_panels = [
                "guess by port; HTTP is usually harmless (redirects, OS checks), the rest deserves a look."),
 ]
 
+# The scorecard: every check, zero rows included. Same list as investigator/server.py's TLS_CHECKS /
+# CERT_CHECKS / SSH_CHECKS (tests/test_crypto.py checks they agree). (area, check, condition, level)
+TLS_CHECKS = [
+    ("TLS version", "TLS 1.3", "version = 'TLSv13'", "good"),
+    ("TLS version", "TLS 1.2", "version = 'TLSv12'", "info"),
+    ("TLS version", "TLS 1.0 / 1.1 (deprecated)", "version IN ('TLSv10', 'TLSv11', 'DTLSv10')", "bad"),
+    ("TLS version", "SSL 2 / 3 (broken)", "version IN ('SSLv2', 'SSLv3')", "bad"),
+    ("TLS version", "No server reply (nothing negotiated)", "cipher = ''", "info"),
+    ("Cipher suite", "Broken: NULL, export, anonymous, RC4, DES/3DES, MD5", "netsight_tls_broken_cipher(cipher)", "bad"),
+    ("Cipher suite", "No forward secrecy (RSA key exchange)", "netsight_tls_no_fs(cipher)", "bad"),
+    ("Cipher suite", "CBC mode", "netsight_tls_cbc(cipher)", "legacy"),
+    ("Cipher suite", "AEAD (GCM, ChaCha20-Poly1305, CCM)", "match(cipher, 'GCM|CHACHA20|CCM')", "good"),
+    ("Key exchange", "Post-quantum hybrid (ML-KEM)", "netsight_tls_pq(curve)", "good"),
+    ("Key exchange", "Classical only: not post-quantum", "cipher != '' AND NOT netsight_tls_pq(curve)", "info"),
+    ("Key exchange", "Small curve (under 256 bits)", "netsight_tls_small_curve(curve)", "bad"),
+]
+CERT_CHECKS = [
+    ("Certificate", "RSA key under 2048 bits", "c.key_type = 'rsa' AND c.key_length < 2048", "bad"),
+    ("Certificate", "DSA key", "c.key_type = 'dsa'", "bad"),
+    ("Certificate", "EC key under 256 bits", "c.key_type = 'ecdsa' AND c.key_length < 256", "bad"),
+    ("Certificate", "MD5 / MD2 signature", "match(c.sig_alg, '(?i)md5|md2')", "bad"),
+    ("Certificate", "SHA-1 signature (not on a CA)", "NOT c.is_ca AND match(c.sig_alg, '(?i)sha1')", "bad"),
+    ("Certificate", "Expired when used", "c.not_after < toDateTime(t.ts)", "bad"),
+    ("Certificate", "Seen (TLS 1.2 and older)", "1", "info"),
+]
+SSH_CHECKS = [
+    ("SSH", "SSH-1", "version = 1", "bad"),
+    ("SSH", "Broken cipher (arcfour, DES/3DES, blowfish, CAST, none)", "netsight_ssh_broken_cipher(cipher_alg)", "bad"),
+    ("SSH", "SHA-1 key exchange", "netsight_ssh_sha1_kex(kex_alg)", "bad"),
+    ("SSH", "SHA-1 host key signature (ssh-rsa, ssh-dss)", "netsight_ssh_sha1_hostkey(host_key_alg)", "bad"),
+    ("SSH", "MD5 / SHA-1 / 96-bit MAC", "netsight_ssh_weak_mac(mac_alg, cipher_alg)", "bad"),
+    ("SSH", "CBC cipher", "netsight_ssh_cbc(cipher_alg)", "legacy"),
+    ("SSH", "Algorithm negotiation failed", "netsight_ssh_failed(kex_alg, host_key_alg)", "bad"),
+    ("SSH", "Post-quantum key exchange", "netsight_ssh_pq(kex_alg)", "good"),
+    ("SSH", "Classical key exchange: not post-quantum", "kex_alg != '' AND NOT netsight_ssh_failed(kex_alg, host_key_alg) AND NOT netsight_ssh_pq(kex_alg)", "info"),
+]
+CERT_SRC = ("netsight.tls_raw AS t INNER JOIN (SELECT fingerprint, key_type, key_length, sig_alg, is_ca, not_after "
+            "FROM netsight.x509_raw FINAL) AS c ON c.fingerprint = t.cert_fp")
+
+
+def scorecard_sql(n, checks, source, where):
+    tuples = ", ".join(f"('{a}', '{c}', '{lvl}', countIf({cond}), uniqExactIf(client_mac, client_mac != '' AND ({cond})))"
+                       for a, c, cond, lvl in checks)
+    return (f"SELECT {n} AS grp, i, x.1 AS area, x.2 AS check, "
+            f"multiIf(x.3 = 'bad', if(x.4 > 0, 'FOUND', 'none ✓'), x.3 = 'legacy', if(x.4 > 0, 'legacy', 'none ✓'), x.3) AS status, "
+            f"x.4 AS connections, x.5 AS devices "
+            f"FROM (SELECT [{tuples}] AS xs FROM {source} WHERE {where}) ARRAY JOIN xs AS x, arrayEnumerate(xs) AS i")
+
+
+SCORE_SQL = ("SELECT area, check, status, connections, devices FROM ("
+             + scorecard_sql(1, TLS_CHECKS, "netsight.tls_raw", f"{TLS_V} AND $__timeFilter(ts)") + " UNION ALL "
+             + scorecard_sql(2, CERT_CHECKS, CERT_SRC, f"{TLS_V} AND cert_fp != '' AND $__timeFilter(ts)") + " UNION ALL "
+             + scorecard_sql(3, SSH_CHECKS, "netsight.ssh_raw", f"{TLS_V} AND $__timeFilter(ts)") + ") ORDER BY grp, i")
+scorecard = {**table("Scorecard (every check, zeros included)", SCORE_SQL, grid(0, 7, 24, 20),
+                     desc="Every check, whether or not anything matched: 'none ✓' means none in range. Connections and "
+                          "devices that matched each check. Certificates only from TLS 1.2 and older handshakes."),
+             "fieldConfig": {"defaults": {"custom": {"align": "auto", "cellOptions": {"type": "auto"}}}, "overrides": [
+                 {"matcher": {"id": "byName", "options": "status"}, "properties": [
+                     {"id": "custom.cellOptions", "value": {"type": "color-text"}},
+                     {"id": "mappings", "value": [{"type": "value", "options": {
+                         "FOUND": {"color": "red", "index": 0}, "legacy": {"color": "yellow", "index": 1},
+                         "none ✓": {"color": "green", "index": 2}}}]}]}]}}
+NONPQ_DEV_SQL = f"""
+    SELECT client_mac AS mac, any({DEVICE_NAME.format(m='client_mac', h='client_host')}) AS name, any(vlan) AS vlan_name,
+           countIf(cipher != '') AS handshakes, countIf(netsight_tls_pq(curve)) AS post_quantum,
+           countIf(cipher != '' AND NOT netsight_tls_pq(curve)) AS classical_only,
+           arrayStringConcat(arraySlice(groupUniqArrayIf({SERVER}, cipher != '' AND NOT netsight_tls_pq(curve)), 1, 6), ', ') AS servers
+    FROM netsight.tls_raw WHERE vlan IN {V} AND client_mac != '' AND $__timeFilter(ts)
+    GROUP BY mac HAVING classical_only > 0 ORDER BY post_quantum = 0 DESC, classical_only DESC LIMIT 200"""
+NONPQ_SRV_SQL = f"""
+    SELECT {SERVER} AS server, any(server_port) AS port,
+           if(any(server_vlan) != '', concat('yours (', any(server_vlan), ')'), 'internet') AS where,
+           arrayStringConcat(groupUniqArray(4)(if(curve = '', 'none', curve)), ', ') AS key_exchange,
+           uniqExactIf(client_mac, client_mac != '') AS devices, count() AS conns
+    FROM netsight.tls_raw WHERE {TLS_V} AND cipher != '' AND $__timeFilter(ts)
+    GROUP BY server HAVING countIf(netsight_tls_pq(curve)) = 0 ORDER BY devices DESC, conns DESC LIMIT 200"""
+# Make room under the stat row: everything from y=7 moves down by the scorecard's height, and by the
+# non-post-quantum row's height after the key-exchange tables.
+for _p in crypto_panels:
+    if _p["gridPos"]["y"] >= 7:
+        _p["gridPos"]["y"] += 20
+    if _p["gridPos"]["y"] >= 43 + 20:
+        _p["gridPos"]["y"] += 10
+crypto_panels.insert(1, scorecard)
+crypto_panels.append(table("Not post-quantum: devices (classical key exchange only)", NONPQ_DEV_SQL, grid(0, 63, 12, 10),
+                           link_col="mac", desc="post_quantum = 0 means the device never used post-quantum key exchange "
+                                               "in range: its TLS stack most likely lacks it."))
+crypto_panels.append(table("Not post-quantum: servers (never negotiated it with anyone)", NONPQ_SRV_SQL, grid(12, 63, 12, 10),
+                           desc="No device got post-quantum key exchange from these servers in range, so they most "
+                                "likely don't offer it."))
+
 device_panels.append(table("TLS and SSH (what this device negotiated)", f"""
     SELECT * FROM (
     SELECT 'TLS' AS kind, {SERVER} AS server, {TLS_VERSION_NAME} AS protocol, cipher, curve AS key_exchange,

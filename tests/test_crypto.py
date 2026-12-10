@@ -152,3 +152,82 @@ class TestSchemaAndDashboard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestInvestigatorCryptoTab(unittest.TestCase):
+    """GET /api/crypto (the Investigator's Crypto tab) with ClickHouse stubbed: which filters apply to the
+    TLS/SSH tables, and that every section comes back."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.mkdtemp(prefix="crypto-tab-test-")
+        os.environ.setdefault("STATIC_DIR", tmp)
+        os.environ.setdefault("LABELS_FILE", os.path.join(tmp, "labels.json"))
+        spec = importlib.util.spec_from_file_location("crypto_tab_server", os.path.join(REPO_ROOT, "investigator", "server.py"))
+        cls.server = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.server)
+        cls.calls = []
+        cls.server.ch = lambda sql, params=None, **kw: cls.calls.append((sql, params or {})) or []
+
+    def setUp(self):
+        self.calls.clear()
+
+    def test_sections_and_filters(self):
+        d = self.server.api_crypto({"f": ["device:=:02:00:00:00:00:21", "domain:=:example.com", "port:=:443",
+                                          "asn:=:64500", "lip:!=:192.168.1.21"]})
+        self.assertEqual(set(d), {"summary", "bucket", "versions", "scorecard", "devices", "servers", "own", "ciphers",
+                                  "kx", "nonpq_devices", "nonpq_servers", "ssh", "certs", "plaintext", "ignored",
+                                  "ignored_ssh"})
+        self.assertEqual(d["ignored"], ["asn"])          # not a TLS/SSH column; reported, not silently dropped
+        self.assertEqual(d["ignored_ssh"], ["asn", "domain"])   # SSH has no SNI name
+        tls_sql, params = self.calls[0]
+        self.assertIn("FROM netsight.tls_raw", tls_sql)
+        self.assertIn("client_mac = {", tls_sql)
+        self.assertIn("endsWith(server_name, {", tls_sql)   # domain = the SNI name or a subdomain of it
+        self.assertIn("server_port = {", tls_sql)
+        self.assertIn("NOT (replaceOne(toString(client_ip)", tls_sql)
+        self.assertIn(".example.com", params.values())
+        ssh_sql = self.calls[1][0]
+        self.assertIn("FROM netsight.ssh_raw", ssh_sql)
+        self.assertNotIn("server_name", ssh_sql)            # SSH has no SNI: the name filters don't apply there
+        plain_sql = next(s for s, _ in self.calls if "FROM netsight.conn" in s)
+        self.assertIn("FROM netsight.conn", plain_sql)
+        self.assertIn("has([toUInt16(21)", plain_sql)
+
+    def test_same_key_values_are_ored(self):
+        """Two device chips = either device, as on every other tab; two != chips exclude both."""
+        self.server.api_crypto({"f": ["device:=:02:00:00:00:00:01", "device:=:02:00:00:00:00:02",
+                                       "vlan:!=:IoT", "vlan:!=:Guest"]})
+        sql = self.calls[0][0]
+        self.assertRegex(sql, r"\(client_mac = \{p\d+:String\} OR client_mac = \{p\d+:String\}\)")
+        self.assertIn("NOT ((vlan = ", sql)
+
+    def test_scorecard_lists_every_check(self):
+        sql = self.server.scorecard_sql(self.server.TLS_CHECKS, "client_mac", "netsight.tls_raw", "1")
+        self.assertEqual(sql.count("countIf("), len(self.server.TLS_CHECKS))
+        self.assertIn("ARRAY JOIN xs AS x", sql)     # one row per check, zero counts included
+
+    def test_bad_port_is_refused(self):
+        with self.assertRaises(self.server.BadRequest):
+            self.server.api_crypto({"f": ["port:=:https"]})
+
+    def test_route_and_ask_tool(self):
+        self.assertIs(self.server.ROUTES["/api/crypto"], self.server.api_crypto)
+        self.assertIn("crypto", self.server.ASK_TOOLS)
+
+
+class TestScorecardsAgree(unittest.TestCase):
+    def test_grafana_and_investigator_use_the_same_checks(self):
+        tmp = tempfile.mkdtemp(prefix="crypto-score-test-")
+        os.environ.setdefault("STATIC_DIR", tmp)
+        os.environ.setdefault("LABELS_FILE", os.path.join(tmp, "labels.json"))
+        load = lambda name, path: (lambda s: (s.loader.exec_module(m := importlib.util.module_from_spec(s)), m)[1])(  # noqa: E731
+            importlib.util.spec_from_file_location(name, os.path.join(REPO_ROOT, *path)))
+        server, build = load("score_server", ("investigator", "server.py")), load("score_build", ("dashboards", "build.py"))
+        for name in ("TLS_CHECKS", "CERT_CHECKS", "SSH_CHECKS"):
+            self.assertEqual(getattr(server, name), getattr(build, name), name)
+        with open(os.path.join(REPO_ROOT, "schema.sql")) as fh:
+            schema = fh.read()
+        for _, _, cond, _ in server.TLS_CHECKS + server.SSH_CHECKS:   # every helper they call exists
+            for fn in re.findall(r"netsight_\w+", cond):
+                self.assertIn(f"CREATE OR REPLACE FUNCTION {fn} AS", schema)

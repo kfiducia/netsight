@@ -271,7 +271,13 @@ exchange or host-key signatures (`ssh-rsa`, `ssh-dss`) and MD5/SHA-1 SSH MACs; *
 ciphers. Certificates are flagged for MD5/SHA-1 signatures (not on CAs), RSA under 2048 bits, DSA, EC under
 256 bits, or being expired when used.
 
-The **Netsight — Crypto** dashboard has the shares of TLS 1.3 and post-quantum key exchange, devices and
+The Investigator's **Crypto** tab (and the Ask tab's `crypto` tool) shows it with the usual time range and
+filters (device, VLAN, and the server's IP, hostname, domain or port; `lip` is the client). It opens with a
+**scorecard** that lists every check with its connections and devices, zeros included ("TLS 1.0/1.1: 0",
+"RSA key under 2048 bits: 0"), so an absence is stated rather than implied, then totals, TLS versions
+over time, devices and servers on old crypto, your own TLS servers, cipher suites, key exchange, SSH sessions,
+certificates, devices and servers that aren't post-quantum, and unencrypted protocols, worst first. The Grafana
+**Netsight — Crypto** dashboard has the same plus a 13-month trend: the shares of TLS 1.3 and post-quantum key exchange, devices and
 servers on old crypto, your own TLS services (NAS, printer and camera UIs) and the worst they negotiated,
 cipher suites, key-exchange groups, a 13-month trend, every SSH session, certificates, and connections to
 ports of unencrypted protocols (Telnet, FTP, HTTP, SNMP...; that table needs only flow records). The Device
