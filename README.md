@@ -262,6 +262,28 @@ such as HTTPS). You can group and filter by `app`, and pick the "VLAN → device
 - Switching a provider off keeps already-flagged badges until their rows expire (30 days); run
   `TRUNCATE TABLE netsight.intel` to clear them sooner.
 
+**Ask** (the Investigator's Ask tab, `POST /api/ask`) answers a question in plain English ("which device
+uploaded the most last night, and to where?") with the LLM from **AI settings**, which must support
+OpenAI-style tool calling (Ollama, llama.cpp with `--jinja`, vLLM, oMLX, OpenRouter and most cloud APIs
+do). The model calls read-only tools, namely the queries behind the tabs and hunts, the "What is it?" fact
+sheet, and one `SELECT` over the netsight database, then answers from what came back. Under each answer
+the page shows every step: the tool, its arguments, any SQL, and the rows the model saw.
+- **What leaves the network:** with a cloud LLM, your question and the results of every query the model
+  runs (device names, hostnames, DNS lookups, addresses, traffic volumes). With a model on your own network,
+  nothing.
+- **Why it can't change anything:** no tool writes. The model's SQL is sent to ClickHouse as an HTTP GET,
+  which ClickHouse always runs read-only, as the Investigator's `investigator` user (SELECT on netsight
+  only, no `url()`/`file()`/`remote()`, capped time and memory). The Investigator also refuses anything but
+  one `SELECT`, and table functions that reach outside the database.
+- **Text in your traffic can try to steer the model.** A DNS name or hostname is written by whoever owns
+  it. The model is told to treat them as data, but it can still be misled into a wrong answer; that's
+  what the steps under each answer are for. A wrong answer is the worst case: nothing it can call
+  changes data or sends anything anywhere except to your LLM.
+- **Settings** (Investigator env, via an overlay patch): `ASK_SQL=0` drops the SQL tool (the model keeps
+  the fixed queries); `ASK_MAX_STEPS` (default 8) model turns that may call tools; `ASK_TIMEOUT_S` (240)
+  for a whole question, so an auth proxy in front must allow requests that long; `ASK_RESULT_CHARS`
+  (12000) of each tool result sent to the model. Each user runs one question at a time.
+
 ## Trying it with demo data
 
 `scripts/demo_data.py` fills a scratch ClickHouse with two days of a made-up network (12 devices, three

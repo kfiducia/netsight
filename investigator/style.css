@@ -165,6 +165,31 @@ tr.detail th { position: static; background: var(--sunk); }
 .explain .answer b { color: var(--accent-2); }
 .explain details { margin-top: 8px; font-size: 12px; }
 .explain summary { cursor: pointer; color: var(--muted); }
+/* Ask: a question thread; each answer keeps the queries behind it. */
+.ask { max-width: 980px; }
+.ask .turn { margin-bottom: 18px; }
+.ask .q { justify-self: end; margin: 0 0 8px auto; width: fit-content; max-width: 80%; background: var(--accent-soft); border: 1px solid var(--line-2);
+  border-radius: 10px 10px 2px 10px; padding: 7px 11px; white-space: pre-wrap; }
+.ask .a { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 11px 14px; }
+.ask .answer { white-space: pre-wrap; font-size: 13.5px; line-height: 1.55; margin-bottom: 6px; }
+.ask .answer b { color: var(--accent-2); }
+.ask .loading { padding: 14px 0; text-align: left; }
+.ask details { margin-top: 8px; font-size: 12px; }
+.ask summary { cursor: pointer; color: var(--muted); }
+.ask details.step { margin: 6px 0 0 12px; border-left: 2px solid var(--line-2); padding-left: 10px; }
+.ask details.step summary { color: var(--fg); }
+.ask pre { font: 11px var(--f-mono); background: var(--sunk); border: 1px solid var(--line); border-radius: 6px; padding: 8px;
+  max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ask .tablewrap { max-height: 320px; overflow: auto; margin-top: 4px; }
+.ask-form { display: grid; gap: 8px; position: sticky; bottom: 0; background: var(--bg); padding: 10px 0; }
+.ask-form textarea { background: var(--sunk); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; resize: vertical;
+  font: 13.5px var(--f-ui); color: var(--fg); }
+.ask-form textarea:focus { outline: none; border-color: var(--accent); }
+.ask-form button[type=submit] { border: 1px solid var(--accent); background: var(--accent-soft); border-radius: 6px; padding: 4px 16px; cursor: pointer; color: var(--fg); }
+.ask-form button:disabled { opacity: .5; cursor: wait; }
+.ask-form .actions { align-items: center; }
+.ask-examples { display: flex; flex-wrap: wrap; gap: 6px; }
+.ask-examples button { text-align: left; font-size: 12.5px; }
 .explain pre { font: 11px var(--f-mono); background: var(--sunk); border: 1px solid var(--line); border-radius: 6px; padding: 8px;
   max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .small { font-size: 12px; }
