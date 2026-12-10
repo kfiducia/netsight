@@ -270,7 +270,8 @@ sheet, and one `SELECT` over the netsight database, then answers from what came 
 the page shows every step: the tool, its arguments, any SQL, and the rows the model saw.
 - **What leaves the network:** with a cloud LLM, your question and the results of every query the model
   runs (device names, hostnames, DNS lookups, addresses, traffic volumes). With a model on your own network,
-  nothing.
+  nothing. A deployment-wide default LLM (`LLM_URL`/`LLM_MODEL` on the Investigator) is used by Ask too,
+  for every user who hasn't saved their own, so keep that default a model on your network.
 - **Why it can't change anything:** no tool writes. The model's SQL is sent to ClickHouse as an HTTP GET,
   which ClickHouse always runs read-only, as the Investigator's `investigator` user (SELECT on netsight
   only, no `url()`/`file()`/`remote()`, capped time and memory). The Investigator also refuses anything but

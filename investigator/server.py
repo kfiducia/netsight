@@ -1529,7 +1529,7 @@ def api_settings_save(user, body):
 def llm_chat(cfg, messages, max_tokens=4000, timeout=150):
     """POST {base_url}/chat/completions (OpenAI-compatible). Returns (text, model, usage)."""
     msg, model, usage = llm_complete(cfg, {"messages": messages, "max_tokens": max_tokens}, timeout)
-    text = (msg.get("content") or "").strip()
+    text = _msg_text(msg)
     if not text:
         raise BadRequest("LLM returned an empty answer (a reasoning model may have used its whole token budget)")
     return text, model, usage
@@ -1817,9 +1817,13 @@ def ask_time(v, tz_min, now):
 def ask_qs(args, ctx):
     """Tool arguments -> the query-string dict the api_* handlers take (Q validates the filters)."""
     now = ctx["now"]
-    t_to = ask_time(args.get("to") or "now", ctx["tz"], now)
+    to = args.get("to") or "now"
+    t_to = ask_time(to, ctx["tz"], now)
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(to).strip()):
+        t_to += 86400   # a date alone as the end means through the end of that day
+    # A span ("2h") counts back from the end of the range, not from now.
     start = args.get("since") or args.get("from")
-    t_from = ask_time(start, ctx["tz"], now) if start else t_to - 86400
+    t_from = ask_time(start, ctx["tz"], min(t_to, now)) if start else t_to - 86400
     if t_to >= now:
         t_to = now + 60   # as the UI does: include records still arriving
     scope = args.get("scope") or "internet"
@@ -1920,7 +1924,7 @@ def _t_dns_servers(a, ctx):
 
 def _t_hunt(a, ctx):
     name = a.get("name")
-    if name not in HUNTS:
+    if not isinstance(name, str) or name not in HUNTS:
         raise BadRequest("name must be one of: " + ", ".join(HUNTS))
     d = api_hunt(dict(ask_qs(a, ctx), name=[name]))
     out = _rows(d.get("rows", []), ctx, _ask_limit(a, 30, 100))
@@ -1956,7 +1960,7 @@ def ask_sql_text(query):
         raise BadRequest("only SELECT (or WITH ... SELECT) queries")
     if re.search(r"\b(FORMAT|SETTINGS|OUTFILE)\b", q, re.I):
         raise BadRequest("leave out FORMAT, SETTINGS and INTO OUTFILE")
-    m = _SQL_OUTSIDE.search(q)
+    m = _SQL_OUTSIDE.search(re.sub(r'[`"]', "", q))   # `url`(...) and "url"(...) are calls too
     if m:
         raise BadRequest(f"table function {m[1]}() isn't allowed: query the netsight tables")
     return q
@@ -1994,8 +1998,9 @@ def ch_readonly(sql, max_rows=ASK_SQL_MAX_ROWS, max_time=20):
 def _t_sql(a, ctx):
     sql = ask_sql_text(a.get("query"))
     rows, truncated = ch_readonly(sql)
-    out = _rows(rows, ctx, ASK_SQL_MAX_ROWS)
-    out["sql"] = sql
+    # As ClickHouse returned them: the model chose the column names, so formatting by name would guess wrong
+    # (an alias "t" or "up" isn't a time or a byte count).
+    out = {"rows": rows, "row_count": len(rows), "sql": sql}
     if truncated:
         out["note"] = f"stopped at {ASK_SQL_MAX_ROWS} rows: aggregate or add a LIMIT"
     return out
@@ -2146,6 +2151,10 @@ def ask_run_tool(call, ctx, steps):
     except BadRequest as e:   # includes Busy: the model can try again or answer without it
         step["error"] = str(e)
         content = json.dumps({"error": str(e)})
+    except (TypeError, ValueError, AttributeError) as e:   # an argument of the wrong type (a list for a name...)
+        log("ask tool bad arguments", name, repr(e))
+        step["error"] = "bad arguments: check each one's type against the tool's schema"
+        content = json.dumps({"error": step["error"]})
     except Exception:
         log("ask tool error", name, traceback.format_exc())
         step["error"] = "internal error (details in the investigator log)"
@@ -2153,6 +2162,24 @@ def ask_run_tool(call, ctx, steps):
     step["ms"] = round((time.time() - t0) * 1000)
     steps.append(step)
     return content
+
+
+def _msg_text(msg):
+    """A chat message's text: content is a string, or (some providers) a list of {"type": "text"} parts."""
+    c = msg.get("content")
+    if isinstance(c, list):
+        c = "".join(p.get("text", "") for p in c if isinstance(p, dict) and isinstance(p.get("text"), str))
+    return c.strip() if isinstance(c, str) else ""
+
+
+def _ask_call(c, turn, i):
+    """A tool call in the shape strict servers want echoed back: an id, type function, string arguments."""
+    fn = c.get("function") if isinstance(c.get("function"), dict) else {}
+    args = fn.get("arguments")
+    if not isinstance(args, str):
+        args = json.dumps(args if args is not None else {})
+    return {"id": str(c.get("id") or f"call_{turn}_{i}"), "type": "function",
+            "function": {"name": str(fn.get("name", "")), "arguments": args}}
 
 
 def _ask_history(raw):
@@ -2206,22 +2233,29 @@ def _ask(cfg, remote, question, history, tz, user):
         if last and turn:
             messages.append({"role": "user", "content": "Stop calling tools now. Answer from what you have, and "
                                                         "say what you couldn't check."})
-        fields = {"messages": messages, "max_tokens": 4000}
-        if not last:
-            fields["tools"] = tools
+        # Tools stay declared on the last turn (some backends refuse a history of tool calls without them);
+        # tool_choice "none" is what stops further calls.
+        fields = {"messages": messages, "max_tokens": 4000, "tools": tools}
+        if last:
+            fields["tool_choice"] = "none"
         msg, model, usage = llm_complete(cfg, fields, timeout=max(10, min(150, int(left))))
         turns += 1
         tokens += (usage or {}).get("total_tokens") or 0
-        calls = [c for c in (msg.get("tool_calls") or []) if isinstance(c, dict)]
+        calls = [_ask_call(c, turn, i) for i, c in enumerate(msg.get("tool_calls") or []) if isinstance(c, dict)]
         if calls and not last:
-            messages.append({"role": "assistant", "content": msg.get("content"), "tool_calls": calls})
+            messages.append({"role": "assistant", "content": _msg_text(msg) or None, "tool_calls": calls})
             for i, c in enumerate(calls):
-                # Every call needs an answer, or the next request is invalid; past the cap, a refusal.
-                content = (ask_run_tool(c, ctx, steps) if i < ASK_CALLS_PER_TURN else
-                           json.dumps({"error": f"skipped: at most {ASK_CALLS_PER_TURN} tool calls per turn"}))
-                messages.append({"role": "tool", "tool_call_id": str(c.get("id", "")), "content": content})
+                # Every call needs an answer, or the next request is invalid: past the per-turn cap or the
+                # deadline (kept for the answer turn), a refusal instead of running it.
+                if i >= ASK_CALLS_PER_TURN:
+                    content = json.dumps({"error": f"skipped: at most {ASK_CALLS_PER_TURN} tool calls per turn"})
+                elif deadline - time.monotonic() < ASK_FINAL_RESERVE_S:
+                    content = json.dumps({"error": "skipped: out of time for this question"})
+                else:
+                    content = ask_run_tool(c, ctx, steps)
+                messages.append({"role": "tool", "tool_call_id": c["id"], "content": content})
             continue
-        answer = (msg.get("content") or "").strip()
+        answer = _msg_text(msg)
         break
     if not answer:
         raise BadRequest("the model gave no answer (a reasoning model may have used its whole token budget, "
@@ -2331,7 +2365,7 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length", "0"))
             if n < 0:
                 raise ValueError   # read(-1) would read until the client hangs up
-            if n > 16384:
+            if n > (65536 if url.path == "/api/ask" else 16384):   # Ask carries the conversation so far
                 return self.send(413, {"error": "request too large"})
             body = json.loads(self.rfile.read(n) or b"{}")
             if not isinstance(body, dict):

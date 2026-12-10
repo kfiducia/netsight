@@ -769,7 +769,7 @@ async function apiPost(path, body) {
   return out;
 }
 // Model output is untrusted text: escape everything, then allow only **bold** headings.
-const answerHtml = (text) => esc(text).replace(/\*\*([^*\n]{1,80})\*\*/g, "<b>$1</b>");
+const answerHtml = (text) => esc(text).replace(/\*\*([^*\n]{1,240})\*\*/g, "<b>$1</b>");
 async function explain(t, v, refresh = false) {
   const el = document.getElementById("explain");
   if (!el) return;
@@ -859,9 +859,48 @@ const ASK_EXAMPLES = ["Which device uploaded the most in the last 24 hours, and 
   "Did anything talk to a host on my threat lists this week?", "What was going on at 3 a.m. last night?",
   "Which devices use DNS servers that aren't mine?", "Is anything beaconing to the internet?"];
 let askThread = (() => { try { return JSON.parse(sessionStorage.getItem(ASK_KEY)) || []; } catch (_) { return []; } })();
-let askBusy = false;
+// The question in flight ({q, started}), or null. Module-level, so a re-render while it runs (a range
+// click, the network-names redraw) draws it again, and the answer lands in whichever Ask view is showing.
+let askPending = null;
 function askSave() {
-  try { sessionStorage.setItem(ASK_KEY, JSON.stringify(askThread.slice(-20))); } catch (_) { /* full or blocked: the thread just won't survive a reload */ }
+  // The newest 20 turns, with rows kept only in the newest 5: rows are most of the size.
+  const keep = askThread.slice(-20).map((t, i, a) => (i >= a.length - 5 || !t.steps ? t
+    : { ...t, steps: t.steps.map(({ rows, plain_dns, dns_over_tls, facts, ...s }) => s) }));
+  try { sessionStorage.setItem(ASK_KEY, JSON.stringify(keep)); } catch (_) { /* full or blocked: the thread just won't survive a reload */ }
+}
+// Draw the thread into the Ask view on screen, if there is one.
+function askDraw(scroll = false) {
+  const thread = document.getElementById("ask-thread");
+  if (!thread) return;
+  thread.innerHTML = askThread.map((t) => `<div class="turn">${askTurn(t)}</div>`).join("") + (askPending
+    ? `<div class="turn pending"><div class="q">${esc(askPending.q)}</div><div class="loading">Working on it… <span class="elapsed">${Math.round((Date.now() - askPending.started) / 1000)}s</span><div class="dim small">The model plans, runs queries, then answers: usually 20 s to 2 min.</div></div></div>` : "");
+  thread.querySelectorAll(".ask-set").forEach((b) => (b.onclick = openSettings));
+  if (askThread.length || askPending) document.querySelector(".ask-examples")?.remove();
+  const go = document.getElementById("ask-go");
+  if (go) go.disabled = !!askPending;
+  if (scroll) thread.lastElementChild?.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+async function askSubmit(text) {
+  if (!text || askPending) return;
+  askPending = { q: text, started: Date.now() };
+  document.querySelector(".ask-examples")?.remove();
+  askDraw(true);
+  const tick = setInterval(() => {
+    const s = document.querySelector("#ask-thread .pending .elapsed");
+    if (s && askPending) s.textContent = Math.round((Date.now() - askPending.started) / 1000) + "s";
+  }, 1000);
+  const history = askThread.filter((t) => !t.error).slice(-4).map((t) => ({ q: t.q, a: t.a.slice(0, 2000) }));
+  let turn;
+  try {
+    const d = await apiPost("ask", { question: text, history, tz_offset: -new Date().getTimezoneOffset() });
+    turn = { q: text, a: d.answer, steps: d.steps || [], model: d.model, remote: d.remote, ms: d.ms };
+  } catch (x) { turn = { q: text, error: x.message || String(x) }; }
+  clearInterval(tick);
+  askPending = null;
+  askThread.push(turn); askSave();
+  const q = document.getElementById("ask-q");
+  if (q && q.value.trim() === text) q.value = "";
+  askDraw(true);
 }
 const askCell = (v) => (v == null ? "" : Array.isArray(v) ? esc(v.join(", ")) : typeof v === "object" ? esc(JSON.stringify(v)) : esc(v));
 function askRows(rows) {
@@ -900,43 +939,14 @@ async function viewAsk(m) {
         <span class="dim small">Your LLM (AI settings) runs read-only queries over all of Netsight's data, not just the filters above, and shows its work.</span></div>
     </form>
     ${askThread.length ? "" : `<div class="ask-examples">${ASK_EXAMPLES.map((e) => `<button type="button" class="ghost">${esc(e)}</button>`).join("")}</div>`}</div>`;
-  const thread = m.querySelector("#ask-thread"), f = m.querySelector("#ask-form"), q = m.querySelector("#ask-q"), go = m.querySelector("#ask-go");
-  const draw = () => {
-    thread.innerHTML = askThread.map((t) => `<div class="turn">${askTurn(t)}</div>`).join("");
-    thread.querySelectorAll(".ask-set").forEach((b) => (b.onclick = openSettings));
-  };
-  draw();
-  go.disabled = askBusy;
+  const f = m.querySelector("#ask-form"), q = m.querySelector("#ask-q");
+  askDraw();
   m.querySelectorAll(".ask-examples button").forEach((b) => (b.onclick = () => { q.value = b.textContent; f.requestSubmit(); }));
   const nb = m.querySelector("#ask-new");
-  if (nb) nb.onclick = () => { if (!askBusy) { askThread = []; askSave(); render(); } };
-  q.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); f.requestSubmit(); } });
-  f.onsubmit = async (e) => {
-    e.preventDefault();
-    const text = q.value.trim();
-    if (!text || askBusy) return;
-    askBusy = true; go.disabled = true;
-    m.querySelector(".ask-examples")?.remove();
-    thread.insertAdjacentHTML("beforeend", `<div class="turn pending"><div class="q">${esc(text)}</div><div class="loading">Working on it… <span class="elapsed"></span><div class="dim small">The model plans, runs queries, then answers: usually 20 s to 2 min.</div></div></div>`);
-    const started = Date.now(), tick = setInterval(() => {
-      const s = thread.querySelector(".pending .elapsed");
-      if (s) s.textContent = Math.round((Date.now() - started) / 1000) + "s";
-    }, 1000);
-    const history = askThread.filter((t) => !t.error).slice(-4).map((t) => ({ q: t.q, a: t.a.slice(0, 2000) }));
-    let turn;
-    try {
-      const d = await apiPost("ask", { question: text, history, tz_offset: -new Date().getTimezoneOffset() });
-      turn = { q: text, a: d.answer, steps: d.steps || [], model: d.model, remote: d.remote, ms: d.ms };
-    } catch (x) { turn = { q: text, error: x.message || String(x) }; }
-    clearInterval(tick);
-    askBusy = false;
-    askThread.push(turn); askSave();
-    // The user may have switched tabs while waiting: the answer is kept, and drawn when they come back.
-    if (!m.isConnected) return;
-    q.value = ""; go.disabled = false;
-    draw();
-    thread.lastElementChild?.scrollIntoView({ block: "start", behavior: "smooth" });
-  };
+  if (nb) nb.onclick = () => { if (!askPending) { askThread = []; askSave(); render(); } };
+  // Enter sends, Shift-Enter is a new line; not while an input method is composing (Enter picks a candidate).
+  q.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); f.requestSubmit(); } });
+  f.onsubmit = (e) => { e.preventDefault(); askSubmit(q.value.trim()); };
   q.focus();
 }
 

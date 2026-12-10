@@ -96,7 +96,9 @@ class LoopTest(unittest.TestCase):
             out = ask(script, ASK_MAX_STEPS=2)
         self.assertEqual(out["answer"], "best effort")
         last = script.requests[-1]
-        self.assertNotIn("tools", last)              # the last turn can only answer
+        self.assertEqual(last["tool_choice"], "none")   # the last turn can only answer...
+        self.assertIn("tools", last)                     # ...but the tools stay declared for strict servers
+        self.assertNotIn("tool_choice", script.requests[0])
         self.assertIn("Stop calling tools", last["messages"][-1]["content"])
 
     def test_tool_errors_go_back_to_the_model(self):
@@ -156,6 +158,46 @@ class LoopTest(unittest.TestCase):
         msgs = script.requests[0]["messages"]
         self.assertEqual([m["content"] for m in msgs[1:-1]], ["q8", "a8", "q9", "a9"])
         self.assertEqual(msgs[-1], {"role": "user", "content": "and now?"})
+
+    def test_calls_without_ids_get_one(self):
+        """Some local servers omit the id or send arguments as an object; echo them back in strict shape."""
+        script = Script({"content": None, "tool_calls": [{"function": {"name": "summary", "arguments": {"since": "1h"}}}]},
+                        {"content": [{"type": "text", "text": "Done "}, {"type": "text", "text": "here."}]})
+        with mock.patch.object(server, "api_summary", lambda qs: {"down": 1}):
+            out = ask(script)
+        self.assertEqual(out["answer"], "Done here.")          # content as a list of text parts
+        msgs = script.requests[1]["messages"]
+        echoed = msgs[-2]["tool_calls"][0]
+        self.assertTrue(echoed["id"])
+        self.assertEqual(echoed["type"], "function")
+        self.assertEqual(json.loads(echoed["function"]["arguments"]), {"since": "1h"})
+        self.assertEqual(msgs[-1]["tool_call_id"], echoed["id"])
+        self.assertEqual(out["steps"][0]["args"], {"since": "1h"})
+
+    def test_deadline_skips_remaining_calls(self):
+        calls = [call("summary", {}, f"c{i}") for i in range(3)]
+        script = Script({"content": None, "tool_calls": calls}, {"content": "partial"})
+        ticks = iter([0, 0] + [10_000] * 20)    # start, first turn; then every check is past the deadline
+        with mock.patch.object(server, "api_summary", lambda qs: {"down": 1}), \
+             mock.patch.object(server.time, "monotonic", lambda: next(ticks)):
+            out = ask(script)
+        self.assertEqual(out["steps"], [])
+        tool_msgs = [m for m in script.requests[1]["messages"] if m["role"] == "tool"]
+        self.assertEqual(len(tool_msgs), 3)
+        self.assertIn("out of time", tool_msgs[0]["content"])
+        self.assertEqual(script.requests[1]["tool_choice"], "none")
+
+    def test_wrong_argument_types_are_a_tool_error(self):
+        script = Script({"content": None, "tool_calls": [call("hunt", {"name": ["intel"]}, "a"),
+                                                         call("top", {"by": ["ip"]}, "b")]}, {"content": "ok"})
+        out = ask(script)
+        self.assertEqual(len([s for s in out["steps"] if s.get("error")]), 2)
+
+    def test_sql_rows_are_left_as_returned(self):
+        script = Script({"content": None, "tool_calls": [call("sql", {"query": "SELECT 5 AS t, 7 AS up"})]}, {"content": "ok"})
+        with mock.patch.object(server, "ch_readonly", lambda sql: ([{"t": 5, "up": 7}], False)):
+            out = ask(script)
+        self.assertEqual(out["steps"][0]["rows"], [{"t": 5, "up": 7}])
 
     def test_empty_answer_is_an_error(self):
         with self.assertRaises(server.BadRequest):
@@ -226,6 +268,11 @@ class ArgsTest(unittest.TestCase):
         qs = server.ask_qs({"filters": '[{"key": "device", "value": "02:00:00:00:00:05"}]\n<parameter=limit>\n10'}, ctx)
         self.assertEqual(qs["f"], ["device:=:02:00:00:00:00:05"])
         self.assertEqual(server.ask_qs({"filters": "port:=:443"}, ctx)["f"], ["port:=:443"])
+        # A span counts back from the end of the range; a date alone as the end means the whole day.
+        qs = server.ask_qs({"since": "2h", "to": "2027-01-14T12:00"}, ctx)
+        self.assertEqual(int(qs["to"][0]) - int(qs["from"][0]), 7200)
+        qs = server.ask_qs({"from": "2027-01-10", "to": "2027-01-10"}, ctx)
+        self.assertEqual(int(qs["to"][0]) - int(qs["from"][0]), 86400)
         for bad in ('[{"key": ', {"key": "port"}, 5):
             with self.assertRaises(server.BadRequest):
                 server.ask_qs({"filters": bad}, ctx)
@@ -262,7 +309,8 @@ class SqlTest(unittest.TestCase):
         for q in ("", "DROP TABLE netsight.intel", "SELECT 1; DROP TABLE x", "SELECT 1 /* ; */ ; SELECT 2",
                   "INSERT INTO netsight.intel SELECT 1", "SELECT 1 SETTINGS readonly = 0", "SELECT 1 FORMAT CSV",
                   "SELECT 1 INTO OUTFILE 'x'", "SELECT * FROM url('http://169.254.169.254/', CSV)",
-                  "select * from URL ('http://x/')", "SELECT * FROM remote('h', system.users)",
+                  "select * from URL ('http://x/')", "SELECT * FROM `url`('http://x/', CSV)",
+                  'SELECT * FROM "file"(\'/etc/passwd\')', "SELECT * FROM remote('h', system.users)",
                   "SELECT * FROM file('/etc/passwd')", "SELECT * FROM s3('https://x')", "SELECT 1" + " " * 5000 + "x"):
             with self.assertRaises(server.BadRequest, msg=q):
                 server.ask_sql_text(q)
