@@ -528,7 +528,7 @@ function stacked(el, rows, bucket, order, colors) {
 }
 
 // Who lacks post-quantum (server.py PQ_CAUSE_DEVICE and the server rows' cause), as badges with an explanation.
-const PQ_CAUSE = {"device": ["bad", "DEVICE?", "Classical even with servers that do post-quantum with your other devices: this device's TLS stack likely lacks it"], "some apps": ["new", "SOME APPS?", "Uses post-quantum, but some apps on it went classical with servers that offer it: an older library in those apps"], "sites": ["mut", "SITES", "Its classical connections all went to sites that never negotiated post-quantum: the sites don't offer it"], "untested": ["mut", "UNTESTED", "Never used post-quantum, but none of the sites it talks to offer it, so its own support can't be seen yet"], "ssh only": ["mut", "SSH", "No TLS seen; its SSH sessions used classical key exchange"]};
+const PQ_CAUSE = {"device": ["bad", "DEVICE?", "Classical even with servers that do post-quantum with your other devices: this device's TLS stack likely lacks it"], "some apps": ["new", "SOME APPS?", "Uses post-quantum, but some apps on it went classical with servers that offer it: an older library in those apps"], "sites": ["mut", "SITES", "Its classical connections all went to sites that never negotiated post-quantum: the sites don't offer it"], "untested": ["mut", "UNTESTED", "Never used post-quantum, but none of the sites it talks to offer it, so its own support can't be seen yet"], "ssh": ["new", "SSH", "Its TLS was all post-quantum; only its SSH sessions were classical"], "ssh only": ["mut", "SSH ONLY", "No TLS seen; its SSH sessions used classical key exchange"]};
 const PQ_CAUSE_SERVER = { server: ["bad", "SERVER?", "Devices that use post-quantum elsewhere got classical from this server: it likely doesn't offer it (or only an older app on those devices talked to it)"],
   unclear: ["mut", "UNCLEAR", "None of its clients used post-quantum anywhere, so it could be the clients"] };
 const cause = (c, m) => { const x = m[c] || ["mut", c, ""]; return `<span class="badge ${x[0]}" title="${esc(x[2])}">${esc(x[1])}</span>`; };
@@ -721,7 +721,7 @@ async function viewQuantum(m) {
   const where = (v) => (v ? ent("vlan", v) : '<span class="dim">internet</span>');
   table(devB, d.devices, [
     C.dev, C.vlan,
-    { h: "Who lacks it", k: "cause", v: (r) => -["device", "some apps", "untested", "sites", "ssh only"].indexOf(r.cause), f: (r) => cause(r.cause, PQ_CAUSE) },
+    { h: "Who lacks it", k: "cause", v: (r) => -["device", "some apps", "untested", "sites", "ssh", "ssh only"].indexOf(r.cause), f: (r) => cause(r.cause, PQ_CAUSE) },
     { h: "TLS post-quantum", k: "pq", cls: "num", f: (r) => (!r.handshakes ? '<span class="dim">—</span>' : r.pq ? share(r.pq, r.handshakes) : '<span class="badge bad" title="This device never used post-quantum key exchange for TLS">NEVER</span>') },
     { h: "Classical TLS", k: "nonpq", cls: "num", f: (r) => num(r.nonpq) },
     { h: "…to PQ-capable sites", k: "to_pq_servers", cls: "num", f: (r) => num(r.to_pq_servers) },
@@ -746,7 +746,7 @@ async function viewQuantum(m) {
     { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
     { h: "Sessions", k: "sessions", cls: "num", f: (r) => num(r.sessions) }, C.last,
   ], "devices");
-  connB.innerHTML = '<p class="dim">"Device?" = this destination did post-quantum with another device in range, so the gap is on this device (or the app that made the connection). "Site" = the destination never did post-quantum with anyone.</p><div></div>';
+  connB.innerHTML = '<p class="dim">"Device?" = this destination did post-quantum with some device in range (possibly this one, from another app), so the gap is on this device or the app that made the connection. "Site" = the destination never did post-quantum with anyone.</p><div></div>';
   table(connB.lastElementChild, d.connections, [
     { h: "Protocol", k: "proto", f: (r) => `<b>${esc(r.proto)}</b>` + (r.transport === "udp" ? ' <span class="badge mut" title="QUIC or DTLS">UDP</span>' : "") },
     C.dev,
@@ -755,7 +755,7 @@ async function viewQuantum(m) {
     { h: "Where", f: (r) => where(r.dest_vlan) },
     { h: "Key exchange", k: "kx", f: (r) => `<code>${esc(r.kx || "?")}</code>` },
     { h: "Who lacks it", k: "offers_pq", f: (r) => (r.offers_pq
-      ? '<span class="badge bad" title="This destination negotiated post-quantum with another device in range: the gap is this device or app">DEVICE?</span>'
+      ? '<span class="badge bad" title="This destination negotiated post-quantum with some device in range: the gap is this device or the app">DEVICE?</span>'
       : '<span class="badge mut" title="This destination never negotiated post-quantum with any device in range">SITE</span>') },
     { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) }, C.last,
   ], "conns");

@@ -991,12 +991,20 @@ def api_quantum(qs):
             FROM netsight.ssh_raw WHERE {sw} AND {SSH_OK} GROUP BY t, v
         ) ORDER BY t""", q.params)
     devices, servers = nonpq_tables(q, tw)
-    # SSH per device, added to the device rows (and devices only on classical SSH get a row of their own).
+    # SSH per device, added to the device rows. A device with classical SSH but no row of its own (its TLS was
+    # all post-quantum, or it had none) gets one, with its TLS totals so it isn't shown as having no TLS.
     ssh_dev = ch(f"""
-        SELECT client_mac AS mac, {CLIENT_DEVICE} AS device__, any(vlan) AS vlan__,
-               countIf(netsight_ssh_pq(kex_alg)) AS ssh_pq__, countIf(NOT netsight_ssh_pq(kex_alg)) AS ssh_nonpq__,
-               toUnixTimestamp(max(ts)) AS last__
-        FROM netsight.ssh_raw WHERE {sw} AND {SSH_OK} AND client_mac != '' GROUP BY mac""", q.params)
+        SELECT s.mac AS mac, s.dev AS device__, s.vl AS vlan__, s.spq AS ssh_pq__, s.snonpq AS ssh_nonpq__,
+               s.lst AS last__, t.handshakes AS handshakes__, t.pq AS tls_pq__
+        FROM (
+            SELECT client_mac AS mac, {CLIENT_DEVICE} AS dev, any(vlan) AS vl,
+                   countIf(netsight_ssh_pq(kex_alg)) AS spq, countIf(NOT netsight_ssh_pq(kex_alg)) AS snonpq,
+                   toUnixTimestamp(max(ts)) AS lst
+            FROM netsight.ssh_raw WHERE {sw} AND {SSH_OK} AND client_mac != '' GROUP BY mac
+        ) AS s LEFT JOIN (
+            SELECT client_mac AS mac, countIf(cipher != '') AS handshakes, countIf(netsight_tls_pq(curve)) AS pq
+            FROM netsight.tls_raw WHERE {tw} AND client_mac != '' GROUP BY mac
+        ) AS t ON t.mac = s.mac""", q.params)
     by_mac = {r["mac"]: r for r in devices}
     for r in devices:
         r.update(ssh_pq=0, ssh_nonpq=0)
@@ -1005,8 +1013,9 @@ def api_quantum(qs):
         if r:
             r.update(ssh_pq=s["ssh_pq"], ssh_nonpq=s["ssh_nonpq"], last=max(r["last"], s["last"]))
         elif s["ssh_nonpq"]:
-            devices.append({"mac": s["mac"], "device": s["device"], "vlan": s["vlan"], "handshakes": 0, "pq": 0,
-                            "nonpq": 0, "to_pq_servers": 0, "cause": "ssh only", "servers": [],
+            hs, tpq = s["handshakes"] or 0, s["tls_pq"] or 0
+            devices.append({"mac": s["mac"], "device": s["device"], "vlan": s["vlan"], "handshakes": hs, "pq": tpq,
+                            "nonpq": hs - tpq, "to_pq_servers": 0, "cause": "ssh" if hs else "ssh only", "servers": [],
                             "ssh_pq": s["ssh_pq"], "ssh_nonpq": s["ssh_nonpq"], "last": s["last"]})
     ssh_servers = ch(f"""
         SELECT replaceOne(toString(server_ip), '::ffff:', '') AS addr, server_port AS port, {SERVER_DEVICE} AS device__,
