@@ -912,13 +912,26 @@ def api_crypto(qs):
     # Connections whose certificate fails any check, each counted once (a key can be small AND SHA-1 signed).
     any_bad = " OR ".join(f"({c})" for _, _, c, lvl in CERT_CHECKS if lvl == "bad")
     wc = ch(f"SELECT countIf({any_bad}) AS weak_certs__ FROM {cert_src} WHERE {tw} AND cert_fp != ''", q.params)
-    # Not post-quantum: per device (whose stack lacks it) and per server (which never negotiated it with anyone,
-    # so most likely doesn't offer it).
-    # Reference sets over the whole network in range, not the page's filters: filtered to one device, "do
-    # other devices get post-quantum from these servers" must still look at the other devices.
+    nonpq_devices, nonpq_servers = nonpq_tables(q, tw)
+    return {"summary": {**(summary[0] if summary else {}), **(ssh_summary[0] if ssh_summary else {}), **(wc[0] if wc else {})},
+            "bucket": b, "versions": versions, "scorecard": score, "devices": devices, "servers": servers,
+            "own": own, "ciphers": ciphers, "kx": kx, "nonpq_devices": nonpq_devices, "nonpq_servers": nonpq_servers,
+            "ssh": ssh, "certs": certs, "plaintext": plain, "other": other, "ignored": ignored, "ignored_ssh": ignored_ssh}
+
+
+def pq_reference_sql(q):
+    """Subqueries of the TLS servers that negotiated post-quantum with anyone, and the devices that did, over the
+    whole network in range, not the page's filters: filtered to one device, "do other devices get post-quantum
+    from these servers" must still look at the other devices."""
     tf = q.time_sql()
-    pq_servers = f"(SELECT {TLS_SERVER} FROM netsight.tls_raw WHERE {tf} AND netsight_tls_pq(curve))"
-    pq_clients = f"(SELECT client_mac FROM netsight.tls_raw WHERE {tf} AND client_mac != '' AND netsight_tls_pq(curve))"
+    return (f"(SELECT {TLS_SERVER} FROM netsight.tls_raw WHERE {tf} AND netsight_tls_pq(curve))",
+            f"(SELECT client_mac FROM netsight.tls_raw WHERE {tf} AND client_mac != '' AND netsight_tls_pq(curve))")
+
+
+def nonpq_tables(q, tw):
+    """Not post-quantum (TLS): per device (whose stack lacks it) and per server (which never negotiated it with
+    anyone, so most likely doesn't offer it)."""
+    pq_servers, pq_clients = pq_reference_sql(q)
     nonpq_devices = ch(f"""
         SELECT client_mac AS mac, {CLIENT_DEVICE} AS device__, any(vlan) AS vlan__, countIf(cipher != '') AS handshakes__,
                countIf(netsight_tls_pq(curve)) AS pq__, countIf(cipher != '' AND NOT netsight_tls_pq(curve)) AS nonpq__,
@@ -938,10 +951,117 @@ def api_crypto(qs):
         FROM netsight.tls_raw WHERE {tw} AND cipher != ''
         GROUP BY server, named__ HAVING countIf(netsight_tls_pq(curve)) = 0
         ORDER BY devices__ DESC, conns__ DESC LIMIT 300""", q.params)
-    return {"summary": {**(summary[0] if summary else {}), **(ssh_summary[0] if ssh_summary else {}), **(wc[0] if wc else {})},
-            "bucket": b, "versions": versions, "scorecard": score, "devices": devices, "servers": servers,
-            "own": own, "ciphers": ciphers, "kx": kx, "nonpq_devices": nonpq_devices, "nonpq_servers": nonpq_servers,
-            "ssh": ssh, "certs": certs, "plaintext": plain, "other": other, "ignored": ignored, "ignored_ssh": ignored_ssh}
+    return nonpq_devices, nonpq_servers
+
+
+SSH_OK = "kex_alg != '' AND NOT netsight_ssh_failed(kex_alg, host_key_alg)"   # a key exchange was negotiated
+SERVER_DEVICE = ("netsight_device_label(dictGetOrDefault('netsight.ip_device', 'mac', tuple(any(server_ip)), ''), "
+                 "dictGetOrDefault('netsight.ip_device', 'host', tuple(any(server_ip)), ''))")
+
+
+def api_quantum(qs):
+    """The Quantum tab: what is not protected by post-quantum key exchange, i.e. traffic someone could record
+    now and decrypt once a quantum computer exists. TLS (tls_raw) and SSH (ssh_raw) handshakes, per device,
+    per server and per connection, with which side most likely lacks it."""
+    q = Q(qs)
+    tw, ignored = crypto_where(q, tls=True)
+    sw, ignored_ssh = crypto_where(q, tls=False)
+    b = q.bucket(90)
+    pq_servers, _ = pq_reference_sql(q)
+    tf = q.time_sql()
+    ssh_pq_servers = f"(SELECT server_ip, server_port FROM netsight.ssh_raw WHERE {tf} AND netsight_ssh_pq(kex_alg))"
+    tls = ch(f"""
+        SELECT countIf(cipher != '') AS handshakes__, countIf(netsight_tls_pq(curve)) AS pq__,
+               countIf(cipher != '' AND NOT netsight_tls_pq(curve)) AS nonpq__,
+               uniqExactIf(client_mac, client_mac != '' AND cipher != '') AS devices__,
+               uniqExactIf(client_mac, client_mac != '' AND cipher != '' AND NOT netsight_tls_pq(curve)) AS nonpq_devices__
+        FROM netsight.tls_raw WHERE {tw}""", q.params)
+    ssh = ch(f"""
+        SELECT countIf({SSH_OK}) AS ssh__, countIf(netsight_ssh_pq(kex_alg)) AS ssh_pq__,
+               countIf({SSH_OK} AND NOT netsight_ssh_pq(kex_alg)) AS ssh_nonpq__
+        FROM netsight.ssh_raw WHERE {sw}""", q.params)
+    trend = ch(f"""
+        SELECT t, v, n__ FROM (
+            SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL {q.p(b, 'UInt32')} SECOND)) AS t,
+                   if(netsight_tls_pq(curve), 'TLS post-quantum', 'TLS classical') AS v, count() AS n__
+            FROM netsight.tls_raw WHERE {tw} AND cipher != '' GROUP BY t, v
+            UNION ALL
+            SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL {q.p(b, 'UInt32')} SECOND)) AS t,
+                   if(netsight_ssh_pq(kex_alg), 'SSH post-quantum', 'SSH classical') AS v, count() AS n__
+            FROM netsight.ssh_raw WHERE {sw} AND {SSH_OK} GROUP BY t, v
+        ) ORDER BY t""", q.params)
+    devices, servers = nonpq_tables(q, tw)
+    # SSH per device, added to the device rows. A device with classical SSH but no row of its own (its TLS was
+    # all post-quantum, or it had none) gets one, with its TLS totals so it isn't shown as having no TLS.
+    ssh_dev = ch(f"""
+        SELECT s.mac AS mac, s.dev AS device__, s.vl AS vlan__, s.spq AS ssh_pq__, s.snonpq AS ssh_nonpq__,
+               s.lst AS last__, t.handshakes AS handshakes__, t.pq AS tls_pq__
+        FROM (
+            SELECT client_mac AS mac, {CLIENT_DEVICE} AS dev, any(vlan) AS vl,
+                   countIf(netsight_ssh_pq(kex_alg)) AS spq, countIf(NOT netsight_ssh_pq(kex_alg)) AS snonpq,
+                   toUnixTimestamp(max(ts)) AS lst
+            FROM netsight.ssh_raw WHERE {sw} AND {SSH_OK} AND client_mac != '' GROUP BY mac
+        ) AS s LEFT JOIN (
+            SELECT client_mac AS mac, countIf(cipher != '') AS handshakes, countIf(netsight_tls_pq(curve)) AS pq
+            FROM netsight.tls_raw WHERE {tw} AND client_mac != '' GROUP BY mac
+        ) AS t ON t.mac = s.mac""", q.params)
+    by_mac = {r["mac"]: r for r in devices}
+    for r in devices:
+        r.update(ssh_pq=0, ssh_nonpq=0)
+    for s in ssh_dev:
+        r = by_mac.get(s["mac"])
+        if r:
+            r.update(ssh_pq=s["ssh_pq"], ssh_nonpq=s["ssh_nonpq"], last=max(r["last"], s["last"]))
+        elif s["ssh_nonpq"]:
+            hs, tpq = s["handshakes"] or 0, s["tls_pq"] or 0
+            devices.append({"mac": s["mac"], "device": s["device"], "vlan": s["vlan"], "handshakes": hs, "pq": tpq,
+                            "nonpq": hs - tpq, "to_pq_servers": 0, "cause": "ssh" if hs else "ssh only", "servers": [],
+                            "ssh_pq": s["ssh_pq"], "ssh_nonpq": s["ssh_nonpq"], "last": s["last"]})
+    ssh_servers = ch(f"""
+        SELECT replaceOne(toString(server_ip), '::ffff:', '') AS addr, server_port AS port, {SERVER_DEVICE} AS device__,
+               any(server_vlan) AS server_vlan__, any(server) AS software__, arraySlice(groupUniqArray(kex_alg), 1, 4) AS kex__,
+               uniqExactIf(client_mac, client_mac != '') AS devices__, count() AS sessions__,
+               toUnixTimestamp(max(ts)) AS last__
+        FROM netsight.ssh_raw WHERE {sw} AND {SSH_OK}
+        GROUP BY server_ip, server_port HAVING countIf(netsight_ssh_pq(kex_alg)) = 0
+        ORDER BY devices__ DESC, sessions__ DESC LIMIT 200""", q.params)
+    # Every classical connection, grouped by device, destination and key exchange. offers_pq: the destination
+    # negotiated post-quantum with some device in range, so this device (or an app on it) is the gap.
+    conns = ch(f"""
+        SELECT 'TLS' AS proto__, client_mac AS mac, {CLIENT_DEVICE} AS device__, any(vlan) AS vlan__,
+               {TLS_SERVER} AS dest__, any(server_port) AS port__, any(server_vlan) AS dest_vlan__,
+               dictGetOrDefault('netsight.ip_device', 'mac', tuple(any(server_ip)), '') AS dest_mac__, {SERVER_DEVICE} AS dest_device__,
+               netsight_tls_kx(cipher, curve, resumed) AS kx__, any(transport) AS transport__,
+               dest__ IN {pq_servers} AS offers_pq__, count() AS conns__, toUnixTimestamp(max(ts)) AS last__
+        FROM netsight.tls_raw WHERE {tw} AND cipher != '' AND NOT netsight_tls_pq(curve)
+        GROUP BY mac, dest__, kx__ ORDER BY conns__ DESC LIMIT 500""", q.params) + ch(f"""
+        SELECT 'SSH' AS proto__, client_mac AS mac, {CLIENT_DEVICE} AS device__, any(vlan) AS vlan__,
+               replaceOne(toString(server_ip), '::ffff:', '') AS dest__, server_port AS port__, any(server_vlan) AS dest_vlan__,
+               dictGetOrDefault('netsight.ip_device', 'mac', tuple(any(server_ip)), '') AS dest_mac__, {SERVER_DEVICE} AS dest_device__,
+               kex_alg AS kx__, 'tcp' AS transport__, (server_ip, server_port) IN {ssh_pq_servers} AS offers_pq__,
+               count() AS conns__, toUnixTimestamp(max(ts)) AS last__
+        FROM netsight.ssh_raw WHERE {sw} AND {SSH_OK} AND NOT netsight_ssh_pq(kex_alg)
+        GROUP BY mac, server_ip, server_port, kx__ ORDER BY conns__ DESC LIMIT 200""", q.params)
+    conns.sort(key=lambda r: -r["conns"])
+    # Exact counts for the tiles (the tables stop at their LIMIT): devices that used TLS or SSH in range but
+    # never post-quantum for either, and TLS servers + SSH servers that never negotiated it.
+    never = ch(f"""
+        SELECT (SELECT count() FROM (
+                    SELECT mac, max(pq) AS any_pq FROM (
+                        SELECT client_mac AS mac, netsight_tls_pq(curve) AS pq FROM netsight.tls_raw
+                        WHERE {tw} AND cipher != '' AND client_mac != ''
+                        UNION ALL
+                        SELECT client_mac AS mac, netsight_ssh_pq(kex_alg) AS pq FROM netsight.ssh_raw
+                        WHERE {sw} AND {SSH_OK} AND client_mac != '')
+                    GROUP BY mac HAVING any_pq = 0)) AS never_pq_devices__,
+               (SELECT count() FROM (SELECT {TLS_SERVER} AS s FROM netsight.tls_raw WHERE {tw} AND cipher != ''
+                    GROUP BY s HAVING countIf(netsight_tls_pq(curve)) = 0))
+             + (SELECT count() FROM (SELECT server_ip, server_port FROM netsight.ssh_raw WHERE {sw} AND {SSH_OK}
+                    GROUP BY server_ip, server_port HAVING countIf(netsight_ssh_pq(kex_alg)) = 0)) AS never_pq_servers__""",
+               q.params)
+    return {"summary": {**(tls[0] if tls else {}), **(ssh[0] if ssh else {}), **(never[0] if never else {})},
+            "bucket": b, "trend": trend, "devices": devices, "servers": servers, "ssh_servers": ssh_servers,
+            "connections": conns, "ignored": ignored, "ignored_ssh": ignored_ssh}
 
 
 def api_alerts(qs):
@@ -2529,6 +2649,7 @@ ASK_VIEW_TABS = {
     "devices": "Devices: each device's traffic",
     "dns": "DNS: DNS lookups, and which DNS servers devices used",
     "crypto": "Crypto: TLS and SSH handshakes, old crypto, post-quantum, unencrypted protocols",
+    "quantum": "Quantum: TLS and SSH connections, devices and servers without post-quantum key exchange",
     "alerts": "Alerts: alerts from the network's IDS and monitoring",
     "hunt": "Hunt: a threat-hunting query's results",
     "ask": "Ask: this conversation",
@@ -2657,6 +2778,7 @@ ROUTES = {"/api/summary": api_summary, "/api/series": api_series, "/api/sankey":
           "/api/group": api_group, "/api/connections": api_connections,
           "/api/conversations": api_conversations, "/api/dns": api_dns, "/api/dns_servers": api_dns_servers,
           "/api/crypto": api_crypto,
+          "/api/quantum": api_quantum,
           "/api/alerts": api_alerts, "/api/entity": api_entity, "/api/hunt": api_hunt,
           "/api/suggest": api_suggest, "/api/intel": api_intel}
 # Per-user handlers: fn(user, json_body). POSTs change state or spend LLM tokens, so they also get
