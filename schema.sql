@@ -624,8 +624,8 @@ ENGINE = ReplacingMergeTree(ts)
 ORDER BY fingerprint
 TTL toDateTime(ts) + INTERVAL 400 DAY DELETE;
 
--- 'tcp' for TLS, 'udp' for QUIC and DTLS ('' when the sensor doesn't log it: narwall-lite's
--- netsight-crypto.zeek adds it to ssl.log). Added in place on existing installs.
+-- 'tcp' for TLS, 'udp' for QUIC and DTLS ('' when the sensor doesn't log it; a small Zeek script adds it to
+-- ssl.log, README "Other protocols"). Added in place on existing installs.
 ALTER TABLE netsight.tls_raw ADD COLUMN IF NOT EXISTS transport LowCardinality(String) AFTER ja3s;
 
 -- Other protocols with crypto worth grading, one row per connection (parsers zeek_smb, zeek_kerberos,

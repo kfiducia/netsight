@@ -136,7 +136,7 @@ CERTS = {"c-nest": ("home.nest.com", "ecdsa", 256, "ecdsa-with-SHA256", 200),
 LOCAL_TLS = [("macbook-air", "nas", "TLSv12", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "x25519", "c-nas", range(20, 22)),
              ("pixel-8", "printer", "TLSv10", "TLS_RSA_WITH_AES_128_CBC_SHA", "", "c-printer", range(8, 9))]
 # SSH sessions: (client, server device or remote, client software, server software, kex, cipher, mac, host key)
-# Other protocols the Crypto tab grades (netsight-crypto.zeek's logs): (log, client, server, port, fields, per hour)
+# Other protocols the Crypto tab grades (SMB / NTLM / SNMP logs): (log, client, server, port, fields, per hour)
 OTHER = [("smb", "printer", "nas", 445, {"dialect": "SMB1", "encrypted": False, "signed": False}, 0.5),   # scan to folder
          ("ntlm", "printer", "nas", 445, {"success": True}, 0.5),
          ("smb", "living-room-tv", "nas", 445, {"dialect": "3.1.1", "encrypted": False, "signed": True}, 2),

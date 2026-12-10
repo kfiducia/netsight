@@ -279,7 +279,8 @@ doesn't log the SMB dialect itself, so `zeek_smb` reads `netsight_smb.log` (`ts`
 is in its router repo; any script writing those fields works). The other four read Zeek's stock logs, but
 those carry user names, RDP cookies and SNMP community strings: Netsight never reads those fields, and the
 reference setup ships copies made with Zeek log filters (`Log::add_filter` with `$include`) so they never leave
-the sensor. `ssl.log`'s optional `transport` field (tcp/udp, from the same script) labels QUIC and DTLS.
+the sensor. `ssl.log`'s optional `transport` field (tcp/udp, from the same script) labels QUIC and DTLS. SNMP
+v1/v2c can show both here and under unencrypted protocols (by port), which is expected.
 
 The scorecard adds a separate **quantum-vulnerable** status for what is safe today but scheduled for retirement
 because a quantum computer would break it (NIST IR 8547's transition plan, a draft when this was written and

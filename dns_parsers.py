@@ -231,7 +231,7 @@ class _ZeekProto(Parser):
 
 
 class ZeekSMB(_ZeekProto):
-    """netsight_smb.log (narwall-lite's netsight-crypto.zeek): dialect ("SMB1" ... "3.1.1", "2+" when the
+    """netsight_smb.log from a small Zeek script (README, "Other protocols"): dialect ("SMB1" ... "3.1.1", "2+" when the
     negotiation wasn't seen), encrypted, signed."""
     protocol = "smb"
 
@@ -258,15 +258,21 @@ class ZeekNTLM(_ZeekProto):
         return "", "", "", _ok(d.get("success"))
 
 
+RDP_FAILURES = {"SSL_REQUIRED_BY_SERVER", "SSL_NOT_ALLOWED_BY_SERVER", "SSL_CERT_NOT_ON_SERVER", "INCONSISTENT_FLAGS",
+                "HYBRID_REQUIRED_BY_SERVER", "SSL_WITH_USER_AUTH_REQUIRED_BY_SERVER"}
+
+
 class ZeekRDP(_ZeekProto):
     """rdp.log (or its sanitized copy): security protocol (RDP = no TLS; SSL, HYBRID = CredSSP, ...), encryption
     level and method. The cookie (a user name) and client name are never read."""
     protocol = "rdp"
 
     def fields(self, d):
-        result = d.get("result") or ""
-        return (d.get("security_protocol") or "", d.get("encryption_method") or "", d.get("encryption_level") or "",
-                -1 if not result else int(result.lower() == "success"))
+        # result is "Success" or "encrypted" (switched to TLS) when it worked, a failure code when the server
+        # refused the security protocol; anything else stays unknown.
+        result = str(d.get("result") or "")
+        ok = 1 if result.lower() in ("success", "encrypted") else 0 if result.upper() in RDP_FAILURES else -1
+        return d.get("security_protocol") or "", d.get("encryption_method") or "", d.get("encryption_level") or "", ok
 
 
 class ZeekSNMP(_ZeekProto):
