@@ -185,6 +185,11 @@ class LoopTest(unittest.TestCase):
     def test_view_is_checked_and_fenced(self):
         now = 1_700_000_000
         self.assertEqual(server.ask_view(None, 0, now), "")
+        for junk in ({"tab": ["x"]}, {"tab": {}}, {"scope": []}, {"entity": {"type": [], "value": "x"}}, {"hunt": {}}):
+            self.assertEqual(server.ask_view(junk, 0, now), "", junk)
+        note = server.ask_view({"entity": {"type": "host", "value": "a\ud800b\nc"}}, 0, now)
+        note.encode("utf-8")   # must not raise
+        self.assertNotIn("\n", note.split("<on_screen>")[1])
         self.assertEqual(server.ask_view({"tab": "nope", "from": "x", "scope": "evil", "filters": "vlan:=:a",
                                           "entity": {"type": "file", "value": "/etc/passwd"}}, 0, now), "")
         # A bad field is dropped, never an error; bad filters are skipped one by one.

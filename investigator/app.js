@@ -1126,6 +1126,7 @@ async function askSubmit(text) {
   askThread.push(turn); askSave();
   const q = document.getElementById("ask-q");
   if (q.value.trim() === text) { q.value = ""; askGrow(); }
+  if (S.tab !== "ask") document.getElementById("askpanel").hidden = false;   // show the answer, even if hidden meanwhile
   askDraw(true);
 }
 const askQ = (t) => `<div class="q">${esc(t.q)}</div>${t.about ? `<div class="about dim small">about ${esc(t.about)}</div>` : ""}`;
@@ -1185,7 +1186,7 @@ async function viewAsk(m) {
 // ── shell ──────────────────────────────────────────────────────────────────────────────────
 function toast(msg, ms = 3500) { const t = document.getElementById("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), ms); }
 const VIEWS = { overview: viewOverview, connections: viewConnections, remotes: (m) => viewRemotes(m), devices: (m) => viewRemotes(m, "device"), dns: viewDNS, crypto: viewCrypto, alerts: viewAlerts, hunt: viewHunt, ask: viewAsk };
-let renderSeq = 0;
+let renderSeq = 0, askDrawnTab = null;
 async function render() {
   const seq = ++renderSeq;
   renderChips();
@@ -1193,7 +1194,10 @@ async function render() {
   document.querySelectorAll("#scope button").forEach((b) => b.classList.toggle("on", b.dataset.s === S.scope));
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.t === S.tab));
   document.body.dataset.tab = S.tab;
-  askCtxDraw(); askDraw();
+  askCtxDraw();
+  // Redraw the thread only when it moves (to or from the Ask tab), so a filter click doesn't collapse the
+  // steps someone has open in the panel.
+  if (askDrawnTab !== S.tab) { askDrawnTab = S.tab; askDraw(); }
   const [from, to] = timeRange();
   const local = (s) => { const d = new Date(s * 1000); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
   document.getElementById("from").value = local(from); document.getElementById("to").value = local(Math.min(to, Date.now() / 1000));
