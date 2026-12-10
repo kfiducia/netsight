@@ -1,0 +1,154 @@
+"""Zeek TLS / SSH / x509 parsers, their ingest wiring, the schema's grading functions and the Crypto
+dashboard. Stdlib only; no ClickHouse (the grading functions are checked for shape, and run for real by the
+demo-data steps in the README). Every address and name here is made up."""
+import importlib.util
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, REPO_ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dns_parsers as dp  # noqa: E402
+from test_ingest import Captured, ingest  # noqa: E402
+
+SSL = {"ts": 1796694315.29, "uid": "CAbc123", "id.orig_h": "192.168.1.21", "id.orig_p": 51888,
+       "id.resp_h": "198.51.100.7", "id.resp_p": 443, "version": "TLSv12",
+       "cipher": "TLS_RSA_WITH_AES_128_CBC_SHA", "curve": "", "server_name": "API.Example.com.",
+       "resumed": False, "established": True, "ssl_history": "CsxknGIi", "cert_chain_fps": ["ab12", "cd34"],
+       "id.orig_h_mac": "02:00:00:00:00:21", "id.orig_h_host": "laptop"}
+SSH = {"ts": 1796694316.0, "uid": "CSsh1", "id.orig_h": "192.168.1.21", "id.orig_p": 50000,
+       "id.resp_h": "192.168.20.15", "id.resp_p": 22, "version": 2, "auth_success": True,
+       "client": "SSH-2.0-OpenSSH_10.0", "server": "SSH-2.0-dropbear_2014.63", "kex_alg": "diffie-hellman-group14-sha1",
+       "cipher_alg": "aes128-cbc", "mac_alg": "hmac-sha1", "compression_alg": "none", "host_key_alg": "ssh-rsa"}
+X509 = {"ts": 1796694315.3, "fingerprint": "ab12", "certificate.version": 3, "certificate.serial": "01",
+        "certificate.subject": "CN=api.example.com", "certificate.issuer": "CN=Example CA",
+        "certificate.not_valid_before": 1767225600.0, "certificate.not_valid_after": 1798761600.0,
+        "certificate.key_alg": "rsaEncryption", "certificate.sig_alg": "sha1WithRSAEncryption",
+        "certificate.key_type": "rsa", "certificate.key_length": 1024, "certificate.exponent": "65537",
+        "san.dns": ["api.example.com"], "basic_constraints.ca": False, "host_cert": True, "client_cert": False}
+
+
+class TestParsers(unittest.TestCase):
+    def test_ssl(self):
+        [r] = dp.ZeekSSL("zeek_ssl").feed(json.dumps(SSL))
+        self.assertEqual(r["ts"], "2026-12-08 01:45:15.289")   # ms truncated, as ZeekDNS
+        self.assertEqual((r["client_ip"], r["client_mac"], r["client_host"]), ("::ffff:192.168.1.21", "02:00:00:00:00:21", "laptop"))
+        self.assertEqual((r["server_ip"], r["server_port"]), ("::ffff:198.51.100.7", 443))
+        self.assertEqual((r["version"], r["cipher"], r["curve"]), ("TLSv12", "TLS_RSA_WITH_AES_128_CBC_SHA", ""))
+        self.assertEqual(r["server_name"], "api.example.com")
+        self.assertEqual(r["cert_fp"], "ab12")   # the leaf
+        self.assertEqual((r["ja3"], r["ja4"]), ("", ""))
+        self.assertTrue(r["established"])
+        self.assertEqual(r["sensor"], "zeek_ssl")
+
+    def test_ssl_without_server_reply(self):
+        [r] = dp.ZeekSSL("s").feed(json.dumps({"ts": 1796694315, "uid": "C1", "id.orig_h": "2001:db8::5",
+                                               "id.orig_p": 1, "id.resp_h": "2001:db8::1", "id.resp_p": 443,
+                                               "established": False, "ssl_history": "C"}))
+        self.assertEqual((r["version"], r["cipher"], r["cert_fp"], r["client_mac"]), ("", "", "", ""))
+        self.assertEqual(r["client_ip"], "2001:db8::5")
+
+    def test_ssl_ja4_kept(self):
+        [r] = dp.ZeekSSL("s").feed(json.dumps(dict(SSL, ja4="t13d1516h2_8daaf6152771_b186095e22b6")))
+        self.assertEqual(r["ja4"], "t13d1516h2_8daaf6152771_b186095e22b6")
+
+    def test_ssh(self):
+        [r] = dp.ZeekSSH("zeek_ssh").feed(json.dumps(SSH))
+        self.assertEqual((r["version"], r["kex_alg"], r["host_key_alg"], r["auth_success"]),
+                         (2, "diffie-hellman-group14-sha1", "ssh-rsa", 1))
+        self.assertEqual(r["client_mac"], "")      # no enrichment: filled from ip_device on insert
+        [r] = dp.ZeekSSH("s").feed(json.dumps({k: v for k, v in SSH.items() if k != "auth_success"}))
+        self.assertEqual(r["auth_success"], -1)
+
+    def test_x509(self):
+        [r] = dp.ZeekX509("zeek_x509").feed(json.dumps(X509))
+        self.assertEqual((r["fingerprint"], r["key_type"], r["key_length"], r["sig_alg"]),
+                         ("ab12", "rsa", 1024, "sha1WithRSAEncryption"))
+        self.assertEqual((r["not_before"], r["not_after"]), ("2026-01-01 00:00:00", "2027-01-01 00:00:00"))
+        self.assertEqual(r["san_dns"], ["api.example.com"])
+        self.assertFalse(r["is_ca"])
+
+    def test_bad_lines_raise_or_skip(self):
+        self.assertEqual(dp.ZeekSSL("s").feed(json.dumps({"ts": 1})), [])      # no uid
+        self.assertEqual(dp.ZeekX509("s").feed(json.dumps({"ts": 1})), [])     # no fingerprint
+        with self.assertRaises(ValueError):                                     # the source logs and skips it
+            dp.ZeekSSL("s").feed(json.dumps(dict(SSL, **{"id.resp_p": 70000})))
+        with self.assertRaises(ValueError):
+            dp.ZeekSSH("s").feed(json.dumps(dict(SSH, ts=0)))
+
+
+class TestIngestWiring(Captured):
+    def test_config_and_tables(self):
+        cfg = ingest.load_config({"NETSIGHT_INGEST": json.dumps([
+            {"name": n, "source": "loki", "parser": n} for n in ("zeek_ssl", "zeek_ssh", "zeek_x509")])})
+        for c in cfg:
+            table = dp.PARSERS[c["parser"]].table
+            self.assertIn(table, ingest.TABLES)
+            self.assertIn(table, ingest.CURSORS)
+            self.assertIn(table, ingest.EXACT_TABLES)
+
+    def test_blank_macs_are_filled_known_ones_kept(self):
+        p = dp.ZeekSSL("s")
+        rows = p.feed(json.dumps(SSL)) + p.feed(json.dumps(dict(SSL, uid="C2", **{"id.orig_h_mac": ""})))
+        ingest.insert(p, rows)
+        [(table, sent)] = self.inserts
+        self.assertEqual(table, "netsight.tls_raw")
+        self.assertEqual([r["client_mac"] for r in sent], ["02:00:00:00:00:21", "aa:aa:aa:aa:aa:aa"])
+
+    def test_file_source_does_not_restore_the_cursor_row(self):
+        """tls_1d counts at insert, so a restart must not insert the newest stored row again."""
+        self.cursor_ms = 1796694315290
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ssl.log")
+            with open(path, "w") as fh:
+                fh.write(json.dumps(SSL) + "\n" + json.dumps(dict(SSL, uid="C2", ts=1796694316.0)) + "\n")
+            src = ingest.SOURCES["file"]({"name": "zeek_ssl", "source": "file", "parser": "zeek_ssl", "path": path})
+            src.step()
+        self.assertEqual([r["uid"] for _, rows in self.inserts for r in rows], ["C2"])
+
+
+class TestSchemaAndDashboard(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(REPO_ROOT, "schema.sql")) as fh:
+            cls.schema = fh.read()
+        spec = importlib.util.spec_from_file_location("crypto_build", os.path.join(REPO_ROOT, "dashboards", "build.py"))
+        cls.build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.build)
+
+    def test_parsers_insert_into_schema_columns(self):
+        """Every key a parser writes is a column (ingest skips unknown fields, so a typo would vanish)."""
+        for table, parser, line in (("tls_raw", dp.ZeekSSL, SSL), ("ssh_raw", dp.ZeekSSH, SSH), ("x509_raw", dp.ZeekX509, X509)):
+            block = re.search(r"CREATE TABLE IF NOT EXISTS netsight\.%s\s*\((.*?)\)\s*ENGINE" % table, self.schema, re.S)
+            cols = {ln.split()[0] for ln in block.group(1).splitlines() if ln.strip()}
+            [row] = parser("s").feed(json.dumps(line))
+            self.assertEqual(set(row) - cols, set(), table)
+
+    def test_grading_functions_defined(self):
+        for fn in ("netsight_tls_issue", "netsight_tls_risk", "netsight_tls_pq", "netsight_ssh_issue",
+                   "netsight_ssh_risk", "netsight_ssh_pq", "netsight_cert_issue"):
+            self.assertIn(f"CREATE OR REPLACE FUNCTION {fn} AS", self.schema)
+
+    def test_crypto_dashboard(self):
+        panels = self.build.crypto_panels
+        self.assertTrue(any(p["title"] == "Devices using old crypto (TLS)" for p in panels))
+        for p in panels:   # every query reads a table that exists, and nothing site-specific is baked in
+            for t in p.get("targets", []):
+                for table in re.findall(r"netsight\.(\w+)", t["rawSql"]):
+                    if table not in ("mac_name", "ip_device"):
+                        self.assertIn(f"netsight.{table}", self.schema, p["title"])
+        # Panels don't overlap.
+        cells = set()
+        for p in panels:
+            g = p["gridPos"]
+            mine = {(x, y) for x in range(g["x"], g["x"] + g["w"]) for y in range(g["y"], g["y"] + g["h"])}
+            self.assertFalse(cells & mine, p["title"])
+            cells |= mine
+
+
+if __name__ == "__main__":
+    unittest.main()

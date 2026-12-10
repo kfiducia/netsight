@@ -1,8 +1,10 @@
-"""Parsers: turn one source's lines into Netsight rows (dns_raw, hostmap_raw, or the Snort AppID tables).
+"""Parsers: turn one source's lines into Netsight rows (dns_raw, hostmap_raw, the Snort AppID tables, or
+the Zeek TLS/SSH/certificate tables).
 
 Each parser is a class with:
-    table      "dns" (-> netsight.dns_raw), "hostmap" (-> netsight.hostmap_raw), "appid" (-> netsight.appid_raw)
-               or "appstats" (-> netsight.appid_stats)
+    table      "dns" (-> netsight.dns_raw), "hostmap" (-> netsight.hostmap_raw), "appid" (-> netsight.appid_raw),
+               "appstats" (-> netsight.appid_stats), "tls" (-> netsight.tls_raw), "ssh" (-> netsight.ssh_raw)
+               or "x509" (-> netsight.x509_raw)
     feed(line) -> list of rows (may be empty: stateful parsers wait for the reply); the HTTP API parsers
                   (adguard_api, pihole_api) take one decoded JSON item (a dict) instead of a line
     flush()    -> rows still pending (called when a source goes quiet, and before exit)
@@ -109,6 +111,96 @@ class ZeekDNS(Parser):
             "rtt": float(d.get("rtt") or 0.0),
             "sensor": self.sensor,
         }]
+
+
+def _zeek_ts(d):
+    ts = float(d.get("ts") or 0)
+    if not 0 < ts < 4e9:
+        raise ValueError(f"ts {ts} out of range")
+    return ts_str(ts)
+
+
+def _zeek_client(d):
+    """Client address, MAC and name of a Zeek connection log line. The MAC comes from orig_l2_addr (a site
+    script) or the forwarder's id.orig_h_mac enrichment; blank ones are filled from ip_device on insert."""
+    return {"client_ip": as_v6(d.get("id.orig_h", "")),
+            "client_mac": str(d.get("orig_l2_addr") or d.get("id.orig_h_mac") or "").lower(),
+            "client_host": str(d.get("id.orig_h_host") or ""),
+            "server_ip": as_v6(d.get("id.resp_h", "")),
+            "server_port": _u(d.get("id.resp_p"), 65535)}
+
+
+def _s(v, n=200):
+    return str(v if v is not None else "")[:n]
+
+
+class ZeekSSL(Parser):
+    """Zeek ssl.log as JSON: the negotiated TLS version, cipher suite and key-exchange group of each
+    TLS/DTLS connection, with the server name the client asked for. Optional fields from Zeek packages are
+    kept when present: ja3/ja4 (client fingerprints) and ja3s. cert_chain_fps (TLS <= 1.2; 1.3 encrypts
+    the certificate) links to x509.log's fingerprint."""
+    table = "tls"
+    fill_mac = True
+
+    def feed(self, line):
+        d = json.loads(line)
+        if not d.get("uid"):
+            return []
+        fps = d.get("cert_chain_fps") or []
+        return [{"ts": _zeek_ts(d), "uid": _s(d["uid"], 64), **_zeek_client(d),
+                 "version": _s(d.get("version"), 20), "cipher": _s(d.get("cipher"), 100),
+                 "curve": _s(d.get("curve"), 50), "server_name": _s(d.get("server_name"), 255).lower().rstrip("."),
+                 "next_protocol": _s(d.get("next_protocol"), 50), "resumed": bool(d.get("resumed")),
+                 "established": bool(d.get("established")), "history": _s(d.get("ssl_history"), 50),
+                 "cert_fp": _s(fps[0] if isinstance(fps, list) and fps else "", 128),
+                 "ja3": _s(d.get("ja3"), 64), "ja4": _s(d.get("ja4"), 64), "ja3s": _s(d.get("ja3s"), 64),
+                 "sensor": self.sensor}]
+
+
+class ZeekSSH(Parser):
+    """Zeek ssh.log as JSON: the algorithms each SSH connection negotiated (key exchange, cipher, MAC,
+    host key) and both sides' software versions."""
+    table = "ssh"
+    fill_mac = True
+
+    def feed(self, line):
+        d = json.loads(line)
+        if not d.get("uid"):
+            return []
+        ok = d.get("auth_success")
+        return [{"ts": _zeek_ts(d), "uid": _s(d["uid"], 64), **_zeek_client(d),
+                 "version": _u(d.get("version"), 255), "client": _s(d.get("client")), "server": _s(d.get("server")),
+                 "kex_alg": _s(d.get("kex_alg"), 100), "cipher_alg": _s(d.get("cipher_alg"), 100),
+                 "mac_alg": _s(d.get("mac_alg"), 100), "host_key_alg": _s(d.get("host_key_alg"), 100),
+                 "compression_alg": _s(d.get("compression_alg"), 50),
+                 "auth_success": -1 if ok is None else int(bool(ok)), "direction": _s(d.get("direction"), 20),
+                 "sensor": self.sensor}]
+
+
+class ZeekX509(Parser):
+    """Zeek x509.log as JSON: one line per certificate Zeek saw (in TLS 1.2 and older handshakes), keyed by
+    fingerprint (ssl.log's cert_chain_fps)."""
+    table = "x509"
+
+    def feed(self, line):
+        d = json.loads(line)
+        fp = d.get("fingerprint")
+        if not fp:
+            return []
+
+        def t(k):
+            v = d.get(k)
+            return ts_str(min(max(float(v), 0), 4e9 - 1))[:19] if isinstance(v, (int, float)) else "1970-01-01 00:00:00"
+        san = d.get("san.dns") or []
+        return [{"ts": _zeek_ts(d), "fingerprint": _s(fp, 128),
+                 "subject": _s(d.get("certificate.subject"), 500), "issuer": _s(d.get("certificate.issuer"), 500),
+                 "key_alg": _s(d.get("certificate.key_alg"), 50), "key_type": _s(d.get("certificate.key_type"), 20),
+                 "key_length": _u(d.get("certificate.key_length"), 2**32 - 1),
+                 "sig_alg": _s(d.get("certificate.sig_alg"), 100), "curve": _s(d.get("certificate.curve"), 50),
+                 "not_before": t("certificate.not_valid_before"), "not_after": t("certificate.not_valid_after"),
+                 "san_dns": [_s(x, 255) for x in san][:50] if isinstance(san, list) else [],
+                 "is_ca": bool(d.get("basic_constraints.ca")), "host_cert": bool(d.get("host_cert", True)),
+                 "sensor": self.sensor}]
 
 
 class NetHostmap(Parser):
@@ -525,6 +617,9 @@ class SnortAppStats(Parser):
 
 PARSERS = {
     "zeek_dns": ZeekDNS,
+    "zeek_ssl": ZeekSSL,
+    "zeek_ssh": ZeekSSH,
+    "zeek_x509": ZeekX509,
     "net_hostmap": NetHostmap,
     "adguard": AdGuardQueryLog,
     "adguard_api": AdGuardApi,

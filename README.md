@@ -77,13 +77,13 @@ part of this repo; any flow exporter and any of the DNS sources above work inste
 | `example/` | A complete overlay to copy: `site.toml` (**everything specific to one network**: subnets/VLANs, IPv6 prefix IDs, DNS sinkhole answers, local domains, router name, device names, URLs, ingest sources, threat intel, LLM presets) and the `site.sql` + `site.env` that `scripts/render_site.py` generates from it. |
 | `scripts/` | `render_site.py` (site.toml → site.sql + site.env), `vendor-base.sh` (copy this base into an overlay). |
 | `schema.sql` | ClickHouse database (generic; runs after `site.sql`): raw tables, materialized views, rollups (`flows_1h`, `dns_1d`, `device_1d`), dictionaries (VLAN, ASN, device names, DNS answers, threat intel), and the `conn` view. |
-| `ingest.py`, `dns_parsers.py` | The ingest worker: each `[[ingest]]` source in `site.toml` (Loki stream, tailed log file, re-read snapshot file, or AdGuard Home / Pi-hole v6 HTTP API) through a parser (Zeek DNS, net_hostmap, AdGuard Home, Pi-hole/dnsmasq, dnsmasq DHCP leases) into `dns_raw` / `hostmap_raw`. DNS rows without a MAC get one from the leases/hostmap data. |
+| `ingest.py`, `dns_parsers.py` | The ingest worker: each `[[ingest]]` source in `site.toml` (Loki stream, tailed log file, re-read snapshot file, or AdGuard Home / Pi-hole v6 HTTP API) through a parser (Zeek DNS, net_hostmap, AdGuard Home, Pi-hole/dnsmasq, dnsmasq DHCP leases, Snort AppID, Zeek TLS/SSH/x509) into `dns_raw` / `hostmap_raw` and the AppID and crypto tables. DNS rows without a MAC get one from the leases/hostmap data. |
 | `flow2ch.py` | goflow2 → ClickHouse. It drops pflow's WAN NAT duplicate records. |
 | `asn_load.py` | Loads the IP→ASN table. |
 | `intel_sync.py` | Checks new remote IPs and DNS names against threat intel (`[intel]` in `site.toml`: blocklists you choose, the cytr.io API, or off) and caches the verdicts. |
 | `investigator/` | The Investigator web app: stdlib Python server plus vanilla JS and ECharts. Every query is parameterised. |
 | `rita/` | RITA v5 config, plus `rita_feed.py`, which turns Netsight data into Zeek logs for RITA. |
-| `dashboards/build.py` | Generates the Grafana dashboard ConfigMaps for Grafana's sidecar: `python3 dashboards/build.py <overlay>/site.toml <out dir>`. |
+| `dashboards/build.py` | Generates the Grafana dashboard ConfigMaps for Grafana's sidecar (Overview, Device, Search, Flow map, Crypto): `python3 dashboards/build.py <overlay>/site.toml <out dir>`. |
 
 The Investigator's **Alerts** tab reads firewall alerts from Loki (`LOKI_URL`, default
 `http://loki-gateway.monitoring.svc.cluster.local`; set it with an overlay patch on the Investigator), from
@@ -251,6 +251,41 @@ collapse re-reads only when ClickHouse merges, so query them with `FINAL` before
 In the Investigator, each connection Snort identified in the last 2 days shows its app (the
 `netsight.appid_conn` dictionary on the `conn` view: the specific name, such as GitHub, over the protocol,
 such as HTTPS). You can group and filter by `app`, and pick the "VLAN → device → app" diagram.
+
+**TLS and SSH crypto** (optional) shows what each connection's handshake negotiated: TLS version, cipher
+suite and key-exchange group (including post-quantum hybrids such as `X25519MLKEM768`), the server's
+certificate, and for SSH the key exchange, cipher, MAC and host-key algorithms and both sides' software.
+It comes from a Zeek that runs its TLS and SSH analyzers (a default Zeek does; the DNS-only sensor in the
+reference setup doesn't) and ships `ssl.log`, `ssh.log` and `x509.log` as JSON. Three `[[ingest]]` sources
+read them (`example/site.toml`):
+- `parser = "zeek_ssl"` → `netsight.tls_raw` (45 days) and the daily `netsight.tls_1d` (13 months).
+  JA3/JA4 client fingerprints are kept when a Zeek package adds them.
+- `parser = "zeek_ssh"` → `netsight.ssh_raw` (13 months; there are few).
+- `parser = "zeek_x509"` → `netsight.x509_raw`, joined to TLS rows by the leaf certificate's fingerprint.
+
+Rows get the client's MAC from the line (`id.orig_h_mac` or `orig_l2_addr`, as for Zeek DNS) or, when it
+has none, from the DHCP/hostmap data. Grading is in `schema.sql` and follows the standards, not any one
+network: **broken** = SSL 2/3, NULL/export/anonymous/RC4/DES/3DES/MD5 suites, SSH-1 and arcfour/DES/blowfish
+ciphers; **weak** = TLS 1.0/1.1, RSA key exchange (no forward secrecy), curves under 256 bits, SHA-1 SSH key
+exchange or host-key signatures (`ssh-rsa`, `ssh-dss`) and MD5/SHA-1 SSH MACs; **legacy** = CBC suites and
+ciphers. Certificates are flagged for MD5/SHA-1 signatures (not on CAs), RSA under 2048 bits, DSA, EC under
+256 bits, or being expired when used.
+
+The **Netsight — Crypto** dashboard has the shares of TLS 1.3 and post-quantum key exchange, devices and
+servers on old crypto, your own TLS services (NAS, printer and camera UIs) and the worst they negotiated,
+cipher suites, key-exchange groups, a 13-month trend, every SSH session, certificates, and connections to
+ports of unencrypted protocols (Telnet, FTP, HTTP, SNMP...; that table needs only flow records). The Device
+dashboard lists what one device negotiated. Things to know when reading it:
+- It is passive: it shows what was used, not what a server would still accept. A server that allows TLS 1.0
+  looks fine while every client picks 1.3; scan your own servers for that
+  (`nmap --script ssl-enum-ciphers -p 443 <address>`).
+- `ssl.log` covers TLS on any port and inside other protocols (QUIC, STARTTLS, DTLS), so this is all TLS,
+  not just HTTPS.
+- TLS 1.3 encrypts the certificate, so certificates only come from TLS 1.2 and older handshakes.
+- Client and server agree on the parameters, so a weak result means at least one side is old: when the same
+  server shows up as fine for other devices, it's the client.
+- Only traffic the sensor sees is covered (traffic between two devices on the same VLAN usually isn't).
+- Nothing is sent outside your network.
 
 **Threat intel** is `[intel]` in `site.toml`, and is off unless you set it:
 - `provider = "lists"` downloads the plain-text lists you name (`[[intel.lists]]`: FireHOL netsets,

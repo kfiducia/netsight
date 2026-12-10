@@ -568,6 +568,174 @@ flowmap_panels = [
 ]
 
 
+# ── Crypto (TLS / SSH handshakes from Zeek; optional) ───────────────────────────────────────
+# Grading lives in schema.sql (netsight_tls_risk / _issue / _pq, netsight_ssh_*, netsight_cert_issue).
+TLS_V = f"(vlan IN {V} OR server_vlan IN {V})"
+TLS_RISK = "netsight_tls_risk(version, cipher, curve)"
+TLS_ISSUE = "netsight_tls_issue(version, cipher, curve)"
+SSH_ARGS = "version, kex_alg, cipher_alg, mac_alg, host_key_alg"
+RISK_RANK = "indexOf(['broken', 'failed', 'weak', 'legacy', 'ok', 'unknown'], {})"
+DEVICE_NAME = "netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple({m}), if({h} != '', {h}, {m})))"
+SERVER = "if(server_name != '', server_name, replaceOne(toString(server_ip), '::ffff:', ''))"
+TLS_VERSION_NAME = ("transform(version, ['TLSv13', 'TLSv12', 'TLSv11', 'TLSv10', 'SSLv3', 'SSLv2', 'DTLSv12', 'DTLSv10'], "
+                    "['TLS 1.3', 'TLS 1.2', 'TLS 1.1', 'TLS 1.0', 'SSL 3', 'SSL 2', 'DTLS 1.2', 'DTLS 1.0'], "
+                    "if(version = '', 'no handshake seen', version))")
+# Services that send their contents (often logins) unencrypted, by the port they listen on. A guess from
+# the port alone: something else can run there, and some of these can upgrade to TLS (STARTTLS).
+PLAINTEXT_PORTS = {21: "FTP", 23: "Telnet", 69: "TFTP", 80: "HTTP", 110: "POP3", 143: "IMAP", 161: "SNMP",
+                   389: "LDAP", 512: "rexec", 513: "rlogin", 514: "rsh", 1883: "MQTT", 5900: "VNC"}
+PT_KEYS = "[" + ", ".join(str(p) for p in PLAINTEXT_PORTS) + "]"
+PT_NAMES = "[" + ", ".join(f"'{n}'" for n in PLAINTEXT_PORTS.values()) + "]"
+
+crypto_panels = [
+    text("What each device's **TLS and SSH handshakes** negotiated, as the sensor saw them (Zeek `ssl.log` / "
+         "`ssh.log`). **broken** = SSL, NULL/export/RC4/DES/3DES suites, SSH-1; **weak** = TLS 1.0/1.1, RSA key "
+         "exchange (no forward secrecy), SHA-1 SSH key exchange or host keys; **legacy** = CBC suites. "
+         "This shows what was *used*, not everything a server would accept (a server that still allows TLS 1.0 "
+         "looks fine while every client picks 1.3). TLS 1.3 encrypts certificates, so the certificate table "
+         "only covers TLS 1.2 and older. Traffic between two devices on the same VLAN isn't seen.",
+         grid(0, 0, 24, 3)),
+    stat("TLS connections", f"SELECT count() FROM netsight.tls_raw WHERE {TLS_V} AND $__timeFilter(ts)", grid(0, 3, 4, 4)),
+    stat("TLS 1.3", f"SELECT countIf(version = 'TLSv13') / countIf(version != '') FROM netsight.tls_raw "
+         f"WHERE {TLS_V} AND $__timeFilter(ts)", grid(4, 3, 4, 4), "percentunit",
+         desc="Share of handshakes (with a server reply) that settled on TLS 1.3."),
+    stat("Post-quantum key exchange", f"SELECT countIf(netsight_tls_pq(curve)) / countIf(version != '') FROM netsight.tls_raw "
+         f"WHERE {TLS_V} AND $__timeFilter(ts)", grid(8, 3, 4, 4), "percentunit",
+         desc="Share of TLS handshakes whose key exchange was a post-quantum hybrid (X25519MLKEM768): "
+              "safe against record-now-decrypt-later."),
+    stat("Devices on weak/broken TLS", f"SELECT uniqExactIf(client_mac, {TLS_RISK} IN ('broken', 'weak')) "
+         f"FROM netsight.tls_raw WHERE vlan IN {V} AND client_mac != '' AND $__timeFilter(ts)", grid(12, 3, 4, 4),
+         desc="Devices on your networks that made at least one weak or broken TLS connection."),
+    stat("Weak/broken TLS connections", f"SELECT countIf({TLS_RISK} IN ('broken', 'weak')) FROM netsight.tls_raw "
+         f"WHERE {TLS_V} AND $__timeFilter(ts)", grid(16, 3, 4, 4)),
+    stat("Weak/broken SSH", f"SELECT countIf(netsight_ssh_risk({SSH_ARGS}) IN ('broken', 'weak', 'failed')) "
+         f"FROM netsight.ssh_raw WHERE {TLS_V} AND $__timeFilter(ts)", grid(20, 3, 4, 4),
+         desc="SSH sessions with broken or weak algorithms, or whose algorithm negotiation failed."),
+    series("TLS versions", f"""
+        SELECT $__timeInterval(ts) AS time, {TLS_VERSION_NAME} AS v, count() AS conns FROM netsight.tls_raw
+        WHERE {TLS_V} AND $__timeFilter(ts) GROUP BY time, v ORDER BY time""", grid(0, 7, 12, 8), unit="short", stack=True),
+    series("Key exchange", f"""
+        SELECT $__timeInterval(ts) AS time,
+               multiIf(netsight_tls_pq(curve), 'post-quantum hybrid', curve = '', 'unknown', curve) AS kx, count() AS conns
+        FROM netsight.tls_raw WHERE {TLS_V} AND $__timeFilter(ts) GROUP BY time, kx ORDER BY time""",
+           grid(12, 7, 12, 8), unit="short", stack=True,
+           desc="The key-exchange group (curve) each TLS handshake used. Classic x25519/secp256r1 are fine today; "
+                "post-quantum hybrids also protect against future quantum decryption of recorded traffic."),
+    table("Devices using old crypto (TLS)", f"""
+        SELECT client_mac AS mac, any({DEVICE_NAME.format(m='client_mac', h='client_host')}) AS name, any(vlan) AS vlan_name,
+               {TLS_RISK} AS risk, {TLS_ISSUE} AS issue,
+               arrayStringConcat(groupUniqArray({TLS_VERSION_NAME}), ', ') AS versions,
+               arrayStringConcat(groupUniqArray(4)(cipher), ', ') AS ciphers,
+               arrayStringConcat(groupUniqArray(6)({SERVER}), ', ') AS servers,
+               count() AS conns, max(ts) AS last_seen
+        FROM netsight.tls_raw
+        WHERE vlan IN {V} AND client_mac != '' AND $__timeFilter(ts) AND {TLS_RISK} IN ('broken', 'weak', 'legacy')
+        GROUP BY mac, risk, issue ORDER BY {RISK_RANK.format('risk')}, conns DESC LIMIT 200""",
+          grid(0, 15, 24, 9), link_col="mac",
+          desc="One row per device and problem. Click a MAC to open the device. The servers column shows what it "
+               "was talking to (the name it asked for, else the address): an old library in one app, or the whole device?"),
+    table("Servers that negotiated old TLS", f"""
+        SELECT {SERVER} AS server, replaceOne(toString(any(server_ip)), '::ffff:', '') AS address, any(server_port) AS port,
+               if(any(server_vlan) != '', concat('yours (', any(server_vlan), ')'), 'internet') AS where,
+               {TLS_RISK} AS risk, {TLS_ISSUE} AS issue,
+               arrayStringConcat(groupUniqArray({TLS_VERSION_NAME}), ', ') AS versions,
+               arrayStringConcat(groupUniqArray(3)(cipher), ', ') AS ciphers,
+               uniqExact(client_mac) AS devices, count() AS conns, max(ts) AS last_seen
+        FROM netsight.tls_raw
+        WHERE {TLS_V} AND $__timeFilter(ts) AND {TLS_RISK} IN ('broken', 'weak', 'legacy')
+        GROUP BY server, risk, issue ORDER BY {RISK_RANK.format('risk')}, devices DESC, conns DESC LIMIT 200""",
+          grid(0, 24, 14, 10),
+          desc="The client and the server agree on the version and cipher, so a weak result means at least one side "
+               "is old. When the same server shows up as ok for other devices, it's the client."),
+    table("Your own TLS servers", f"""
+        SELECT replaceOne(toString(server_ip), '::ffff:', '') AS address,
+               netsight_device_label(dictGetOrDefault('netsight.ip_device', 'mac', tuple(server_ip), ''),
+                                     dictGetOrDefault('netsight.ip_device', 'host', tuple(server_ip), '')) AS name,
+               any(server_vlan) AS vlan, server_port AS port,
+               arrayStringConcat(arraySort(groupUniqArray({TLS_VERSION_NAME})), ', ') AS versions,
+               arrayElement(arraySort(x -> {RISK_RANK.format('x')}, groupUniqArray({TLS_RISK})), 1) AS worst,
+               uniqExact(client_mac) AS clients, count() AS conns
+        FROM netsight.tls_raw WHERE server_vlan IN {V} AND $__timeFilter(ts)
+        GROUP BY server_ip, server_port ORDER BY {RISK_RANK.format('worst')}, conns DESC LIMIT 200""",
+          grid(14, 24, 10, 10),
+          desc="TLS services on your own networks (NAS, printer, router and camera web UIs) and the best/worst they "
+               "negotiated. To see everything one of them still accepts, scan it: "
+               "nmap --script ssl-enum-ciphers -p <port> <address>."),
+    table("Cipher suites", f"""
+        SELECT {TLS_VERSION_NAME} AS v, if(cipher = '', '(none)', cipher) AS suite, {TLS_RISK} AS risk, {TLS_ISSUE} AS issue,
+               count() AS conns, uniqExact(client_mac) AS devices
+        FROM netsight.tls_raw WHERE {TLS_V} AND $__timeFilter(ts)
+        GROUP BY v, suite, risk, issue ORDER BY {RISK_RANK.format('risk')}, conns DESC LIMIT 200""", grid(0, 34, 14, 9)),
+    table("Key-exchange groups", f"""
+        SELECT if(curve = '', '(none)', curve) AS kx_group, netsight_tls_pq(curve) AS post_quantum,
+               count() AS conns, uniqExact(client_mac) AS devices
+        FROM netsight.tls_raw WHERE {TLS_V} AND $__timeFilter(ts)
+        GROUP BY kx_group, post_quantum ORDER BY conns DESC LIMIT 100""", grid(14, 34, 10, 9)),
+    series("Weak and broken TLS per day (13 months)", f"""
+        SELECT toDateTime(day) AS time, netsight_tls_issue(version, cipher, curve) AS issue, sum(conns) AS conns
+        FROM netsight.tls_1d
+        WHERE day >= toDate($__fromTime) AND day <= toDate($__toTime) AND (vlan IN {V} OR server_vlan IN {V})
+          AND netsight_tls_risk(version, cipher, curve) IN ('broken', 'weak')
+        GROUP BY time, issue ORDER BY time""", grid(0, 43, 24, 7), unit="short", stack=True,
+           desc="From the daily rollup, which keeps 13 months: widen the time range to see a trend."),
+    table("SSH sessions", f"""
+        SELECT {DEVICE_NAME.format(m='client_mac', h='client_host')} AS device, client_mac AS mac,
+               replaceOne(toString(server_ip), '::ffff:', '') AS server_addr, server_port AS port,
+               netsight_ssh_risk({SSH_ARGS}) AS risk, netsight_ssh_issue({SSH_ARGS}) AS issue,
+               any(client) AS client_software, any(server) AS server_software,
+               kex_alg AS kex, cipher_alg AS cipher, any(mac_alg) AS integrity, any(host_key_alg) AS host_key,
+               count() AS sessions, max(ts) AS last_seen
+        FROM netsight.ssh_raw WHERE {TLS_V} AND $__timeFilter(ts)
+        GROUP BY device, mac, server_addr, port, risk, issue, kex_alg, cipher_alg
+        ORDER BY {RISK_RANK.format('risk')}, sessions DESC LIMIT 200""", grid(0, 50, 24, 9), link_col="mac",
+          desc="Every SSH session the sensor saw, worst first. mlkem768x25519 / sntrup761x25519 key exchange is "
+               "post-quantum. 'negotiation failed' usually means one side is too old for the other."),
+    table("Certificates (TLS 1.2 and older)", f"""
+        SELECT c.subject AS subject, c.issuer AS issuer, concat(c.key_type, ' ', toString(c.key_length)) AS key,
+               c.sig_alg AS signature, c.not_after AS expires,
+               netsight_cert_issue(c.key_type, c.key_length, c.sig_alg, c.is_ca, c.not_after, toDateTime(t.last_seen)) AS issue,
+               t.servers AS servers, t.devices AS devices, t.conns AS conns
+        FROM (
+          SELECT cert_fp, arrayStringConcat(groupUniqArray(4)({SERVER}), ', ') AS servers,
+                 uniqExact(client_mac) AS devices, count() AS conns, max(ts) AS last_seen
+          FROM netsight.tls_raw WHERE cert_fp != '' AND {TLS_V} AND $__timeFilter(ts) GROUP BY cert_fp
+        ) AS t
+        INNER JOIN (SELECT * FROM netsight.x509_raw FINAL) AS c ON c.fingerprint = t.cert_fp
+        ORDER BY issue = '', conns DESC LIMIT 200""", grid(0, 59, 24, 9),
+          desc="Server certificates from handshakes the sensor could read (TLS 1.3 hides them). Flags MD5/SHA-1 "
+               "signatures, RSA under 2048 bits, DSA, small EC keys, and certificates already expired when used."),
+    table("Unencrypted protocols (by port)", f"""
+        SELECT src_mac AS mac, any({DEVICE_NAME.format(m='src_mac', h='src_host')}) AS name, any(src_vlan) AS vlan,
+               concat(transform(dst_port, {PT_KEYS}, {PT_NAMES}, ''), ' (', proto, '/', toString(dst_port), ')') AS protocol,
+               if(direction = 'internal', 'your network', 'internet') AS to_where,
+               arrayStringConcat(groupUniqArray(5)(if(direction = 'internal', netsight_device_label(dst_mac, dst_host),
+                   if(remote_name != '', remote_name, {PLAIN_IP.format('remote_ip')}))), ', ') AS servers,
+               count() AS flows, sum(bytes) AS bytes, max(ts) AS last_seen
+        FROM netsight.flows_raw
+        WHERE direction IN ('out', 'internal') AND src_vlan IN {V} AND has({PT_KEYS}, dst_port)
+          AND (upper(proto) = 'UDP') = (dst_port IN (69, 161)) AND $__timeFilter(ts)
+        GROUP BY mac, protocol, to_where ORDER BY flows DESC LIMIT 200""", grid(0, 68, 24, 9), link_col="mac",
+          desc="No crypto at all: connections to ports of protocols that send their contents in the clear (FTP, "
+               "Telnet, HTTP, POP3/IMAP without TLS, SNMP v1/v2, LDAP, rsh, MQTT, VNC). From flow records, so a "
+               "guess by port; HTTP is usually harmless (redirects, OS checks), the rest deserves a look."),
+]
+
+device_panels.append(table("TLS and SSH (what this device negotiated)", f"""
+    SELECT * FROM (
+    SELECT 'TLS' AS kind, {SERVER} AS server, {TLS_VERSION_NAME} AS protocol, cipher, curve AS key_exchange,
+           {TLS_RISK} AS risk, {TLS_ISSUE} AS issue, count() AS conns, max(ts) AS last_seen
+    FROM netsight.tls_raw WHERE client_mac = {DEV} AND $__timeFilter(ts)
+    GROUP BY server, version, cipher, curve
+    UNION ALL
+    SELECT 'SSH', replaceOne(toString(server_ip), '::ffff:', ''), concat('SSH-', toString(any(version))), cipher_alg, kex_alg,
+           netsight_ssh_risk(any(version), kex_alg, cipher_alg, any(mac_alg), any(host_key_alg)),
+           netsight_ssh_issue(any(version), kex_alg, cipher_alg, any(mac_alg), any(host_key_alg)), count(), max(ts)
+    FROM netsight.ssh_raw WHERE client_mac = {DEV} AND $__timeFilter(ts)
+    GROUP BY server_ip, cipher_alg, kex_alg
+    ) ORDER BY {RISK_RANK.format('risk')}, conns DESC LIMIT 200""", grid(0, 56, 24, 10),
+    desc="Needs Zeek TLS/SSH logs (README, 'TLS and SSH crypto'). Grading as on the Crypto dashboard."))
+
+
 def write(name, dash):
     body = json.dumps(dash, indent=2)
     indented = "\n".join("    " + line for line in body.splitlines())
@@ -596,3 +764,6 @@ if __name__ == "__main__":
     write("netsight-flowmap", dashboard(
         "netsight-flowmap", "Netsight — Flow map", flowmap_panels, [VLAN_VAR, GROUP_VAR, TOP_VAR, FOCUS_VAR, SERVICE_VAR],
         time_from="now-6h", desc="Sankey + service map of who talks to what, sized by bytes."))
+    write("netsight-crypto", dashboard(
+        "netsight-crypto", "Netsight — Crypto", crypto_panels, [VLAN_VAR], time_from="now-7d",
+        desc="TLS and SSH handshakes: versions, cipher suites, key exchange and certificates; who still uses old crypto."))
