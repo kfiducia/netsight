@@ -530,6 +530,187 @@ SOURCE(CLICKHOUSE(QUERY '
 LAYOUT(COMPLEX_KEY_HASHED())
 LIFETIME(MIN 60 MAX 120);
 
+-- ── TLS / SSH crypto (optional; Zeek ssl.log, ssh.log, x509.log) ─────────────────────────────────
+-- What each connection's handshake negotiated, for spotting devices and services on old crypto. Fed by
+-- ingest (parsers zeek_ssl, zeek_ssh, zeek_x509) from a Zeek that runs its TLS/SSH analyzers. Passive:
+-- it shows what was used, not everything a server would accept. TLS 1.3 encrypts the certificate, so
+-- x509_raw only has certificates from TLS 1.2 and older handshakes.
+
+-- One row per TLS/DTLS connection. client_* is Zeek's originator; server_vlan is set for servers on your
+-- networks. version/cipher/curve are '' when Zeek saw no server reply (history 'C', not established).
+CREATE TABLE IF NOT EXISTS netsight.tls_raw
+(
+    ts            DateTime64(3, 'UTC') CODEC(Delta, ZSTD(3)),
+    uid           String CODEC(ZSTD(3)),
+    client_ip     IPv6,
+    client_mac    LowCardinality(String),
+    client_host   LowCardinality(String),
+    vlan          LowCardinality(String) DEFAULT netsight_vlan_of(client_ip),
+    server_ip     IPv6,
+    server_port   UInt16,
+    server_vlan   LowCardinality(String) DEFAULT netsight_vlan_of(server_ip),
+    server_name   String CODEC(ZSTD(3)),
+    version       LowCardinality(String),
+    cipher        LowCardinality(String),
+    curve         LowCardinality(String),
+    next_protocol LowCardinality(String),
+    resumed       Bool,
+    established   Bool,
+    history       LowCardinality(String),
+    cert_fp       String CODEC(ZSTD(3)),
+    ja3           String CODEC(ZSTD(3)),
+    ja4           String CODEC(ZSTD(3)),
+    ja3s          String CODEC(ZSTD(3)),
+    sensor        LowCardinality(String)
+)
+ENGINE = ReplacingMergeTree
+PARTITION BY toDate(ts)
+ORDER BY (client_mac, ts, uid)
+TTL toDateTime(ts) + INTERVAL 45 DAY DELETE
+SETTINGS ttl_only_drop_parts = 1;
+
+-- One row per SSH connection: negotiated algorithms and both sides' software. Few rows, so kept 13 months.
+-- auth_success: 1 / 0, or -1 when Zeek couldn't tell.
+CREATE TABLE IF NOT EXISTS netsight.ssh_raw
+(
+    ts              DateTime64(3, 'UTC') CODEC(Delta, ZSTD(3)),
+    uid             String CODEC(ZSTD(3)),
+    client_ip       IPv6,
+    client_mac      LowCardinality(String),
+    client_host     LowCardinality(String),
+    vlan            LowCardinality(String) DEFAULT netsight_vlan_of(client_ip),
+    server_ip       IPv6,
+    server_port     UInt16,
+    server_vlan     LowCardinality(String) DEFAULT netsight_vlan_of(server_ip),
+    version         UInt8,
+    client          String CODEC(ZSTD(3)),
+    server          String CODEC(ZSTD(3)),
+    kex_alg         LowCardinality(String),
+    cipher_alg      LowCardinality(String),
+    mac_alg         LowCardinality(String),
+    host_key_alg    LowCardinality(String),
+    compression_alg LowCardinality(String),
+    auth_success    Int8,
+    direction       LowCardinality(String),
+    sensor          LowCardinality(String)
+)
+ENGINE = ReplacingMergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (client_mac, ts, uid)
+TTL toDateTime(ts) + INTERVAL 400 DAY DELETE;
+
+-- Certificates seen in TLS 1.2-and-older handshakes, one row per fingerprint (tls_raw.cert_fp = the
+-- server's leaf). Read with FINAL or argMax(..., ts): Zeek logs a certificate again each time it re-sees it.
+CREATE TABLE IF NOT EXISTS netsight.x509_raw
+(
+    ts          DateTime64(3, 'UTC'),
+    fingerprint String,
+    subject     String CODEC(ZSTD(3)),
+    issuer      String CODEC(ZSTD(3)),
+    key_alg     LowCardinality(String),
+    key_type    LowCardinality(String),
+    key_length  UInt32,
+    sig_alg     LowCardinality(String),
+    curve       LowCardinality(String),
+    not_before  DateTime('UTC'),
+    not_after   DateTime('UTC'),
+    san_dns     Array(String) CODEC(ZSTD(3)),
+    is_ca       Bool,
+    host_cert   Bool,
+    sensor      LowCardinality(String)
+)
+ENGINE = ReplacingMergeTree(ts)
+ORDER BY fingerprint
+TTL toDateTime(ts) + INTERVAL 400 DAY DELETE;
+
+-- Grading. Standards, not per-site tuning: SSL and NULL/EXPORT/anonymous/RC4/DES/3DES/MD5 suites are
+-- broken; TLS 1.0/1.1 (RFC 8996), RSA key exchange (no forward secrecy) and small curves are weak; CBC
+-- suites under TLS 1.2 are legacy (still safe in practice, but not what a current stack picks).
+CREATE OR REPLACE FUNCTION netsight_tls_issue AS (version, cipher, curve) -> multiIf(
+    version = '' AND cipher = '', '',
+    version IN ('SSLv2', 'SSLv3'), 'SSL 2/3',
+    match(cipher, '(?i)NULL|EXPORT|_anon_|RC4|DES_|IDEA|MD5'), 'broken cipher suite',
+    version IN ('TLSv10', 'TLSv11', 'DTLSv10'), 'TLS 1.0/1.1',
+    startsWith(cipher, 'TLS_RSA_'), 'RSA key exchange (no forward secrecy)',
+    curve IN ('secp160r1', 'secp160r2', 'secp192r1', 'secp224r1') OR startsWith(curve, 'sect'), 'small curve',
+    position(cipher, '_CBC_') > 0, 'CBC cipher suite',
+    '');
+-- 'broken' | 'weak' | 'legacy' | 'ok', or 'unknown' when no server reply was seen.
+CREATE OR REPLACE FUNCTION netsight_tls_risk AS (version, cipher, curve) -> multiIf(
+    version = '' AND cipher = '', 'unknown',
+    netsight_tls_issue(version, cipher, curve) IN ('SSL 2/3', 'broken cipher suite'), 'broken',
+    netsight_tls_issue(version, cipher, curve) = 'CBC cipher suite', 'legacy',
+    netsight_tls_issue(version, cipher, curve) != '', 'weak',
+    'ok');
+-- Post-quantum hybrid key exchange (X25519MLKEM768, the older X25519Kyber768Draft00, ...).
+CREATE OR REPLACE FUNCTION netsight_tls_pq AS (curve) -> match(curve, '(?i)mlkem|kyber');
+
+-- SSH: SSH-1 and arcfour/DES/3DES/blowfish/CAST/none ciphers are broken; SHA-1 key exchange
+-- (diffie-hellman-group*-sha1), SHA-1 host-key signatures (ssh-rsa, ssh-dss) and MD5/SHA-1/96-bit MACs
+-- (with a non-AEAD cipher) are weak; CBC ciphers are legacy. A failed negotiation is reported as such:
+-- often an old client the server no longer accepts, or the reverse.
+CREATE OR REPLACE FUNCTION netsight_ssh_issue AS (version, kex, cipher, mac, hostkey) -> multiIf(
+    version = 1, 'SSH-1',
+    hostkey = 'Algorithm negotiation failed' OR kex = 'Algorithm negotiation failed', 'negotiation failed',
+    kex = '' AND cipher = '', '',
+    match(cipher, '(?i)arcfour|des|blowfish|cast128|^none$'), 'broken cipher',
+    match(kex, '(?i)sha1$|group1-'), 'SHA-1 key exchange',
+    hostkey IN ('ssh-rsa', 'ssh-dss') OR startsWith(hostkey, 'ssh-rsa-cert') OR startsWith(hostkey, 'ssh-dss-cert'),
+        'SHA-1 host key signature',
+    match(mac, '(?i)md5|sha1|-96') AND NOT match(cipher, '(?i)gcm|poly1305'), 'SHA-1/MD5 MAC',
+    match(cipher, '(?i)-cbc'), 'CBC cipher',
+    '');
+CREATE OR REPLACE FUNCTION netsight_ssh_risk AS (version, kex, cipher, mac, hostkey) -> multiIf(
+    netsight_ssh_issue(version, kex, cipher, mac, hostkey) = 'negotiation failed', 'failed',
+    version != 1 AND kex = '' AND cipher = '', 'unknown',
+    netsight_ssh_issue(version, kex, cipher, mac, hostkey) IN ('SSH-1', 'broken cipher'), 'broken',
+    netsight_ssh_issue(version, kex, cipher, mac, hostkey) = 'CBC cipher', 'legacy',
+    netsight_ssh_issue(version, kex, cipher, mac, hostkey) != '', 'weak',
+    'ok');
+CREATE OR REPLACE FUNCTION netsight_ssh_pq AS (kex) -> match(kex, '(?i)mlkem|sntrup');
+
+-- Certificates: MD5/MD2 signatures, RSA under 2048 bits, DSA and EC under 256 bits are weak, as is a
+-- SHA-1 signature on a non-CA certificate (a root's self-signature is never checked). Expired = at `at`.
+CREATE OR REPLACE FUNCTION netsight_cert_issue AS (key_type, key_length, sig_alg, is_ca, not_after, at) -> multiIf(
+    match(sig_alg, '(?i)md5|md2'), 'MD5 signature',
+    key_type = 'rsa' AND key_length < 2048, 'RSA key under 2048 bits',
+    key_type = 'dsa', 'DSA key',
+    key_type = 'ecdsa' AND key_length < 256, 'EC key under 256 bits',
+    NOT is_ca AND match(sig_alg, '(?i)sha1'), 'SHA-1 signature',
+    not_after < at, 'expired',
+    '');
+
+-- Daily TLS rollup (13 months), so "who still used TLS 1.0 in March" outlives the 45 days of tls_raw.
+-- server = the SNI name, else the server address.
+CREATE TABLE IF NOT EXISTS netsight.tls_1d
+(
+    day         Date,
+    vlan        LowCardinality(String),
+    mac         String,
+    host        SimpleAggregateFunction(anyLast, String),
+    server      String,
+    server_vlan LowCardinality(String),
+    version     LowCardinality(String),
+    cipher      LowCardinality(String),
+    curve       LowCardinality(String),
+    conns       UInt64,
+    established UInt64
+)
+ENGINE = SummingMergeTree
+PARTITION BY toYYYYMM(day)
+ORDER BY (day, vlan, mac, server, server_vlan, version, cipher, curve)
+TTL day + INTERVAL 400 DAY DELETE;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS netsight.tls_1d_mv TO netsight.tls_1d AS
+SELECT
+    toDate(ts) AS day, vlan, client_mac AS mac,
+    if(client_host != '', client_host, dictGetOrDefault('netsight.mac_name', 'host', tuple(client_mac), '')) AS host,
+    if(server_name != '', server_name, replaceOne(toString(server_ip), '::ffff:', '')) AS server,
+    server_vlan, version, cipher, curve,
+    count() AS conns, countIf(established) AS established
+FROM netsight.tls_raw
+GROUP BY day, vlan, mac, host, server, server_vlan, version, cipher, curve;
+
 -- ── Investigator (manifests/netsight/investigator) ───────────────────────────────────────────
 -- One row per flow record, normalised to "local device <-> remote" so every investigation query
 -- sees the same columns. Internet records (in/out) put the home device on the local side; internal

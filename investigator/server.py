@@ -2092,7 +2092,10 @@ SQL (the sql tool): ClickHouse, read-only, one SELECT, at most 200 rows. Tables 
 - device_1d (daily, per device): day, vlan, mac, host, bytes_up, bytes_down, flows. dns_1d (daily): day, mac, host, vlan, domain, queries, blocked, nxdomain.
   The rollups are SummingMergeTree: always sum() their counters with GROUP BY.
 - intel: indicator, kind ('ip' or 'domain'), listed, verdict, reputation, feeds, checked (one row per check: argMax(x, checked) for the latest).
-- first_seen: dim ('ip', 'domain', 'host', 'org', 'cc', 'port', 'svcport', 'device', 'rdevice'), key, first, last (min(first), max(last) GROUP BY dim, key)."""
+- first_seen: dim ('ip', 'domain', 'host', 'org', 'cc', 'port', 'svcport', 'device', 'rdevice'), key, first, last (min(first), max(last) GROUP BY dim, key).
+- tls_raw (45 days; empty without Zeek TLS logs): ts, client_mac, client_host, client_ip, vlan, server_ip, server_port, server_vlan ('' = internet), server_name (SNI), version ('TLSv13', 'TLSv12', 'TLSv10'...; '' = no server reply), cipher, curve (key-exchange group), established, cert_fp. netsight_tls_risk(version, cipher, curve) is 'broken', 'weak', 'legacy', 'ok' or 'unknown'; netsight_tls_issue(...) says why; netsight_tls_pq(curve) is true for post-quantum key exchange. tls_1d (13 months, daily, SummingMergeTree): day, vlan, mac, host, server, server_vlan, version, cipher, curve, conns, established.
+- ssh_raw: ts, client_mac, client_ip, vlan, server_ip, server_port, server_vlan, version, client, server (software), kex_alg, cipher_alg, mac_alg, host_key_alg, auth_success. netsight_ssh_risk(version, kex_alg, cipher_alg, mac_alg, host_key_alg) / netsight_ssh_issue(same) grade it.
+- x509_raw (TLS 1.2 and older only; read with FINAL): fingerprint (= tls_raw.cert_fp), subject, issuer, key_type, key_length, sig_alg, not_after, is_ca."""
 
 
 def ask_tools():

@@ -1,4 +1,4 @@
-"""Netsight ingest worker: DNS and IP->MAC data from any configured source into ClickHouse.
+"""Netsight ingest worker: DNS, IP->MAC and other sensor data from any configured source into ClickHouse.
 
 Configured by NETSIGHT_INGEST: a JSON list rendered from site.toml [[ingest]] (scripts/render_site.py).
 Each entry is a source feeding a parser (dns_parsers.py):
@@ -60,13 +60,19 @@ PAGE = int(os.environ.get("PAGE_LIMIT", "5000"))
 IDLE_S = float(os.environ.get("IDLE_SECONDS", "15"))
 MAX_WINDOW_S = float(os.environ.get("MAX_WINDOW_SECONDS", "3600"))
 TABLES = {"dns": "netsight.dns_raw", "hostmap": "netsight.hostmap_raw", "appid": "netsight.appid_raw",
-          "appstats": "netsight.appid_stats"}
+          "appstats": "netsight.appid_stats", "tls": "netsight.tls_raw", "ssh": "netsight.ssh_raw",
+          "x509": "netsight.x509_raw"}
+# Tables with millisecond row times whose rows a re-read must not store twice (a rollup counts at insert).
+EXACT_TABLES = {"dns", "tls", "ssh", "x509"}
 # Resume cursor per table: epoch ms of the newest row this source stored.
 CURSORS = {
     "dns": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.dns_raw WHERE sensor = {s:String}",
     "hostmap": "SELECT toUnixTimestamp(max(ts)) * 1000 FROM netsight.hostmap_raw",
     "appid": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.appid_raw WHERE sensor = {s:String}",
     "appstats": "SELECT toUnixTimestamp(max(ts)) * 1000 FROM netsight.appid_stats WHERE sensor = {s:String}",
+    "tls": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.tls_raw WHERE sensor = {s:String}",
+    "ssh": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.ssh_raw WHERE sensor = {s:String}",
+    "x509": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.x509_raw WHERE sensor = {s:String}",
 }
 
 
@@ -104,7 +110,8 @@ def ch_insert(table, rows):
 
 
 def fill_macs(rows):
-    """DNS rows from IP-only sources (AdGuard, Pi-hole): MAC from netsight.ip_device, in one query."""
+    """Rows without a MAC (AdGuard/Pi-hole DNS, Zeek TLS/SSH lines the forwarder could not tie to a device):
+    MAC from netsight.ip_device, in one query."""
     ips = sorted({r["client_ip"] for r in rows if not r["client_mac"]})
     if not ips:
         return rows
@@ -125,7 +132,7 @@ def fill_macs(rows):
 def insert(parser, rows):
     if not rows:
         return
-    if parser.table == "dns" and parser.fill_mac:
+    if parser.fill_mac and parser.table in ("dns", "tls", "ssh"):
         rows = fill_macs(rows)
     ch_insert(TABLES[parser.table], rows)
 
@@ -306,13 +313,14 @@ class FileSource(Source):
         return rows
 
     def _new(self, rows):
-        """Drop rows already stored. DNS: strictly after the cursor, since a re-inserted row would collapse in
-        dns_raw but be counted twice by the dns_1d rollup. AppID: from the cursor on, since rows sharing the
-        newest timestamp (a whole stats period) may be only partly stored; re-inserts there collapse."""
+        """Drop rows already stored. DNS, TLS, SSH, x509: strictly after the cursor, since a re-inserted row
+        would collapse in the raw table but be counted twice by its daily rollup. AppID: from the cursor on,
+        since rows sharing the newest timestamp (a whole stats period) may be only partly stored; re-inserts
+        there collapse."""
         if self.parser.table == "hostmap":
             return rows
         cut = ms_cut(round(self.since * 1000))  # exact: ts_str() truncates, and a float can land 1 ms low
-        if self.parser.table == "dns":
+        if self.parser.table in EXACT_TABLES:
             return [r for r in rows if r["ts"] > cut]
         cut = cut[:19]  # appid_stats ts is whole seconds
         return [r for r in rows if r["ts"] >= cut]

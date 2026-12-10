@@ -10,6 +10,7 @@ the screenshots' traffic labels there (if the file doesn't exist yet) for the In
 Steps: README, "Trying it with demo data". Run it once per fresh container: a second run adds the
 flows again. Never point it at a real install: it writes into the netsight tables.
 """
+import hashlib
 import json
 import os
 import random
@@ -18,6 +19,9 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import dns_parsers  # noqa: E402  (the Zeek TLS/SSH/x509 lines go through the real parsers)
 
 CH = os.environ.get("CH_URL", "http://localhost:8123")
 HOURS = int(os.environ.get("DEMO_HOURS", "48"))
@@ -94,7 +98,8 @@ USE = {
 }
 # Inside the house: (from, to, port, mean bytes per 5 min, hours)
 INTERNAL = [("macbook-air", "nas", 445, 8e7, range(20, 22)), ("living-room-tv", "nas", 32400, 1.5e8, range(19, 23)),
-            ("ipad", "nas", 32400, 3e7, range(16, 18)), ("pixel-8", "printer", 631, 2e6, range(8, 9))]
+            ("ipad", "nas", 32400, 3e7, range(16, 18)), ("pixel-8", "printer", 631, 2e6, range(8, 9)),
+            ("work-laptop", "printer", 23, 3e4, range(10, 11))]   # telnet: the Crypto dashboard's plaintext table
 # Lookups that the DNS blocker answered with 0.0.0.0: (device, name)
 BLOCKED = [("living-room-tv", "device-metrics-us.amazon.com"), ("living-room-tv", "ads.doubleclick.net"),
            ("pixel-8", "app-measurement.com"), ("guest-phone", "graph.facebook.com.ads.example"),
@@ -106,6 +111,37 @@ NEW_TODAY = {("smart-plug-3", "bad")}
 OTHER_DNS = [("robot-vacuum", "8.8.8.8", "api.vacuum-cloud.example", 53),        # hard-coded public resolver
              ("guest-phone", "172.31.200.1", "push.phone-vendor.example", 53),   # its previous network's DNS
              ("pixel-8", "1.1.1.1", "", 853)]                                    # private DNS (DoT)
+
+# TLS handshakes (the Crypto dashboard), as Zeek ssl.log would log them: remote -> (version, cipher, curve,
+# certificate). Browsers get post-quantum key exchange; a few IoT devices run old TLS stacks. Remotes not
+# listed use TLS 1.3 with x25519. QUIC (udp) connections get no ssl.log line here.
+TLS13 = ("TLSv13", "TLS_AES_128_GCM_SHA256")
+PQ_CLIENTS = {"macbook-air", "pixel-8", "ipad", "work-laptop"}
+TLS = {
+    "nest":   ("TLSv12", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "secp256r1", "c-nest"),
+    "ring":   ("TLSv12", "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256", "secp256r1", "c-ring"),
+    "hp":     ("TLSv10", "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA", "secp256r1", "c-hp"),
+    "tuya":   ("TLSv12", "TLS_RSA_WITH_AES_128_CBC_SHA", "", "c-tuya"),
+    "vacuum": ("TLSv12", "TLS_RSA_WITH_3DES_EDE_CBC_SHA", "", "c-vacuum"),
+}
+# Certificates (TLS 1.2 and older only): id -> (subject CN, key type, bits, signature, days left)
+CERTS = {"c-nest": ("home.nest.com", "ecdsa", 256, "ecdsa-with-SHA256", 200),
+         "c-ring": ("fw-clips.ring.com", "rsa", 2048, "sha256WithRSAEncryption", 120),
+         "c-hp": ("h10141.www1.hp.com", "rsa", 2048, "sha256WithRSAEncryption", 90),
+         "c-tuya": ("a1.tuyaus.com", "rsa", 2048, "sha1WithRSAEncryption", 300),
+         "c-vacuum": ("mqtt-eu-3.roborock.com", "rsa", 1024, "sha256WithRSAEncryption", 40),
+         "c-printer": ("printer", "rsa", 1024, "sha1WithRSAEncryption", -400),
+         "c-nas": ("nas", "rsa", 2048, "sha256WithRSAEncryption", 700)}
+# Web UIs on the home network: (client, server, version, cipher, curve, certificate, hours)
+LOCAL_TLS = [("macbook-air", "nas", "TLSv12", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "x25519", "c-nas", range(20, 22)),
+             ("pixel-8", "printer", "TLSv10", "TLS_RSA_WITH_AES_128_CBC_SHA", "", "c-printer", range(8, 9))]
+# SSH sessions: (client, server device or remote, client software, server software, kex, cipher, mac, host key)
+SSH = [("macbook-air", "nas", "SSH-2.0-OpenSSH_10.0", "SSH-2.0-OpenSSH_9.9", "mlkem768x25519-sha256",
+        "chacha20-poly1305@openssh.com", "umac-128-etm@openssh.com", "ssh-ed25519"),
+       ("work-laptop", "github", "SSH-2.0-OpenSSH_9.6", "SSH-2.0-babeld-demo", "curve25519-sha256",
+        "aes128-gcm@openssh.com", "hmac-sha2-256-etm@openssh.com", "ecdsa-sha2-nistp256"),
+       ("macbook-air", "printer", "SSH-2.0-OpenSSH_10.0", "SSH-2.0-dropbear_2014.63", "diffie-hellman-group14-sha1",
+        "aes128-cbc", "hmac-sha1", "ssh-rsa")]
 
 # The Investigator's traffic labels in the screenshots (normally added in its Labels dialog).
 LABELS = [{"id": f"demo{i}", "label": label, "match": match, "by": "demo", "updated": 0}
@@ -135,6 +171,10 @@ def fmt(t):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t)) + f".{rng.randrange(1000):03d}"
 
 
+def cert_fp(cert):
+    return hashlib.sha256(cert.encode()).hexdigest()
+
+
 def jitter(mean):
     return max(64, int(rng.lognormvariate(0, 0.6) * mean))
 
@@ -156,7 +196,15 @@ def main():
          "reputation": 88, "feed_count": 1, "categories": ["malware"], "feeds": ["demo"], "max_confidence": 80,
          "snapshot": "demo", "checked": fmt(now)[:19]}])
 
-    dns, flows, uid = [], [], 0
+    dns, flows, zeek, uid = [], [], {"ssl": [], "ssh": [], "x509": []}, 0
+
+    def tls(a, dev, sip, sport, sname, version, cipher, curve, cert):
+        mac, ip = DEVICES[dev]
+        zeek["ssl"].append({"ts": a, "uid": f"CT{len(zeek['ssl']):08d}", "id.orig_h": ip, "id.orig_p": rng.randrange(49152, 65535),
+                            "id.resp_h": sip, "id.resp_p": sport, "version": version, "cipher": cipher, "curve": curve,
+                            "server_name": sname, "resumed": False, "established": True, "ssl_history": "CsiI",
+                            "cert_chain_fps": [cert_fp(cert)] if cert else [],
+                            "id.orig_h_mac": mac, "id.orig_h_host": dev})
     for t in range(start, now, STEP):
         hour = time.gmtime(t + tz).tm_hour
         day2 = t > now - 24 * 3600
@@ -186,6 +234,9 @@ def main():
                                   "bytes": u, "packets": u // 900 + 1})
                     flows.append({**base, "src_ip": v6(rip), "dst_ip": v6(ip), "src_port": port, "dst_port": lport,
                                   "bytes": d, "packets": d // 1300 + 1, "in_if": 1, "out_if": 2})
+                    if proto == "tcp" and port in (443, 8883):
+                        v, c, k, cert = TLS.get(key) or (*TLS13, "X25519MLKEM768" if dev in PQ_CLIENTS else "x25519", "")
+                        tls(a, dev, rip, port, name, v, c, k, cert)
         for src, dst, port, mean, hours in INTERNAL:
             if hour in hours:
                 a = t + rng.randrange(STEP - 60)
@@ -194,6 +245,18 @@ def main():
                               "dst_ip": v6(DEVICES[dst][1]), "src_port": rng.randrange(49152, 65535), "dst_port": port,
                               "proto": "tcp", "bytes": b, "packets": b // 1400 + 1, "in_if": 3, "out_if": 2,
                               "sampler": "::"})
+        for client, server, v, c, k, cert, hours in LOCAL_TLS:
+            if hour in hours:
+                tls(t + rng.randrange(STEP), client, DEVICES[server][1], 443, "", v, c, k, cert)
+        for client, server, csw, ssw, kex, cipher, mac_alg, hostkey in SSH:
+            if rng.random() < 0.04:
+                mac, ip = DEVICES[client]
+                sip = DEVICES[server][1] if server in DEVICES else REMOTES[server][1]
+                zeek["ssh"].append({"ts": t + rng.randrange(STEP), "uid": f"CS{len(zeek['ssh']):08d}", "id.orig_h": ip,
+                                    "id.orig_p": rng.randrange(49152, 65535), "id.resp_h": sip, "id.resp_p": 22,
+                                    "version": 2, "client": csw, "server": ssw, "kex_alg": kex, "cipher_alg": cipher,
+                                    "mac_alg": mac_alg, "host_key_alg": hostkey, "compression_alg": "none",
+                                    "auth_success": True, "id.orig_h_mac": mac, "id.orig_h_host": client})
         for dev, name in BLOCKED:
             if rng.random() < 0.3:
                 mac, ip = DEVICES[dev]
@@ -225,11 +288,23 @@ def main():
     post("SYSTEM RELOAD DICTIONARIES")
     for i in range(0, len(flows), 20000):
         post("INSERT INTO netsight.flows_in FORMAT JSONEachRow", flows[i:i + 20000])
+    for cert, (cn, ktype, bits, sig, days) in CERTS.items():
+        zeek["x509"].append({"ts": now - 3600, "fingerprint": cert_fp(cert),
+                              "certificate.subject": f"CN={cn}", "certificate.issuer": f"CN={cn}" if cn in DEVICES
+                              else "CN=Demo CA,O=Example", "certificate.key_alg": f"{ktype}Encryption",
+                              "certificate.key_type": ktype, "certificate.key_length": bits, "certificate.sig_alg": sig,
+                              "certificate.not_valid_before": now - 400 * 86400, "certificate.not_valid_after": now + days * 86400,
+                              "basic_constraints.ca": False, "host_cert": True, "san.dns": [cn]})
+    for kind, table, parser in (("ssl", "tls_raw", dns_parsers.ZeekSSL), ("ssh", "ssh_raw", dns_parsers.ZeekSSH),
+                                ("x509", "x509_raw", dns_parsers.ZeekX509)):
+        p = parser("demo")
+        post(f"INSERT INTO netsight.{table} FORMAT JSONEachRow", [r for z in zeek[kind] for r in p.feed(json.dumps(z))])
     labels = os.environ.get("LABELS_FILE")
     if labels and not os.path.exists(labels):
         with open(labels, "w") as fh:
             json.dump({"rules": LABELS}, fh, indent=1)
-    print(f"{len(dns)} DNS lookups, {len(flows)} flow records over {HOURS} h")
+    print(f"{len(dns)} DNS lookups, {len(flows)} flow records, {len(zeek['ssl'])} TLS and {len(zeek['ssh'])} SSH "
+          f"handshakes over {HOURS} h")
 
 
 if __name__ == "__main__":
