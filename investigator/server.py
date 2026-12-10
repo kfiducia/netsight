@@ -697,7 +697,7 @@ SSH_CHECKS = [
     ("SSH", "Classical key exchange: quantum-vulnerable, NIST disallows after 2035",
      "kex_alg != '' AND NOT netsight_ssh_failed(kex_alg, host_key_alg) AND NOT netsight_ssh_pq(kex_alg)", "quantum"),
     ("SSH", "Classical host key (Ed25519, ECDSA, RSA): quantum-vulnerable, NIST disallows after 2035",
-     "host_key_alg != '' AND NOT netsight_ssh_failed(kex_alg, host_key_alg)", "quantum"),
+     "match(host_key_alg, '^(ssh-ed25519|ssh-ed448|ecdsa-|rsa-sha2|ssh-rsa|ssh-dss)')", "quantum"),
 ]
 
 

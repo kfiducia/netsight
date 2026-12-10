@@ -272,7 +272,8 @@ ciphers. Certificates are flagged for MD5/SHA-1 signatures (not on CAs), RSA und
 256 bits, or being expired when used.
 
 The scorecard adds a separate **quantum-vulnerable** status for what is safe today but scheduled for retirement
-because a quantum computer would break it (NIST IR 8547's transition plan: 112-bit security such as RSA-2048
+because a quantum computer would break it (NIST IR 8547's transition plan, a draft when this was written and
+guidance for US federal systems: 112-bit security such as RSA-2048
 deprecated after 2030, and all classical RSA, ECDSA/EdDSA and ECDH/x25519 disallowed after 2035): classical-only
 TLS key exchange, RSA/ECDSA/EdDSA certificates, and SSH's classical key exchange and host keys. Key exchange
 matters first, since recorded traffic can be decrypted later; a signature only has to be replaced before such a
