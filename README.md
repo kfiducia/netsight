@@ -329,12 +329,16 @@ dashboard lists what one device negotiated. Things to know when reading it:
 - Switching a provider off keeps already-flagged badges until their rows expire (30 days); run
   `TRUNCATE TABLE netsight.intel` to clear them sooner.
 
-**Ask** (the Investigator's Ask tab, `POST /api/ask`) answers a question in plain English ("which device
-uploaded the most last night, and to where?") with the LLM from **AI settings**, which must support
+**Ask** (the question bar at the bottom of every Investigator tab, `POST /api/ask`) answers a question in
+plain English ("which device uploaded the most last night, and to where?") with the LLM from **AI settings**, which must support
 OpenAI-style tool calling (Ollama, llama.cpp with `--jinja`, vLLM, oMLX, OpenRouter and most cloud APIs
 do). The model calls read-only tools, namely the queries behind the tabs and hunts, the "What is it?" fact
 sheet, and one `SELECT` over the netsight database, then answers from what came back. Under each answer
 the page shows every step: the tool, its arguments, any SQL, and the rows the model saw.
+- **Asking about what's on screen:** with "About this view" ticked (the default), a question also
+  carries the tab you're on, its time range, scope and filters, and the item open in the details panel,
+  so "why is this uploading so much?" means the device you're looking at. Answers open in a panel above
+  the bar; the Ask tab shows the same conversation full-page.
 - **What leaves the network:** with a cloud LLM, your question and the results of every query the model
   runs (device names, hostnames, DNS lookups, addresses, traffic volumes). With a model on your own network,
   nothing. A deployment-wide default LLM (`LLM_URL`/`LLM_MODEL` on the Investigator) is used by Ask too,

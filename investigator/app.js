@@ -784,11 +784,14 @@ async function cytrPanel(kind, v) {
 }
 async function openEntity(t, v) {
   const dr = document.getElementById("drawer"), body = document.getElementById("drawer-body");
+  drawerEntity = { type: t, value: v };
   dr.hidden = false;
+  askCtxDraw();
   body.innerHTML = `<div class="kind">${esc(t)}</div><h2>${esc(v)}</h2><div class="loading">Loading 45 days of history…</div>`;
   try {
     const r = await fetch("api/entity?" + new URLSearchParams({ type: t, v })).then((x) => x.json());
     if (r.error) throw new Error(r.error);
+    setTimeout(askCtxDraw);   // once the drawer shows the item's name
     const s = r.summary;
     const key = { ip: "ip", domain: "domain", host: "host", asn: "asn", device: "device" }[t];
     body.innerHTML = `<div class="kind">${esc(t)}</div><h2>${esc(t === "device" ? s.device_names?.[0] || v : t === "asn" ? `AS${v} ${s.org || ""}` : t === "domain" ? homeName(v) : v)}</h2>
@@ -883,6 +886,7 @@ function labelForm(el, rule, done, ports = []) {
 }
 async function openLabels() {
   const dr = document.getElementById("drawer"), body = document.getElementById("drawer-body");
+  drawerEntity = null;
   dr.hidden = false;
   body.innerHTML = `<div class="kind">settings</div><h2>Traffic labels</h2><div class="loading">Loading…</div>`;
   let rules;
@@ -905,6 +909,7 @@ async function openLabels() {
 // ── network names ──────────────────────────────────────────────────────────────────────────
 async function openVlans() {
   const dr = document.getElementById("drawer"), body = document.getElementById("drawer-body");
+  drawerEntity = null;
   dr.hidden = false;
   body.innerHTML = `<div class="kind">settings</div><h2>Network names</h2><div class="loading">Loading…</div>`;
   let d;
@@ -982,6 +987,7 @@ const BUILTIN_PRESETS = {
 const presets = () => Object.assign(Object.fromEntries((SITE.llm_presets || []).map((p, i) => [`site${i}`, [p.label, p.url, p.model]])), BUILTIN_PRESETS);
 async function openSettings() {
   const dr = document.getElementById("drawer"), body = document.getElementById("drawer-body");
+  drawerEntity = null;
   dr.hidden = false;
   body.innerHTML = `<div class="kind">settings</div><h2>AI settings</h2><div class="loading">Loading…</div>`;
   let s;
@@ -1048,40 +1054,83 @@ function askSave() {
     : { ...t, steps: t.steps.map(({ rows, plain_dns, dns_over_tls, facts, ...s }) => s) }));
   try { sessionStorage.setItem(ASK_KEY, JSON.stringify(keep)); } catch (_) { /* full or blocked: the thread just won't survive a reload */ }
 }
-// Draw the thread into the Ask view on screen, if there is one.
-function askDraw(scroll = false) {
-  const thread = document.getElementById("ask-thread");
-  if (!thread) return;
-  thread.innerHTML = askThread.map((t) => `<div class="turn">${askTurn(t)}</div>`).join("") + (askPending
-    ? `<div class="turn pending"><div class="q">${esc(askPending.q)}</div><div class="loading">Working on it… <span class="elapsed">${Math.round((Date.now() - askPending.started) / 1000)}s</span><div class="dim small">The model plans, runs queries, then answers: usually 20 s to 2 min.</div></div></div>` : "");
-  thread.querySelectorAll(".ask-set").forEach((b) => (b.onclick = openSettings));
-  if (askThread.length || askPending) document.querySelector(".ask-examples")?.remove();
-  const go = document.getElementById("ask-go");
-  if (go) go.disabled = !!askPending;
-  if (scroll) thread.lastElementChild?.scrollIntoView({ block: "start", behavior: "smooth" });
+// The question bar is docked at the bottom of every tab, so a question can be about what's on screen. With
+// "About this view" ticked, the question carries the page's state: tab, time range, scope, filters, hunt,
+// and the item open in the details drawer (server: ask_view). Answers show in a panel above the bar; the
+// Ask tab shows the same thread full-page.
+let drawerEntity = null;   // {type, value} of the item the details drawer shows, null for a settings page
+const drawerOpen = () => !document.getElementById("drawer").hidden;
+const btnText = (sel) => document.querySelector(sel)?.textContent.trim();
+// The open item, with the name the drawer shows for it (a device's name rather than its MAC).
+function askEntity() {
+  if (!drawerOpen() || !drawerEntity) return null;
+  const name = document.querySelector("#drawer-body h2")?.textContent.trim();
+  return name && name !== drawerEntity.value ? { ...drawerEntity, name } : drawerEntity;
 }
+function askView() {
+  const [from, to] = timeRange();
+  return { tab: S.tab, from: Math.floor(from), to: Math.floor(to), scope: S.scope, filters: S.f, hunt: S.hunt, entity: askEntity() };
+}
+// The view in words, as shown beside the checkbox and under each question asked about it.
+function askViewText() {
+  const parts = [btnText(`#tabs button[data-t="${S.tab}"]`) || S.tab, S.r ? "last " + S.r : "custom range",
+    btnText(`#scope button[data-s="${S.scope}"]`) || S.scope];
+  // A couple of filters by name; more as a count (the chips above list them).
+  if (S.f.length > 2) parts.push(`${S.f.length} filters`);
+  else S.f.forEach((f) => { const [k, op, ...v] = f.split(":"); parts.push(`${k} ${op === "=" ? "=" : "≠"} ${k === "vlan" ? vlanName(v.join(":")) : v.join(":")}`); });
+  if (S.tab === "hunt" && S.hunt) parts.push("hunt " + S.hunt);
+  const ent = askEntity();
+  if (ent) parts.push(`${ent.type} ${ent.name || ent.value}`);
+  return parts.join(" · ");
+}
+function askCtxDraw() { document.getElementById("ask-ctx-text").textContent = askViewText(); }
+new MutationObserver(askCtxDraw).observe(document.getElementById("drawer"), { attributes: true, attributeFilter: ["hidden"] });
+
+// Draw the thread where it shows: the Ask tab's page, else the panel above the bar.
+function askDraw(scroll = false) {
+  const thread = document.getElementById(S.tab === "ask" ? "ask-page-thread" : "ask-thread");
+  if (thread) {
+    thread.innerHTML = askThread.map((t) => `<div class="turn">${askTurn(t)}</div>`).join("") + (askPending
+      ? `<div class="turn pending">${askQ(askPending)}<div class="loading">Working on it… <span class="elapsed">${Math.round((Date.now() - askPending.started) / 1000)}s</span><div class="dim small">The model plans, runs queries, then answers: usually 20 s to 2 min.</div></div></div>` : "");
+    thread.querySelectorAll(".ask-set").forEach((b) => (b.onclick = openSettings));
+    if (scroll) thread.lastElementChild?.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+  if (askThread.length || askPending) document.querySelector(".ask-examples")?.remove();
+  document.getElementById("ask-go").disabled = !!askPending;
+  document.getElementById("ask-new").hidden = !askThread.length || !!askPending;
+  const panel = document.getElementById("askpanel"), show = document.getElementById("ask-show");
+  show.hidden = S.tab === "ask" || !panel.hidden || !(askThread.length || askPending);
+  show.textContent = askPending ? "Working on it… show" : `Show answers (${askThread.length})`;
+}
+function askPanel(open) { document.getElementById("askpanel").hidden = !open; askDraw(open); }
 async function askSubmit(text) {
   if (!text || askPending) return;
-  askPending = { q: text, started: Date.now() };
+  const withView = S.tab !== "ask" && document.getElementById("ask-ctx").checked;
+  askPending = { q: text, started: Date.now(), about: withView ? askViewText() : "" };
+  const view = withView ? askView() : null;
   document.querySelector(".ask-examples")?.remove();
+  if (S.tab !== "ask") document.getElementById("askpanel").hidden = false;
   askDraw(true);
   const tick = setInterval(() => {
-    const s = document.querySelector("#ask-thread .pending .elapsed");
+    const s = document.querySelector(".pending .elapsed");
     if (s && askPending) s.textContent = Math.round((Date.now() - askPending.started) / 1000) + "s";
   }, 1000);
   const history = askThread.filter((t) => !t.error).slice(-4).map((t) => ({ q: t.q, a: t.a.slice(0, 2000) }));
   let turn;
   try {
-    const d = await apiPost("ask", { question: text, history, tz_offset: -new Date().getTimezoneOffset() });
-    turn = { q: text, a: d.answer, steps: d.steps || [], model: d.model, remote: d.remote, ms: d.ms };
-  } catch (x) { turn = { q: text, error: x.message || String(x) }; }
+    const d = await apiPost("ask", { question: text, history, view, tz_offset: -new Date().getTimezoneOffset() });
+    turn = { q: text, about: askPending.about, a: d.answer, steps: d.steps || [], model: d.model, remote: d.remote, ms: d.ms };
+  } catch (x) { turn = { q: text, about: askPending.about, error: x.message || String(x) }; }
   clearInterval(tick);
   askPending = null;
   askThread.push(turn); askSave();
   const q = document.getElementById("ask-q");
-  if (q && q.value.trim() === text) q.value = "";
+  if (q.value.trim() === text) { q.value = ""; askGrow(); }
+  if (S.tab !== "ask") document.getElementById("askpanel").hidden = false;   // show the answer, even if hidden meanwhile
   askDraw(true);
 }
+const askQ = (t) => `<div class="q">${esc(t.q)}</div>${t.about ? `<div class="about dim small">about ${esc(t.about)}</div>` : ""}`;
+function askGrow() { const q = document.getElementById("ask-q"); q.style.height = "auto"; q.style.height = Math.min(q.scrollHeight + 2, 160) + "px"; }
 const askCell = (v) => (v == null ? "" : Array.isArray(v) ? esc(v.join(", ")) : typeof v === "object" ? esc(JSON.stringify(v)) : esc(v));
 function askRows(rows) {
   if (!rows || !rows.length) return '<div class="dim small">No rows</div>';
@@ -1104,7 +1153,7 @@ function askStep(s) {
   return `<details class="step"><summary><b>${esc(s.tool)}</b> <span class="dim">${s.tool === "sql" ? "" : askArgs(s.args)} · ${status} · ${((s.ms || 0) / 1000).toFixed(1)}s</span></summary>${body}</details>`;
 }
 function askTurn(t) {
-  const q = `<div class="q">${esc(t.q)}</div>`;
+  const q = askQ(t);
   if (t.error) return q + err(t.error) + (/AI settings/.test(t.error) ? '<button class="ghost ask-set">AI settings</button>' : "");
   const n = t.steps.length;
   const meta = `${esc(t.model)}${t.remote ? ' · <span class="badge new" title="A cloud API answered: your question and every query result below left your network">CLOUD</span>' : ""} · ${(t.ms / 1000).toFixed(1)}s · ${n} quer${n === 1 ? "y" : "ies"}`;
@@ -1112,34 +1161,43 @@ function askTurn(t) {
     ${n ? `<details class="steps"><summary>How this was worked out (${n} step${n === 1 ? "" : "s"})</summary>${t.steps.map(askStep).join("")}</details>` : ""}</div>`;
 }
 async function viewAsk(m) {
-  m.innerHTML = `<div class="ask"><div id="ask-thread"></div>
-    <form id="ask-form" class="ask-form" autocomplete="off">
-      <textarea id="ask-q" rows="2" maxlength="1000" aria-label="Your question" placeholder="Ask about your network’s traffic, e.g. “What did the smart plugs talk to yesterday?”"></textarea>
-      <div class="actions"><button type="submit" id="ask-go">Ask</button>${askThread.length ? '<button type="button" class="ghost" id="ask-new">New conversation</button>' : ""}
-        <span class="dim small">Your LLM (AI settings) runs read-only queries over all of Netsight's data, not just the filters above, and shows its work.</span></div>
-    </form>
-    ${askThread.length ? "" : `<div class="ask-examples">${ASK_EXAMPLES.map((e) => `<button type="button" class="ghost">${esc(e)}</button>`).join("")}</div>`}</div>`;
-  const f = m.querySelector("#ask-form"), q = m.querySelector("#ask-q");
+  m.innerHTML = `<div class="ask"><p class="dim small">Ask from the bar at the bottom, on any tab. Your LLM (AI settings) runs read-only queries over all of Netsight's data and shows its work. Asked from another tab with “About this view” ticked, a question also carries that tab's time range, filters and open details, so “this” and “these” mean what you were looking at.${askThread.length ? ' <button type="button" class="ghost" id="ask-page-new">New conversation</button>' : ""}</p>
+    <div id="ask-page-thread"></div>
+    ${askThread.length || askPending ? "" : `<div class="ask-examples">${ASK_EXAMPLES.map((e) => `<button type="button" class="ghost">${esc(e)}</button>`).join("")}</div>`}</div>`;
   askDraw();
+  const f = document.getElementById("ask-form"), q = document.getElementById("ask-q");
   m.querySelectorAll(".ask-examples button").forEach((b) => (b.onclick = () => { q.value = b.textContent; f.requestSubmit(); }));
-  const nb = m.querySelector("#ask-new");
-  if (nb) nb.onclick = () => { if (!askPending) { askThread = []; askSave(); render(); } };
-  // Enter sends, Shift-Enter is a new line; not while an input method is composing (Enter picks a candidate).
-  q.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); f.requestSubmit(); } });
-  f.onsubmit = (e) => { e.preventDefault(); askSubmit(q.value.trim()); };
+  const nb = m.querySelector("#ask-page-new");
+  if (nb) nb.onclick = () => document.getElementById("ask-new").click();
   q.focus();
 }
+(() => {
+  const f = document.getElementById("ask-form"), q = document.getElementById("ask-q");
+  // Enter sends, Shift-Enter is a new line; not while an input method is composing (Enter picks a candidate).
+  q.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); f.requestSubmit(); } });
+  q.addEventListener("input", askGrow);
+  f.onsubmit = (e) => { e.preventDefault(); askSubmit(q.value.trim()); };
+  document.getElementById("ask-new").onclick = () => { if (!askPending) { askThread = []; askSave(); askDraw(); if (S.tab === "ask") render(); } };
+  document.getElementById("ask-hide").onclick = () => askPanel(false);
+  document.getElementById("ask-show").onclick = () => askPanel(true);
+  document.getElementById("ask-full").onclick = () => { document.getElementById("askpanel").hidden = true; S.tab = "ask"; writeState(); render(); };
+})();
 
 // ── shell ──────────────────────────────────────────────────────────────────────────────────
 function toast(msg, ms = 3500) { const t = document.getElementById("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), ms); }
 const VIEWS = { overview: viewOverview, connections: viewConnections, remotes: (m) => viewRemotes(m), devices: (m) => viewRemotes(m, "device"), dns: viewDNS, crypto: viewCrypto, alerts: viewAlerts, hunt: viewHunt, ask: viewAsk };
-let renderSeq = 0;
+let renderSeq = 0, askDrawnTab = null;
 async function render() {
   const seq = ++renderSeq;
   renderChips();
   document.querySelectorAll("#range button").forEach((b) => b.classList.toggle("on", b.dataset.r === S.r));
   document.querySelectorAll("#scope button").forEach((b) => b.classList.toggle("on", b.dataset.s === S.scope));
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.t === S.tab));
+  document.body.dataset.tab = S.tab;
+  askCtxDraw();
+  // Redraw the thread only when it moves (to or from the Ask tab), so a filter click doesn't collapse the
+  // steps someone has open in the panel.
+  if (askDrawnTab !== S.tab) { askDrawnTab = S.tab; askDraw(); }
   const [from, to] = timeRange();
   const local = (s) => { const d = new Date(s * 1000); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
   document.getElementById("from").value = local(from); document.getElementById("to").value = local(Math.min(to, Date.now() / 1000));

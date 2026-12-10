@@ -62,6 +62,20 @@
 
 <main id="main"><div class="loading">Loading…</div></main>
 
+<section class="askdock" id="askdock" aria-label="Ask">
+  <div class="askpanel ask" id="askpanel" hidden>
+    <div class="askpanel-head"><b>Ask</b><span class="dim small">AI-written from read-only queries; it can be wrong.</span>
+      <button type="button" class="ghost" id="ask-new">New conversation</button><button type="button" class="ghost" id="ask-full">Full page</button><button type="button" class="ghost" id="ask-hide">Hide</button></div>
+    <div id="ask-thread"></div>
+  </div>
+  <form id="ask-form" class="ask-form" autocomplete="off">
+    <textarea id="ask-q" rows="1" maxlength="1000" aria-label="Your question" placeholder="Ask about this view, or anything…"></textarea>
+    <button type="submit" id="ask-go">Ask</button>
+    <div class="ask-meta"><label class="small" title="Send the tab, time range, scope, filters and the open details panel with your question, so “this” and “these” mean what you're looking at"><input type="checkbox" id="ask-ctx" checked> About this view: <span id="ask-ctx-text" class="dim"></span></label>
+      <button type="button" class="ghost small" id="ask-show" hidden></button></div>
+  </form>
+</section>
+
 <aside class="drawer" id="drawer" hidden>
   <button class="close" id="drawer-close" aria-label="Close details">×</button>
   <div id="drawer-body"></div>
