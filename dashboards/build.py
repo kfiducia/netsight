@@ -616,11 +616,14 @@ crypto_panels = [
         WHERE {TLS_V} AND $__timeFilter(ts) GROUP BY time, v ORDER BY time""", grid(0, 7, 12, 8), unit="short", stack=True),
     series("Key exchange", f"""
         SELECT $__timeInterval(ts) AS time,
-               multiIf(netsight_tls_pq(curve), 'post-quantum hybrid', curve = '', 'unknown', curve) AS kx, count() AS conns
+               multiIf(netsight_tls_pq(curve), 'post-quantum hybrid', cipher = '', 'no server reply',
+                       netsight_tls_kx(cipher, curve, resumed)) AS kx, count() AS conns
         FROM netsight.tls_raw WHERE {TLS_V} AND $__timeFilter(ts) GROUP BY time, kx ORDER BY time""",
            grid(12, 7, 12, 8), unit="short", stack=True,
-           desc="The key-exchange group (curve) each TLS handshake used. Classic x25519/secp256r1 are fine today; "
-                "post-quantum hybrids also protect against future quantum decryption of recorded traffic."),
+           desc="The key exchange each TLS handshake used: the group (curve) when one was negotiated, else what the "
+                "suite says (RSA key transport = no forward secrecy, finite-field DHE, a resumed session). Classic "
+                "x25519/secp256r1 are fine today; post-quantum hybrids also protect against future quantum decryption "
+                "of recorded traffic."),
     table("Devices using old crypto (TLS)", f"""
         SELECT client_mac AS mac, any({DEVICE_NAME.format(m='client_mac', h='client_host')}) AS name, any(vlan) AS vlan_name,
                {TLS_RISK} AS risk, {TLS_ISSUE} AS issue,
@@ -666,11 +669,18 @@ crypto_panels = [
                count() AS conns, uniqExact(client_mac) AS devices
         FROM netsight.tls_raw WHERE {TLS_V} AND $__timeFilter(ts)
         GROUP BY v, suite, risk, issue ORDER BY {RISK_RANK.format('risk')}, conns DESC LIMIT 200""", grid(0, 34, 14, 9)),
-    table("Key-exchange groups", f"""
-        SELECT if(curve = '', '(none)', curve) AS kx_group, netsight_tls_pq(curve) AS post_quantum,
-               count() AS conns, uniqExact(client_mac) AS devices
-        FROM netsight.tls_raw WHERE {TLS_V} AND $__timeFilter(ts)
-        GROUP BY kx_group, post_quantum ORDER BY conns DESC LIMIT 100""", grid(14, 34, 10, 9)),
+    table("Key exchange: who uses what", f"""
+        SELECT netsight_tls_kx(cipher, curve, resumed) AS key_exchange, netsight_tls_pq(curve) AS post_quantum,
+               netsight_tls_kx_risk(cipher, curve, resumed) AS risk, netsight_tls_kx_issue(cipher, curve, resumed) AS issue,
+               count() AS conns, uniqExact(client_mac) AS devices,
+               arrayStringConcat(groupUniqArrayIf(4)({DEVICE_NAME.format(m='client_mac', h='client_host')},
+                   risk != 'ok' AND client_mac != ''), ', ') AS who
+        FROM netsight.tls_raw WHERE {TLS_V} AND $__timeFilter(ts) AND cipher != ''
+        GROUP BY key_exchange, post_quantum, risk, issue ORDER BY {RISK_RANK.format('risk')}, conns DESC LIMIT 100""",
+          grid(14, 34, 10, 9),
+          desc="The group (curve) when one was negotiated, else what the suite says: RSA key transport (no forward "
+               "secrecy: the secret is encrypted to the certificate's key), finite-field DHE (its size isn't logged), "
+               "a resumed session (keys from an earlier handshake). who = devices, for anything not ok."),
     series("Weak and broken TLS per day (13 months)", f"""
         SELECT toDateTime(day) AS time, netsight_tls_issue(version, cipher, curve) AS issue, sum(conns) AS conns
         FROM netsight.tls_1d
@@ -730,7 +740,7 @@ TLS_CHECKS = [
     ("TLS version", "No server reply (nothing negotiated)", "cipher = ''", "info"),
     ("TLS version", "Over UDP: QUIC / DTLS (always TLS 1.3 for QUIC)", "transport = 'udp'", "info"),
     ("Cipher suite", "Broken: NULL, export, anonymous, RC4, DES/3DES, MD5", "netsight_tls_broken_cipher(cipher)", "bad"),
-    ("Cipher suite", "No forward secrecy (RSA key exchange)", "netsight_tls_no_fs(cipher)", "bad"),
+    ("Cipher suite", "No forward secrecy (RSA or static DH key exchange)", "netsight_tls_no_fs(cipher)", "bad"),
     ("Cipher suite", "CBC mode", "netsight_tls_cbc(cipher)", "legacy"),
     ("Cipher suite", "AEAD (GCM, ChaCha20-Poly1305, CCM)", "match(cipher, 'GCM|CHACHA20|CCM')", "good"),
     ("Key exchange", "Post-quantum hybrid (ML-KEM)", "netsight_tls_pq(curve)", "good"),

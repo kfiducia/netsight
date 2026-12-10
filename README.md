@@ -266,10 +266,16 @@ read them (`example/site.toml`):
 Rows get the client's MAC from the line (`id.orig_h_mac` or `orig_l2_addr`, as for Zeek DNS) or, when it
 has none, from the DHCP/hostmap data. Grading is in `schema.sql` and follows the standards, not any one
 network: **broken** = SSL 2/3, NULL/export/anonymous/RC4/DES/3DES/MD5 suites, SSH-1 and arcfour/DES/blowfish
-ciphers; **weak** = TLS 1.0/1.1, RSA key exchange (no forward secrecy), curves under 256 bits, SHA-1 SSH key
+ciphers; **weak** = TLS 1.0/1.1, RSA or static DH key exchange (no forward secrecy), curves under 256 bits, SHA-1 SSH key
 exchange or host-key signatures (`ssh-rsa`, `ssh-dss`) and MD5/SHA-1 SSH MACs; **legacy** = CBC suites and
 ciphers. Certificates are flagged for MD5/SHA-1 signatures (not on CAs), RSA under 2048 bits, DSA, EC under
 256 bits, or being expired when used.
+
+Zeek logs a key-exchange group (`curve`) only when one was negotiated, so `netsight_tls_kx(cipher, curve,
+resumed)` names the key exchange either way: the group, else what the suite says (`RSA key transport` for
+`TLS_RSA_*`, whose secret is only as strong as the certificate's key, `DHE (finite field)`, whose size Zeek doesn't
+log, `static DH`, or `resumed session`). The key-exchange tables use it, with the certificate keys RSA key
+transport relied on and the devices behind anything not ok.
 
 **Other protocols** (optional; parsers `zeek_smb`, `zeek_kerberos`, `zeek_ntlm`, `zeek_rdp`, `zeek_snmp` →
 `netsight.proto_crypto_raw`) add scorecard rows and a table for SMB (SMB1; 2.0/2.1 without encryption support;

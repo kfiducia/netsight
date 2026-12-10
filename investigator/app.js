@@ -502,9 +502,9 @@ const TLS_V = { TLSv13: "TLS 1.3", TLSv12: "TLS 1.2", TLSv11: "TLS 1.1", TLSv10:
 const tlsV = (v) => TLS_V[v] || v || "—";
 const RISK = { broken: ["bad", "Broken: trivially attackable (SSL, RC4, DES/3DES, NULL/export suites, SSH-1)"],
   failed: ["bad", "The two sides couldn't agree on algorithms: often one of them is too old for the other"],
-  weak: ["bad", "Weak: deprecated (TLS 1.0/1.1), no forward secrecy (RSA key exchange), or SHA-1 in SSH/certificates"],
+  weak: ["bad", "Weak: deprecated (TLS 1.0/1.1), no forward secrecy (RSA or static DH key exchange), or SHA-1 in SSH/certificates"],
   legacy: ["new", "Legacy: CBC cipher suites. Still safe in practice, but not what a current stack picks"],
-  ok: ["mut", "Modern"], unknown: ["mut", "No server reply seen, so nothing was negotiated"] };
+  ok: ["mut", "Modern"], unknown: ["mut", "Not enough logged to grade: no server reply, or the key exchange's details weren't logged"] };
 const riskBadge = (r, issue) => `<span class="badge ${(RISK[r] || RISK.unknown)[0]}" title="${esc((RISK[r] || RISK.unknown)[1])}">${esc((r || "unknown").toUpperCase())}</span>${issue ? ` <span class="dim">${esc(issue)}</span>` : ""}`;
 const RISK_RANK = ["broken", "failed", "weak", "legacy", "ok", "unknown"];
 const rankOf = (r) => -RISK_RANK.indexOf(r.risk ?? r.worst);   // tables sort descending: worst first
@@ -639,12 +639,19 @@ async function viewCrypto(m) {
     { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
   ], "risk");
   const kxTotal = d.kx.reduce((a, r) => a + r.conns, 0);
+  // The group Zeek logged, else what the suite says (RSA key transport, DHE, a resumed session). RSA key
+  // transport encrypts the secret to the certificate's key, so that key is shown; the devices are listed for
+  // anything not ok (who to look at).
+  const noFs = (r) => r.issue === "no forward secrecy";
   table(kxB, d.kx, [
-    { h: "Group", k: "curve", f: (r) => (r.curve ? `<code>${esc(r.curve)}</code>` : '<span class="dim" title="TLS 1.2 RSA or finite-field DHE key exchange names no group">none named</span>') + pq(r.pq) },
+    { h: "Key exchange", k: "kx", f: (r) => `<code>${esc(r.kx)}</code>` + pq(r.pq) +
+        (noFs(r) && r.cert_keys.length ? ` <span class="dim" title="The session secret is encrypted to this certificate key">to ${esc(r.cert_keys.join(", "))}</span>` : "") },
+    { h: "Risk", k: "risk", v: rankOf, f: (r) => riskBadge(r.risk, r.issue) },
     { h: "Share", k: "conns", cls: "num", f: (r) => share(r.conns, kxTotal) },
     { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) },
-    { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
-  ], "conns");
+    { h: "Devices", k: "devices", cls: "num", f: (r) => (r.risk === "ok" ? num(r.devices)
+        : chips(r.macs.map((m, i) => [m, r.names[i]]), ([m, n]) => devEnt(m, n)) + (r.devices > r.macs.length ? `<span class="dim">+${num(r.devices - r.macs.length)}</span>` : "")) },
+  ], "risk");
   table(sshB, d.ssh, [
     C.dev,
     { h: "Server", k: "addr", f: (r) => (r.server_mac ? devEnt(r.server_mac, r.server_device) + " " : "") + ent("ip", r.addr) },
