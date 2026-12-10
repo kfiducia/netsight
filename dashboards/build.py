@@ -733,7 +733,8 @@ TLS_CHECKS = [
     ("Cipher suite", "CBC mode", "netsight_tls_cbc(cipher)", "legacy"),
     ("Cipher suite", "AEAD (GCM, ChaCha20-Poly1305, CCM)", "match(cipher, 'GCM|CHACHA20|CCM')", "good"),
     ("Key exchange", "Post-quantum hybrid (ML-KEM)", "netsight_tls_pq(curve)", "good"),
-    ("Key exchange", "Classical only: not post-quantum", "cipher != '' AND NOT netsight_tls_pq(curve)", "info"),
+    ("Key exchange", "Classical only (x25519, P-256, RSA, DHE): quantum-vulnerable, NIST disallows after 2035",
+     "cipher != '' AND NOT netsight_tls_pq(curve)", "quantum"),
     ("Key exchange", "Small curve (under 256 bits)", "netsight_tls_small_curve(curve)", "bad"),
 ]
 CERT_CHECKS = [
@@ -743,6 +744,11 @@ CERT_CHECKS = [
     ("Certificate", "MD5 / MD2 signature", "match(c.sig_alg, '(?i)md5|md2')", "bad"),
     ("Certificate", "SHA-1 signature (not on a CA)", "NOT c.is_ca AND match(c.sig_alg, '(?i)sha1')", "bad"),
     ("Certificate", "Expired when used", "c.not_after < toDateTime(t.ts)", "bad"),
+    ("Certificate", "RSA 2048-3071 bits (112-bit): NIST deprecates after 2030, disallows after 2035",
+     "c.key_type = 'rsa' AND c.key_length >= 2048 AND c.key_length < 3072", "quantum"),
+    ("Certificate", "RSA 3072+, ECDSA, EdDSA: quantum-vulnerable, NIST disallows after 2035",
+     "(c.key_type = 'rsa' AND c.key_length >= 3072) OR (c.key_type = 'ecdsa' AND c.key_length >= 256) "
+     "OR c.key_type IN ('ed25519', 'ed448')", "quantum"),
     ("Certificate", "Seen (TLS 1.2 and older)", "1", "info"),
 ]
 SSH_CHECKS = [
@@ -754,7 +760,10 @@ SSH_CHECKS = [
     ("SSH", "CBC cipher", "netsight_ssh_cbc(cipher_alg)", "legacy"),
     ("SSH", "Algorithm negotiation failed", "netsight_ssh_failed(kex_alg, host_key_alg)", "bad"),
     ("SSH", "Post-quantum key exchange", "netsight_ssh_pq(kex_alg)", "good"),
-    ("SSH", "Classical key exchange: not post-quantum", "kex_alg != '' AND NOT netsight_ssh_failed(kex_alg, host_key_alg) AND NOT netsight_ssh_pq(kex_alg)", "info"),
+    ("SSH", "Classical key exchange: quantum-vulnerable, NIST disallows after 2035",
+     "kex_alg != '' AND NOT netsight_ssh_failed(kex_alg, host_key_alg) AND NOT netsight_ssh_pq(kex_alg)", "quantum"),
+    ("SSH", "Classical host key (Ed25519, ECDSA, RSA): quantum-vulnerable, NIST disallows after 2035",
+     "host_key_alg != '' AND NOT netsight_ssh_failed(kex_alg, host_key_alg)", "quantum"),
 ]
 CERT_SRC = ("netsight.tls_raw AS t INNER JOIN (SELECT fingerprint, key_type, key_length, sig_alg, is_ca, not_after "
             "FROM netsight.x509_raw FINAL) AS c ON c.fingerprint = t.cert_fp")
@@ -764,7 +773,7 @@ def scorecard_sql(n, checks, source, where):
     tuples = ", ".join(f"('{a}', '{c}', '{lvl}', countIf({cond}), uniqExactIf(client_mac, client_mac != '' AND ({cond})))"
                        for a, c, cond, lvl in checks)
     return (f"SELECT {n} AS grp, i, x.1 AS area, x.2 AS check, "
-            f"multiIf(x.3 = 'bad', if(x.4 > 0, 'FOUND', 'none ✓'), x.3 = 'legacy', if(x.4 > 0, 'legacy', 'none ✓'), x.3) AS status, "
+            f"multiIf(x.3 = 'bad', if(x.4 > 0, 'FOUND', 'none ✓'), x.3 = 'legacy', if(x.4 > 0, 'legacy', 'none ✓'), x.3 = 'quantum', if(x.4 > 0, 'quantum-vulnerable', 'none ✓'), x.3) AS status, "
             f"x.4 AS connections, x.5 AS devices "
             f"FROM (SELECT [{tuples}] AS xs FROM {source} WHERE {where}) ARRAY JOIN xs AS x, arrayEnumerate(xs) AS i")
 
@@ -781,6 +790,7 @@ scorecard = {**table("Scorecard (every check, zeros included)", SCORE_SQL, grid(
                      {"id": "custom.cellOptions", "value": {"type": "color-text"}},
                      {"id": "mappings", "value": [{"type": "value", "options": {
                          "FOUND": {"color": "red", "index": 0}, "legacy": {"color": "yellow", "index": 1},
+                         "quantum-vulnerable": {"color": "orange", "index": 3},
                          "none ✓": {"color": "green", "index": 2}}}]}]}]}}
 NONPQ_DEV_SQL = f"""
     SELECT client_mac AS mac, any({DEVICE_NAME.format(m='client_mac', h='client_host')}) AS name, any(vlan) AS vlan_name,
