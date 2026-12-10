@@ -86,7 +86,8 @@ url = "https://urlhaus.abuse.ch/downloads/hostfile/"
 #            | adguard_api / pihole_api (poll the blocker's HTTP API: nothing to mount; see the end)
 #   parser:  zeek_dns, net_hostmap, adguard, pihole (= dnsmasq), dnsmasq_leases (API sources need none),
 #            snort_appid, snort_appstats (Snort OpenAppID, see the end),
-#            zeek_ssl, zeek_ssh, zeek_x509 (TLS/SSH handshakes for the Crypto dashboard, see the end)
+#            zeek_ssl, zeek_ssh, zeek_x509 (TLS/SSH handshakes for the Crypto dashboard, see the end),
+#            zeek_smb, zeek_kerberos, zeek_ntlm, zeek_rdp, zeek_snmp (other protocols' crypto, see the end)
 # Lookups from IP-only sources (AdGuard, Pi-hole) get their device's MAC from the DHCP leases below,
 # so add a leases snapshot if your blocker is also your DHCP server. Blocked lookups from AdGuard and
 # Pi-hole are recorded with the answer 0.0.0.0 (see dns.sinkhole_answers above).
@@ -157,3 +158,12 @@ interval = 300
 # name = "zeek_x509"
 # source = "loki"
 # parser = "zeek_x509"
+#
+# Other protocols graded on the Crypto tab (optional): SMB dialect/encryption, Kerberos ciphers, NTLM, RDP
+# security, SNMP version. zeek_smb reads netsight_smb.log from a Zeek script (README); the others read Zeek's
+# kerberos/ntlm/rdp/snmp logs, best as copies without user names and SNMP community strings (README).
+# [[ingest]]
+# name = "zeek_smb"
+# source = "loki"
+# parser = "zeek_smb"
+# (and the same for zeek_kerberos, zeek_ntlm, zeek_rdp, zeek_snmp)

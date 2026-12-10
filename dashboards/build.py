@@ -728,6 +728,7 @@ TLS_CHECKS = [
     ("TLS version", "TLS 1.0 / 1.1 (deprecated)", "version IN ('TLSv10', 'TLSv11', 'DTLSv10')", "bad"),
     ("TLS version", "SSL 2 / 3 (broken)", "version IN ('SSLv2', 'SSLv3')", "bad"),
     ("TLS version", "No server reply (nothing negotiated)", "cipher = ''", "info"),
+    ("TLS version", "Over UDP: QUIC / DTLS (always TLS 1.3 for QUIC)", "transport = 'udp'", "info"),
     ("Cipher suite", "Broken: NULL, export, anonymous, RC4, DES/3DES, MD5", "netsight_tls_broken_cipher(cipher)", "bad"),
     ("Cipher suite", "No forward secrecy (RSA key exchange)", "netsight_tls_no_fs(cipher)", "bad"),
     ("Cipher suite", "CBC mode", "netsight_tls_cbc(cipher)", "legacy"),
@@ -751,6 +752,21 @@ CERT_CHECKS = [
      "OR c.key_type IN ('ed25519', 'ed448')", "quantum"),
     ("Certificate", "Seen (TLS 1.2 and older)", "1", "info"),
 ]
+# Other protocols (netsight.proto_crypto_raw; needs the sensor's SMB/Kerberos/NTLM/RDP/SNMP logs).
+OTHER_CHECKS = [
+    ("SMB", "SMB1 (broken: no integrity, the WannaCry-era protocol)", "protocol = 'smb' AND version = 'SMB1'", "bad"),
+    ("SMB", "SMB 2.0 / 2.1 (no encryption support)", "protocol = 'smb' AND version IN ('2.0.2', '2.1', '2.x')", "legacy"),
+    ("SMB", "SMB 3 without encryption (file contents in the clear)", "protocol = 'smb' AND startsWith(version, '3') AND algo != 'encrypted'", "legacy"),
+    ("SMB", "SMB 3 encrypted", "protocol = 'smb' AND algo = 'encrypted'", "good"),
+    ("SMB", "Unsigned and unencrypted (no tamper protection)", "protocol = 'smb' AND detail = 'unsigned' AND algo != 'encrypted' AND version != 'SMB1'", "legacy"),
+    ("Windows auth", "Kerberos with RC4 or DES", "protocol = 'kerberos' AND match(algo, '(?i)rc4|des')", "bad"),
+    ("Windows auth", "Kerberos with AES", "protocol = 'kerberos' AND match(algo, '(?i)aes')", "good"),
+    ("Windows auth", "NTLM (relayable; Microsoft is retiring it)", "protocol = 'ntlm'", "legacy"),
+    ("RDP", "Standard RDP security (no TLS)", "protocol = 'rdp' AND (upper(version) = 'RDP' OR (version = '' AND algo != ''))", "bad"),
+    ("RDP", "RDP over TLS / CredSSP", "protocol = 'rdp' AND version != '' AND upper(version) != 'RDP'", "good"),
+    ("SNMP", "SNMP v1 / v2c (community string in the clear)", "protocol = 'snmp' AND version IN ('1', '2c', '0', '2')", "bad"),
+    ("SNMP", "SNMP v3", "protocol = 'snmp' AND version = '3'", "good"),
+]
 SSH_CHECKS = [
     ("SSH", "SSH-1", "version = 1", "bad"),
     ("SSH", "Broken cipher (arcfour, DES/3DES, blowfish, CAST, none)", "netsight_ssh_broken_cipher(cipher_alg)", "bad"),
@@ -769,6 +785,16 @@ CERT_SRC = ("netsight.tls_raw AS t INNER JOIN (SELECT fingerprint, key_type, key
             "FROM netsight.x509_raw FINAL) AS c ON c.fingerprint = t.cert_fp")
 
 
+def proto_risk_sql(checks):
+    """(risk, issue) of a proto_crypto_raw row from OTHER_CHECKS, worst level first: bad -> 'weak',
+    legacy -> 'legacy', good -> 'ok'; 'unknown' when no check matches. Conditions are constants."""
+    order = {"bad": 0, "legacy": 1, "good": 2}
+    risk = {"bad": "weak", "legacy": "legacy", "good": "ok"}
+    arms = [f"{cond}, ('{risk[lvl]}', '{label}')" for _, label, cond, lvl in
+            sorted((c for c in checks if c[3] in order), key=lambda c: order[c[3]])]
+    return f"multiIf({', '.join(arms)}, ('unknown', ''))"
+
+
 def scorecard_sql(n, checks, source, where):
     tuples = ", ".join(f"('{a}', '{c}', '{lvl}', countIf({cond}), uniqExactIf(client_mac, client_mac != '' AND ({cond})))"
                        for a, c, cond, lvl in checks)
@@ -781,7 +807,9 @@ def scorecard_sql(n, checks, source, where):
 SCORE_SQL = ("SELECT area, check, status, connections, devices FROM ("
              + scorecard_sql(1, TLS_CHECKS, "netsight.tls_raw", f"{TLS_V} AND $__timeFilter(ts)") + " UNION ALL "
              + scorecard_sql(2, CERT_CHECKS, CERT_SRC, f"{TLS_V} AND cert_fp != '' AND $__timeFilter(ts)") + " UNION ALL "
-             + scorecard_sql(3, SSH_CHECKS, "netsight.ssh_raw", f"{TLS_V} AND $__timeFilter(ts)") + ") ORDER BY grp, i")
+             + scorecard_sql(3, SSH_CHECKS, "netsight.ssh_raw", f"{TLS_V} AND $__timeFilter(ts)") + " UNION ALL "
+             + scorecard_sql(4, OTHER_CHECKS, "netsight.proto_crypto_raw", f"{TLS_V} AND $__timeFilter(ts)")
+             + ") ORDER BY grp, i")
 scorecard = {**table("Scorecard (every check, zeros included)", SCORE_SQL, grid(0, 7, 24, 20),
                      desc="Every check, whether or not anything matched: 'none ✓' means none in range. Connections and "
                           "devices that matched each check. Certificates only from TLS 1.2 and older handshakes."),
@@ -825,6 +853,20 @@ crypto_panels.insert(1, scorecard)
 crypto_panels.append(table("Not post-quantum: devices (classical key exchange only)", NONPQ_DEV_SQL, grid(0, 63, 12, 10),
                            link_col="mac", desc="post_quantum = 0 means the device never used post-quantum key exchange "
                                                "in range: its TLS stack most likely lacks it."))
+OTHER_SQL = f"""
+    SELECT upper(protocol) AS proto_name, client_mac AS mac, any({DEVICE_NAME.format(m='client_mac', h='client_host')}) AS name,
+           {PLAIN_IP.format('server_ip')} AS server, server_port AS port,
+           {proto_risk_sql(OTHER_CHECKS)}.1 AS risk, {proto_risk_sql(OTHER_CHECKS)}.2 AS issue,
+           version, algo, detail, count() AS conns, countIf(ok = 0) AS failed, max(ts) AS last_seen
+    FROM netsight.proto_crypto_raw WHERE {TLS_V} AND $__timeFilter(ts)
+    GROUP BY proto_name, protocol, mac, server, port, version, algo, detail
+    ORDER BY indexOf(['weak', 'legacy', 'ok', 'unknown'], risk), conns DESC LIMIT 200"""
+for _p in crypto_panels:   # room for the Other protocols table above Unencrypted protocols
+    if _p["title"].startswith("Unencrypted protocols"):
+        _p["gridPos"]["y"] += 10
+crypto_panels.append(table("Other protocols (SMB, Kerberos, NTLM, RDP, SNMP)", OTHER_SQL, grid(0, 98, 24, 10), link_col="mac",
+                           desc="Needs the sensor's SMB/Kerberos/NTLM/RDP/SNMP logs. SMB between two devices on one VLAN never "
+                                "crosses the router, so it isn't seen."))
 crypto_panels.append(table("Not post-quantum: servers (never negotiated it with anyone)", NONPQ_SRV_SQL, grid(12, 63, 12, 10),
                            desc="No device got post-quantum key exchange from these servers in range, so they most "
                                 "likely don't offer it."))

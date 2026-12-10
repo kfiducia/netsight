@@ -561,6 +561,7 @@ CREATE TABLE IF NOT EXISTS netsight.tls_raw
     ja3           String CODEC(ZSTD(3)),
     ja4           String CODEC(ZSTD(3)),
     ja3s          String CODEC(ZSTD(3)),
+    transport     LowCardinality(String),
     sensor        LowCardinality(String)
 )
 ENGINE = ReplacingMergeTree
@@ -621,6 +622,42 @@ CREATE TABLE IF NOT EXISTS netsight.x509_raw
 )
 ENGINE = ReplacingMergeTree(ts)
 ORDER BY fingerprint
+TTL toDateTime(ts) + INTERVAL 400 DAY DELETE;
+
+-- 'tcp' for TLS, 'udp' for QUIC and DTLS ('' when the sensor doesn't log it; a small Zeek script adds it to
+-- ssl.log, README "Other protocols"). Added in place on existing installs.
+ALTER TABLE netsight.tls_raw ADD COLUMN IF NOT EXISTS transport LowCardinality(String) AFTER ja3s;
+
+-- Other protocols with crypto worth grading, one row per connection (parsers zeek_smb, zeek_kerberos,
+-- zeek_ntlm, zeek_rdp, zeek_snmp): protocol 'smb' | 'kerberos' | 'ntlm' | 'rdp' | 'snmp'.
+--   smb       version = dialect (SMB1, 2.0.2, 2.1, 3.0, 3.0.2, 3.1.1, '2+' = negotiation not seen),
+--             algo = 'encrypted' | 'plaintext', detail = 'signed' | 'unsigned'
+--   kerberos  version = request type (AS, TGS), algo = ticket cipher (aes256-cts-hmac-sha1-96, rc4-hmac, ...)
+--   ntlm      that NTLM was used (ok = succeeded)
+--   rdp       version = security protocol (RDP = no TLS; SSL, HYBRID = CredSSP), algo/detail = encryption
+--   snmp      version = '1' | '2c' | '3'
+-- No user names, host names, cookies or community strings are stored. Few rows: kept 13 months.
+CREATE TABLE IF NOT EXISTS netsight.proto_crypto_raw
+(
+    ts          DateTime64(3, 'UTC') CODEC(Delta, ZSTD(3)),
+    uid         String CODEC(ZSTD(3)),
+    client_ip   IPv6,
+    client_mac  LowCardinality(String),
+    client_host LowCardinality(String),
+    vlan        LowCardinality(String) DEFAULT netsight_vlan_of(client_ip),
+    server_ip   IPv6,
+    server_port UInt16,
+    server_vlan LowCardinality(String) DEFAULT netsight_vlan_of(server_ip),
+    protocol    LowCardinality(String),
+    version     LowCardinality(String),
+    algo        LowCardinality(String),
+    detail      LowCardinality(String),
+    ok          Int8,
+    sensor      LowCardinality(String)
+)
+ENGINE = ReplacingMergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (protocol, client_mac, ts, uid)
 TTL toDateTime(ts) + INTERVAL 400 DAY DELETE;
 
 -- Grading. Standards, not per-site tuning: SSL and NULL/EXPORT/anonymous/RC4/DES/3DES/MD5 suites are
