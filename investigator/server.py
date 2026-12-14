@@ -1081,6 +1081,9 @@ APPS_LOOKBACK_S = max(0, int(os.environ.get("APPS_LOOKBACK_S", "21600")))
 # 30-day view doesn't run into the query time limit (on the reference install 2 days took ~15 s, 7 days ~30 s).
 # Snort's own totals (appid_stats) are small and always cover the whole range.
 APPS_JOIN_MAX_S = max(3600, int(os.environ.get("APPS_JOIN_MAX_S", str(3 * 86400))))
+# Snort's record of a connection can be stamped a little after the flow record (its per-minute rollup), so the
+# lookup also runs this far past the range: a connection starting just before the end still gets its app.
+APPS_GRACE_S = 600
 APPS_CHART_TOP = 8        # apps drawn in the chart; the rest are summed as APPS_OTHER
 APPS_OTHER = "(other apps)"
 APPS_DEVICE_ROWS = 500
@@ -1112,7 +1115,7 @@ def api_apps(qs):
     if join_from > q.t_from:
         cw += f" AND ts >= toDateTime64({q.p(join_from, 'UInt32')}, 3)"
     raw_t = (f"ts >= toDateTime64({q.p(max(0, join_from - APPS_LOOKBACK_S), 'UInt32')}, 3) AND "
-             f"ts < toDateTime64({q.p(q.t_to, 'UInt32')}, 3)")
+             f"ts < toDateTime64({q.p(q.t_to + APPS_GRACE_S, 'UInt32')}, 3)")
     generic = q.p(GENERIC_APPS, "Array(String)")
     af = app_filter_sql(q, "a.app")
     # One row per device and app ('' = not identified). Same choice of name as schema.sql netsight.appid_conn:
@@ -1179,7 +1182,8 @@ def api_apps(qs):
     return {"summary": summary, "bucket": b, "trend": trend, "top": top + [APPS_OTHER],
             "apps": sorted(apps.values(), key=lambda a: -(a["snort"] or a["down"] + a["up"])),
             "devices": devices, "lookback": APPS_LOOKBACK_S, "join_from": join_from if join_from > q.t_from else None,
-            "stats_ignored": sorted({k for k, _, _ in q.filters if k != "app"})}
+            "stats_ignored": sorted({k for k, _, _ in q.filters if k != "app"}),
+            "scope": qs.get("scope", ["internet"])[0]}
 
 
 def api_alerts(qs):

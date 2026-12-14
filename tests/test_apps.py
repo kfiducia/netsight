@@ -68,6 +68,7 @@ class TestAppsTab(unittest.TestCase):
         self.assertIsNone(d["join_from"])
         params = self.calls[0][1]
         self.assertIn(1796600000 - s.APPS_LOOKBACK_S, params.values())
+        self.assertIn(1796621600 + s.APPS_GRACE_S, params.values())   # Snort's record may come a little later
         self.calls.clear()
         d = s.api_apps({"from": [str(1796621600 - 30 * 86400)], "to": ["1796621600"]})
         self.assertEqual(d["join_from"], 1796621600 - s.APPS_JOIN_MAX_S)
