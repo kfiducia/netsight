@@ -237,8 +237,8 @@ of a packet or two often can't be identified at all.
 **Snort on a VLAN trunk:** traffic the router routes between two VLANs on that trunk crosses it twice
 (once per VLAN), so Snort sees it twice. The app shown for each connection is unaffected (both copies
 name the same app), but its `events` can be up to doubled, which only nudges the order of the app
-filter's suggestions. `appid_stats` will count those apps' bytes twice; nothing in Netsight reads that
-table yet, so this matters only for your own queries. Traffic to and from the internet is seen once,
+filter's suggestions. `appid_stats` will count those apps' bytes twice, so the Apps tab's "Snort total"
+for them is up to doubled (its per-device bytes come from the flow records and aren't). Traffic to and from the internet is seen once,
 as long as Snort isn't also on the WAN side.
 
 The forwarder must stamp each line with the time it ships it,
@@ -251,6 +251,17 @@ collapse re-reads only when ClickHouse merges, so query them with `FINAL` before
 In the Investigator, each connection Snort identified in the last 2 days shows its app (the
 `netsight.appid_conn` dictionary on the `conn` view: the specific name, such as GitHub, over the protocol,
 such as HTTPS). You can group and filter by `app`, and pick the "VLAN → device → app" diagram.
+
+The **Apps** tab puts both tables in one place, over the page's whole time range rather than 2 days:
+Snort's per-app totals (`appid_stats`) as a chart and a list with each app's share, and next to them,
+from the flow records of the connections an AppID rule named (`appid_raw` joined on the connection), each
+app's devices, connections and bytes, and a device-by-app list. Clicking an app filters the tab to it.
+The totals are for the whole sensor, so only the time range and the `app` filter apply to them; the
+device lists take every filter. Tiles show how much of the traffic has an app at all. Two settings
+(Investigator env): `APPS_LOOKBACK_S` (default 21600) is how far before the range a connection's app is
+looked up, since Snort names a connection near its start; `APPS_JOIN_MAX_S` (default 259200, 3 days)
+limits the flow join to the end of a longer range, because it reads every flow record in it (the page
+says when it does); Snort's totals always cover the whole range.
 
 **TLS and SSH crypto** (optional) shows what each connection's handshake negotiated: TLS version, cipher
 suite and key-exchange group (including post-quantum hybrids such as `X25519MLKEM768`), the server's
