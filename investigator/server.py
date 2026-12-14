@@ -1064,6 +1064,128 @@ def api_quantum(qs):
             "connections": conns, "ignored": ignored, "ignored_ssh": ignored_ssh}
 
 
+# ── Apps (Snort OpenAppID; schema.sql appid_raw, appid_stats) ────────────────────────────────────
+# A connection's endpoints in a fixed order, hashed, so a flow record and Snort's record of the same
+# connection (in either direction) give the same key. netsight_conn_key builds the same thing as a string,
+# which costs several times more to group and join over days of records.
+APP_KEY_CONN = ("sipHash64(upper(proto), "
+                "least((toIPv6OrDefault(local_ip), local_port), (toIPv6OrDefault(rip), rport)), "
+                "greatest((toIPv6OrDefault(local_ip), local_port), (toIPv6OrDefault(rip), rport)))")
+APP_KEY_RAW = ("sipHash64(upper(proto), least((src_ip, src_port), (dst_ip, dst_port)), "
+               "greatest((src_ip, src_port), (dst_ip, dst_port)))")
+# How far before the range to look for a connection's app: Snort names it once, near its start, so a
+# connection that began before the range would otherwise show no app. Longer finds more long-lived
+# connections (SSH, streams) at the cost of a bigger join.
+APPS_LOOKBACK_S = max(0, int(os.environ.get("APPS_LOOKBACK_S", "21600")))
+# The flow join reads every flow record in range: over this span it covers only the end of the range, so a
+# 30-day view doesn't run into the query time limit (on the reference install 2 days took ~15 s, 7 days ~30 s).
+# Snort's own totals (appid_stats) are small and always cover the whole range.
+APPS_JOIN_MAX_S = max(3600, int(os.environ.get("APPS_JOIN_MAX_S", str(3 * 86400))))
+# Snort's record of a connection can be stamped a little after the flow record (its per-minute rollup), so the
+# lookup also runs this far past the range: a connection starting just before the end still gets its app.
+APPS_GRACE_S = 600
+APPS_CHART_TOP = 8        # apps drawn in the chart; the rest are summed as APPS_OTHER
+APPS_OTHER = "(other apps)"
+APPS_DEVICE_ROWS = 500
+
+
+def app_filter_sql(q, col):
+    """The request's app filters as SQL on col ('' when there are none). = values are ORed, != excludes them all;
+    an empty value is "not identified"."""
+    parts = []
+    for op in ("=", "!="):
+        vals = [v for k, o, v in q.filters if k == "app" and o == op]
+        if vals:
+            c = f"has({q.p(vals, 'Array(String)')}, {col})"
+            parts.append(c if op == "=" else f"NOT {c}")
+    return " AND ".join(parts)
+
+
+def api_apps(qs):
+    """The Apps tab: which applications Snort OpenAppID named, over the page's whole range (the conn view's app
+    column only covers the last 2 days). Two sources:
+    - appid_stats: Snort's own per-app byte totals for the whole sensor. Counts everything the preprocessor
+      recognised, but isn't split by device, so only the time range and app filters apply to it.
+    - appid_raw joined to the flow records on the connection: per device and app, with all the page's filters.
+      Only connections an AppID rule fired for have an app; the rest are counted as not identified."""
+    q = Q(qs)
+    b = max(q.bucket(90), 300)            # Snort writes its stats every 5 minutes
+    join_from = max(q.t_from, q.t_to - APPS_JOIN_MAX_S)
+    cw = q.where(keys=[k for k in FILTERS if k != "app"], extra=scope_extra(qs))
+    if join_from > q.t_from:
+        cw += f" AND ts >= toDateTime64({q.p(join_from, 'UInt32')}, 3)"
+    raw_t = (f"ts >= toDateTime64({q.p(max(0, join_from - APPS_LOOKBACK_S), 'UInt32')}, 3) AND "
+             f"ts < toDateTime64({q.p(q.t_to + APPS_GRACE_S, 'UInt32')}, 3)")
+    generic = q.p(GENERIC_APPS, "Array(String)")
+    af = app_filter_sql(q, "a.app")
+    # One row per device and app ('' = not identified). Same choice of name as schema.sql netsight.appid_conn:
+    # the non-generic app with the most events, else the protocol.
+    rows = ch(f"""
+        SELECT c.mac AS mac, any(c.device) AS device__, any(c.vlan) AS vlan__, a.app AS app,
+               uniqExact(c.key) AS conns__, sum(c.down) AS down__, sum(c.up) AS up__,
+               toUnixTimestamp(max(c.ts)) AS last__
+        FROM (SELECT {APP_KEY_CONN} AS key, ts, mac, device, vlan, down, up FROM netsight.conn WHERE {cw}) AS c
+        LEFT JOIN (
+            SELECT key, argMax(app, (NOT has({generic}, app), ev)) AS app
+            FROM (SELECT {APP_KEY_RAW} AS key, app, sum(events) AS ev
+                  FROM netsight.appid_raw WHERE {raw_t} GROUP BY key, app)
+            GROUP BY key
+        ) AS a ON a.key = c.key
+        {f"WHERE {af}" if af else ""}
+        GROUP BY mac, app""", q.params)
+    saf = app_filter_sql(q, "app")
+    sw = q.time_sql() + (f" AND {saf}" if saf else "")
+    # FINAL: a re-read line collapses only when ClickHouse merges (schema.sql appid_stats).
+    stats = ch(f"""
+        SELECT app, sum(tx_bytes) AS tx__, sum(rx_bytes) AS rx__
+        FROM netsight.appid_stats FINAL WHERE {sw}
+        GROUP BY app ORDER BY tx__ + rx__ DESC""", q.params)
+    top = [s["app"] for s in stats[:APPS_CHART_TOP]]
+    trend = ch(f"""
+        SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL {q.p(b, 'UInt32')} SECOND)) AS t,
+               if(has({q.p(top, 'Array(String)')}, app), app, {q.p(APPS_OTHER)}) AS v, sum(tx_bytes + rx_bytes) AS n__
+        FROM netsight.appid_stats FINAL WHERE {sw}
+        GROUP BY t, v ORDER BY t""", q.params) if stats else []
+    # Every series at every time, 0 where an app had no record: a bar stack missing a series at some time
+    # draws the ones above it floating.
+    have = {(r["t"], r["v"]) for r in trend}
+    trend += [{"t": t, "v": v, "n": 0} for t in sorted({r["t"] for r in trend}) for v in {r["v"] for r in trend}
+              if (t, v) not in have]
+    trend.sort(key=lambda r: r["t"])
+    # Per app: Snort's totals and, from the flow join, its devices, connections and bytes.
+    apps = {s["app"]: {"app": s["app"], "snort_tx": s["tx"], "snort_rx": s["rx"], "devices": 0, "conns": 0,
+                       "down": 0, "up": 0, "last": 0} for s in stats}
+    for r in rows:
+        if not r["app"]:
+            continue
+        a = apps.setdefault(r["app"], {"app": r["app"], "snort_tx": 0, "snort_rx": 0, "devices": 0, "conns": 0,
+                                       "down": 0, "up": 0, "last": 0})
+        a["devices"] += 1 if r["mac"] else 0
+        a["conns"] += r["conns"]
+        a["down"] += r["down"]
+        a["up"] += r["up"]
+        a["last"] = max(a["last"], r["last"])
+    for a in apps.values():
+        a["snort"] = a["snort_tx"] + a["snort_rx"]
+    named = [r for r in rows if r["app"]]
+    summary = {
+        "apps": len(apps),
+        "snort_bytes": sum(s["tx"] + s["rx"] for s in stats),
+        "flow_bytes": sum(r["down"] + r["up"] for r in rows),
+        "named_bytes": sum(r["down"] + r["up"] for r in named),
+        "conns": sum(r["conns"] for r in rows),
+        "named_conns": sum(r["conns"] for r in named),
+        "devices": len({r["mac"] for r in rows if r["mac"]}),
+        "named_devices": len({r["mac"] for r in named if r["mac"]}),
+    }
+    devices = sorted(named, key=lambda r: -(r["down"] + r["up"]))[:APPS_DEVICE_ROWS]
+    return {"summary": summary, "bucket": b, "trend": trend, "top": top + [APPS_OTHER],
+            "apps": sorted(apps.values(), key=lambda a: -(a["snort"] or a["down"] + a["up"])),
+            "devices": devices, "lookback": APPS_LOOKBACK_S, "join_from": join_from if join_from > q.t_from else None,
+            "stats_ignored": sorted({k for k, _, _ in q.filters if k != "app"}),
+            "scope": qs.get("scope", ["internet"])[0]}
+
+
 def api_alerts(qs):
     q = Q(qs)
     needles = [v for k, op, v in q.filters if op == "=" and k in ("ip", "lip", "domain", "host", "device")]
@@ -2648,6 +2770,7 @@ ASK_VIEW_TABS = {
     "remotes": "Remotes: the remote addresses, domains and organisations devices talked to",
     "devices": "Devices: each device's traffic",
     "dns": "DNS: DNS lookups, and which DNS servers devices used",
+    "apps": "Apps: the applications Snort OpenAppID named, with their bytes, devices and connections",
     "crypto": "Crypto: TLS and SSH handshakes, old crypto, post-quantum, unencrypted protocols",
     "quantum": "Quantum: TLS and SSH connections, devices and servers without post-quantum key exchange",
     "alerts": "Alerts: alerts from the network's IDS and monitoring",
@@ -2778,7 +2901,7 @@ ROUTES = {"/api/summary": api_summary, "/api/series": api_series, "/api/sankey":
           "/api/group": api_group, "/api/connections": api_connections,
           "/api/conversations": api_conversations, "/api/dns": api_dns, "/api/dns_servers": api_dns_servers,
           "/api/crypto": api_crypto,
-          "/api/quantum": api_quantum,
+          "/api/quantum": api_quantum, "/api/apps": api_apps,
           "/api/alerts": api_alerts, "/api/entity": api_entity, "/api/hunt": api_hunt,
           "/api/suggest": api_suggest, "/api/intel": api_intel}
 # Per-user handlers: fn(user, json_body). POSTs change state or spend LLM tokens, so they also get

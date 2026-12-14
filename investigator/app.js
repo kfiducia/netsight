@@ -514,14 +514,16 @@ const serverEnt = (s) => (isIp(s) ? ent("ip", s) : ent("host", s));
 const chips = (xs, f) => `<div class="list">${(xs || []).filter((x) => x !== "").map(f).join("")}</div>`;
 const share = (a, b) => (b ? Math.round((100 * a) / b) + "%" : "—");
 
-function stacked(el, rows, bucket, order, colors) {
+// fmt (optional): how values print on the y axis and in the tooltip, e.g. bytes.
+// name (optional): a series' label; TLS versions by default.
+function stacked(el, rows, bucket, order, colors, fmt, name = tlsV) {
   const keys = [...new Set(rows.map((r) => r.v))].sort((a, b) => order.indexOf(a) - order.indexOf(b));
   const c = chart(el);
   c.setOption({
-    backgroundColor: "transparent", animation: false, grid: { left: 50, right: 16, top: 28, bottom: 28 },
-    tooltip: { trigger: "axis" }, legend: { top: 0, right: 0, textStyle: { color: css("--muted") } },
-    xAxis: { type: "time", ...axisStyle() }, yAxis: { type: "value", ...axisStyle() },
-    series: keys.map((k) => ({ name: tlsV(k), type: "bar", stack: "v", barCategoryGap: "10%", itemStyle: { color: colors[k] || "#6b7b85" },
+    backgroundColor: "transparent", animation: false, grid: { left: fmt ? 60 : 50, right: 16, top: 28, bottom: 28 },
+    tooltip: { trigger: "axis", ...(fmt ? { valueFormatter: fmt } : {}) }, legend: { top: 0, right: 0, textStyle: { color: css("--muted") } },
+    xAxis: { type: "time", ...axisStyle() }, yAxis: { type: "value", ...axisStyle(), ...(fmt ? { axisLabel: { color: css("--muted"), fontSize: 11, formatter: fmt } } : {}) },
+    series: keys.map((k) => ({ name: name(k), type: "bar", stack: "v", barCategoryGap: "10%", itemStyle: { color: colors[k] || "#6b7b85" },
       data: rows.filter((r) => r.v === k).map((r) => [r.t * 1000, r.n]) })),
   });
   c.on("click", (p) => { const t = p.value[0] / 1000; S.r = null; S.from = t - bucket; S.to = t + 2 * bucket; writeState(); render(); });
@@ -759,6 +761,52 @@ async function viewQuantum(m) {
       : '<span class="badge mut" title="This destination never negotiated post-quantum with any device in range">SITE</span>') },
     { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) }, C.last,
   ], "conns");
+}
+
+// ── Apps (Snort OpenAppID; server.py api_apps) ──────────────────────────────────────────────────────
+async function viewApps(m) {
+  m.innerHTML = `<div class="kpis" id="akpis"><div class="loading sm">Loading…</div></div><div id="abody">${LOADING}</div>`;
+  const d = await api("apps");
+  if (!m.isConnected) return;
+  const s = d.summary;
+  const kpis = [
+    ["Apps", num(s.apps), ""],
+    ["Traffic Snort counted", bytes(s.snort_bytes), ""],
+    [d.join_from ? `Bytes with an app <small>since ${when(d.join_from)}</small>` : "Bytes with an app", `${bytes(s.named_bytes)} <small>${share(s.named_bytes, s.flow_bytes)} of ${bytes(s.flow_bytes)}</small>`, ""],
+    ["Connections with an app", `${num(s.named_conns)} <small>${share(s.named_conns, s.conns)}</small>`, ""],
+    ["Devices", `${num(s.named_devices)} <small>of ${num(s.devices)}</small>`, ""]];
+  m.querySelector("#akpis").innerHTML = kpis.map(([l, v, c]) => `<div class="kpi"><div class="l">${l}</div><div class="v ${c}">${v}</div></div>`).join("");
+  const body = m.querySelector("#abody");
+  if (!s.snort_bytes && !s.named_conns) {
+    body.innerHTML = `<div class="empty">No Snort OpenAppID data in this range${S.f.length ? " with these filters" : ""}. It comes from Snort 2's AppID preprocessor on the router (README, "Snort OpenAppID").</div>`;
+    return;
+  }
+  const ign = d.stats_ignored.map((k) => esc(LABELS[k] || k));
+  if (d.scope !== "all") ign.push(d.scope === "internal" ? "Between devices" : "Internet");
+  body.innerHTML = `<p class="dim">Two sources. <b>Snort's totals</b> count every app its AppID preprocessor recognised, for the whole network: they aren't split by device, so only the time range and app filters apply to them${ign.length ? ` (not applied here: ${ign.join(", ")})` : ""}. <b>Devices, connections, down and up</b> come from the flow records of connections an AppID <i>rule</i> fired for, with all your filters: connections without a matching rule, or that Snort didn't see, have no app. A connection here is one address-and-port pair in the range, so repeats on the same ports count once. A connection's app is looked up to ${dur(d.lookback)} before the range. ${d.join_from ? `<b>This range is long: devices, connections, down and up cover only ${when(d.join_from)} onwards</b> (<code>APPS_JOIN_MAX_S</code>). ` : ""}Click an app to see only it; the Connections tab shows apps for the last 2 days.</p>` +
+    `<div class="panel"><h3>Traffic by app <span class="ctl dim">Snort's totals, whole network · click a bar to zoom</span></h3><div class="chart" id="atrend">${LOADING}</div></div>` +
+    panel("Apps") + panel("Devices and apps <span class='dim'>(connections with an app, most bytes first)</span>");
+  const [appB, devB] = body.querySelectorAll(".panel .body");
+  for (const b of [appB, devB]) b.closest(".panel").classList.add("scroll");
+  const pal = ["#4cc3d9", "#f0a35e", "#8fd694", "#c792ea", "#e8c547", "#ef6f6c", "#7aa2f7", "#5fd4b4"];
+  const colors = Object.fromEntries(d.top.map((a, i) => [a, i < d.top.length - 1 ? pal[i % pal.length] : "#6b7b85"]));
+  if (d.trend.length) stacked(body.querySelector("#atrend"), d.trend, d.bucket, d.top, colors, bytes, (k) => k);
+  else body.querySelector("#atrend").innerHTML = '<div class="empty">No Snort app totals in this range</div>';
+  table(appB, d.apps, [
+    { h: "App", k: "app", f: (r) => appCell(r) },
+    { h: "Snort total", k: "snort", cls: "num", f: (r) => (r.snort ? `<span title="${esc(`tx ${bytes(r.snort_tx)} · rx ${bytes(r.snort_rx)}, as Snort reports them`)}">${bytes(r.snort)}</span>` : '<span class="dim">—</span>') },
+    { h: "Share", cls: "num", f: (r) => (r.snort ? share(r.snort, s.snort_bytes) : "") },
+    { h: "Devices", k: "devices", cls: "num", f: (r) => num(r.devices) },
+    { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) },
+    C.down, C.up, C.last,
+  ], "snort");
+  table(devB, d.devices, [
+    C.dev, C.vlan,
+    { h: "App", k: "app", f: (r) => appCell(r) },
+    { h: "Connections", k: "conns", cls: "num", f: (r) => num(r.conns) },
+    C.down, C.up,
+    { h: "Bytes", k: "bytes", cls: "num", v: (r) => r.down + r.up, f: (r) => bytes(r.down + r.up) }, C.last,
+  ], "bytes");
 }
 
 function alertSummary(lt, e) {
@@ -1269,7 +1317,7 @@ async function viewAsk(m) {
 
 // ── shell ──────────────────────────────────────────────────────────────────────────────────
 function toast(msg, ms = 3500) { const t = document.getElementById("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), ms); }
-const VIEWS = { overview: viewOverview, connections: viewConnections, remotes: (m) => viewRemotes(m), devices: (m) => viewRemotes(m, "device"), dns: viewDNS, crypto: viewCrypto, quantum: viewQuantum, alerts: viewAlerts, hunt: viewHunt, ask: viewAsk };
+const VIEWS = { overview: viewOverview, connections: viewConnections, remotes: (m) => viewRemotes(m), devices: (m) => viewRemotes(m, "device"), dns: viewDNS, apps: viewApps, crypto: viewCrypto, quantum: viewQuantum, alerts: viewAlerts, hunt: viewHunt, ask: viewAsk };
 let renderSeq = 0, askDrawnTab = null;
 async function render() {
   const seq = ++renderSeq;
