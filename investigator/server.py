@@ -1081,6 +1081,9 @@ APPS_LOOKBACK_S = max(0, int(os.environ.get("APPS_LOOKBACK_S", "21600")))
 # 30-day view doesn't run into the query time limit (on the reference install 2 days took ~15 s, 7 days ~30 s).
 # Snort's own totals (appid_stats) are small and always cover the whole range.
 APPS_JOIN_MAX_S = max(3600, int(os.environ.get("APPS_JOIN_MAX_S", str(3 * 86400))))
+# ClickHouse time limit for that join, longer than other queries' 40 s since it reads the most. An auth proxy in
+# front must allow requests this long.
+APPS_MAX_TIME_S = max(10, int(os.environ.get("APPS_MAX_TIME_S", "60")))
 # Snort's record of a connection can be stamped a little after the flow record (its per-minute rollup), so the
 # lookup also runs this far past the range: a connection starting just before the end still gets its app.
 APPS_GRACE_S = 600
@@ -1128,11 +1131,11 @@ def api_apps(qs):
         LEFT JOIN (
             SELECT key, argMax(app, (NOT has({generic}, app), ev)) AS app
             FROM (SELECT {APP_KEY_RAW} AS key, app, sum(events) AS ev
-                  FROM netsight.appid_raw WHERE {raw_t} GROUP BY key, app)
+                  FROM netsight.appid_raw FINAL WHERE {raw_t} GROUP BY key, app)
             GROUP BY key
         ) AS a ON a.key = c.key
         {f"WHERE {af}" if af else ""}
-        GROUP BY mac, app""", q.params)
+        GROUP BY mac, app""", q.params, timeout=APPS_MAX_TIME_S + 5, max_time=APPS_MAX_TIME_S)
     saf = app_filter_sql(q, "app")
     sw = q.time_sql() + (f" AND {saf}" if saf else "")
     # FINAL: a re-read line collapses only when ClickHouse merges (schema.sql appid_stats).
@@ -1146,12 +1149,6 @@ def api_apps(qs):
                if(has({q.p(top, 'Array(String)')}, app), app, {q.p(APPS_OTHER)}) AS v, sum(tx_bytes + rx_bytes) AS n__
         FROM netsight.appid_stats FINAL WHERE {sw}
         GROUP BY t, v ORDER BY t""", q.params) if stats else []
-    # Every series at every time, 0 where an app had no record: a bar stack missing a series at some time
-    # draws the ones above it floating.
-    have = {(r["t"], r["v"]) for r in trend}
-    trend += [{"t": t, "v": v, "n": 0} for t in sorted({r["t"] for r in trend}) for v in {r["v"] for r in trend}
-              if (t, v) not in have]
-    trend.sort(key=lambda r: r["t"])
     # Per app: Snort's totals and, from the flow join, its devices, connections and bytes.
     apps = {s["app"]: {"app": s["app"], "snort_tx": s["tx"], "snort_rx": s["rx"], "devices": 0, "conns": 0,
                        "down": 0, "up": 0, "last": 0} for s in stats}

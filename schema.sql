@@ -515,7 +515,7 @@ CREATE OR REPLACE FUNCTION netsight_conn_key AS (proto, ip1, port1, ip2, port2) 
 -- connection: OpenAppID often reports a protocol (HTTPS, SSH) and an application (GitHub, OpenSSH) for
 -- the same one, so the non-generic name with the most events (summed over the connection) wins and the
 -- protocol is the fallback. The last 2 days only, to keep the dictionary small: older connections show
--- no app.
+-- no app. FINAL so a re-read line that hasn't merged yet doesn't count its events twice.
 CREATE OR REPLACE DICTIONARY netsight.appid_conn
 (
     key String,
@@ -525,7 +525,7 @@ PRIMARY KEY key
 SOURCE(CLICKHOUSE(QUERY '
     SELECT key, argMax(app, (app NOT IN (\'HTTPS\', \'HTTP\', \'SSL\', \'SSL client\', \'TLS\', \'SSH\', \'DNS\', \'QUIC\', \'TCP\', \'UDP\'), ev)) AS app
     FROM (SELECT netsight_conn_key(proto, src_ip, src_port, dst_ip, dst_port) AS key, app, sum(events) AS ev
-          FROM netsight.appid_raw WHERE ts > now() - INTERVAL 2 DAY GROUP BY key, app)
+          FROM netsight.appid_raw FINAL WHERE ts > now() - INTERVAL 2 DAY GROUP BY key, app)
     GROUP BY key'))
 LAYOUT(COMPLEX_KEY_HASHED())
 LIFETIME(MIN 60 MAX 120);
