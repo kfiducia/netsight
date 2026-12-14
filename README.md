@@ -257,11 +257,13 @@ Snort's per-app totals (`appid_stats`) as a chart and a list with each app's sha
 from the flow records of the connections an AppID rule named (`appid_raw` joined on the connection), each
 app's devices, connections and bytes, and a device-by-app list. Clicking an app filters the tab to it.
 The totals are for the whole sensor, so only the time range and the `app` filter apply to them; the
-device lists take every filter. Tiles show how much of the traffic has an app at all. Two settings
+device lists take every filter. Tiles show how much of the traffic has an app at all. Three settings
 (Investigator env): `APPS_LOOKBACK_S` (default 21600) is how far before the range a connection's app is
 looked up, since Snort names a connection near its start; `APPS_JOIN_MAX_S` (default 259200, 3 days)
 limits the flow join to the end of a longer range, because it reads every flow record in it (the page
-says when it does); Snort's totals always cover the whole range.
+says when it does); `APPS_MAX_TIME_S` (default 60) is that join's ClickHouse time limit, so an auth
+proxy in front must allow requests that long. Snort's totals always cover the whole range. On a busy
+network, lower `APPS_JOIN_MAX_S` if the tab times out.
 
 **TLS and SSH crypto** (optional) shows what each connection's handshake negotiated: TLS version, cipher
 suite and key-exchange group (including post-quantum hybrids such as `X25519MLKEM768`), the server's

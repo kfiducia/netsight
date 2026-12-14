@@ -514,17 +514,26 @@ const serverEnt = (s) => (isIp(s) ? ent("ip", s) : ent("host", s));
 const chips = (xs, f) => `<div class="list">${(xs || []).filter((x) => x !== "").map(f).join("")}</div>`;
 const share = (a, b) => (b ? Math.round((100 * a) / b) + "%" : "—");
 
-// fmt (optional): how values print on the y axis and in the tooltip, e.g. bytes.
+// One [ms, value] list per key, with every key at every time (0 where it had no row): ECharts stacks bars by
+// position in the list, so a key missing a time would draw the bars stacked above it out of line.
+function stackData(rows, keys) {
+  const ts = [...new Set(rows.map((r) => r.t))].sort((a, b) => a - b);
+  const m = new Map(rows.map((r) => [`${r.v}\u0000${r.t}`, r.n]));
+  return keys.map((k) => ts.map((t) => [t * 1000, m.get(`${k}\u0000${t}`) || 0]));
+}
+
+// rows: {t (s), v (series key), n}. fmt (optional): how values print on the y axis and in the tooltip, e.g. bytes.
 // name (optional): a series' label; TLS versions by default.
 function stacked(el, rows, bucket, order, colors, fmt, name = tlsV) {
   const keys = [...new Set(rows.map((r) => r.v))].sort((a, b) => order.indexOf(a) - order.indexOf(b));
+  const data = stackData(rows, keys);
   const c = chart(el);
   c.setOption({
     backgroundColor: "transparent", animation: false, grid: { left: fmt ? 60 : 50, right: 16, top: 28, bottom: 28 },
     tooltip: { trigger: "axis", ...(fmt ? { valueFormatter: fmt } : {}) }, legend: { top: 0, right: 0, textStyle: { color: css("--muted") } },
     xAxis: { type: "time", ...axisStyle() }, yAxis: { type: "value", ...axisStyle(), ...(fmt ? { axisLabel: { color: css("--muted"), fontSize: 11, formatter: fmt } } : {}) },
-    series: keys.map((k) => ({ name: name(k), type: "bar", stack: "v", barCategoryGap: "10%", itemStyle: { color: colors[k] || "#6b7b85" },
-      data: rows.filter((r) => r.v === k).map((r) => [r.t * 1000, r.n]) })),
+    series: keys.map((k, i) => ({ name: name(k), type: "bar", stack: "v", barCategoryGap: "10%", itemStyle: { color: colors[k] || "#6b7b85" },
+      data: data[i] })),
   });
   c.on("click", (p) => { const t = p.value[0] / 1000; S.r = null; S.from = t - bucket; S.to = t + 2 * bucket; writeState(); render(); });
 }
