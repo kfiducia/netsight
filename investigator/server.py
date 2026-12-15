@@ -2905,7 +2905,7 @@ def _ask(cfg, remote, question, history, tz, user, view=None, sql=None):
 # the tools returned: the caller learns what Netsight concluded, not the traffic records behind it.
 # The alert and context in the request come from the network (hostnames, URLs, payload names), so they are
 # wrapped as data and the brief says so; nothing the model can call changes anything (same tools as Ask).
-AGENT_API_TOKEN = os.environ.get("AGENT_API_TOKEN", "")
+AGENT_API_TOKEN = os.environ.get("AGENT_API_TOKEN", "").strip()   # a Secret made from a file ends in a newline
 if AGENT_API_TOKEN and len(AGENT_API_TOKEN) < 32:
     log("AGENT_API_TOKEN is shorter than 32 characters: the agent API stays off")
     AGENT_API_TOKEN = ""
