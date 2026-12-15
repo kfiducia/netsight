@@ -124,19 +124,32 @@ class RangesTest(unittest.TestCase):
             # Another port or host on the same name is the user's own choice again.
             self.refused("192.168.0.10", url="http://llm.home.example.com:8001/v1")
             self.refused("192.168.0.10", url="http://other.home.example.com:8000/v1")
-            # Operator URLs still never reach loopback, the cluster or the node.
+            # Operator URLs still never reach loopback or the cluster.
             self.refused("127.0.0.1", url="http://llm.home.example.com:8000/v1")
             self.refused("10.42.0.7", url="http://llm.home.example.com:8000/v1")
-            with mock.patch.object(server, "NODE_IPS", [ipaddress.ip_address("192.168.0.10")]):
-                self.refused("192.168.0.10", url="http://llm.home.example.com:8000/v1")
 
-    def test_operator_llm_on_the_node_needs_its_own_entry(self):
+    def test_operator_llm_on_the_node(self):
+        """The operator's own URL may be on the node, but only on its port: users get no other port."""
         node = [ipaddress.ip_address("192.168.0.2")]
         with mock.patch.object(server, "LLM_URL", "http://node.home.example.com:11434/v1"), \
              mock.patch.object(server, "NODE_IPS", node):
-            self.refused("192.168.0.2", url="http://node.home.example.com:11434/v1")
-            with mock.patch.object(server, "LLM_ALLOWED_NETS", nets("192.168.0.2/32")):
-                self.accepted("192.168.0.2", url="http://node.home.example.com:11434/v1")
+            self.accepted("192.168.0.2", url="http://node.home.example.com:11434/v1")
+            self.assertIn("node", self.refused("192.168.0.2", url="https://node.home.example.com:10250/v1"))
+            self.assertIn("node", self.refused("192.168.0.2", url="http://node.home.example.com:6443/v1"))
+            with mock.patch.object(server, "LLM_ALLOWED_NETS", nets("192.168.0.0/24")):
+                self.assertIn("node", self.refused("192.168.0.2", url="http://other.home.example.com:11434/v1"))
+
+    def test_startup_report_separates_dns_failures(self):
+        lines = []
+
+        def gai(*a, **k):
+            raise socket.gaierror("down")
+        with mock.patch.object(server, "_load_settings", lambda: {"alice": {"base_url": "http://llm.example.com/v1"}}), \
+             mock.patch.object(server.socket, "getaddrinfo", gai), \
+             mock.patch.object(server, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+            server.report_refused_saved_urls()
+        self.assertTrue(any("couldn't check alice" in line for line in lines))
+        self.assertFalse(any("refused now" in line for line in lines))
 
     def test_odd_v6_forms(self):
         for a in ("fec0::1", "::10.0.0.5", "64:ff9b:1::a9fe:a9fe", "2001::1"):
@@ -209,7 +222,8 @@ class EnvTest(unittest.TestCase):
                               "print([str(n) for n in m.LLM_ALLOWED_NETS], [str(a) for a in m.NODE_IPS], len(m._BAD_ENV))"
                               % os.path.join(REPO_ROOT, "investigator", "server.py")],
                              env=env, capture_output=True, text=True, check=True).stdout
-        self.assertIn("['192.168.0.0/24'] ['10.0.0.2'] 2", out)
+        # nonsense, bogus, and the host bits in 192.168.0.5/24 (read as the whole /24, and said so)
+        self.assertIn("['192.168.0.0/24'] ['10.0.0.2'] 3", out)
 
 
 if __name__ == "__main__":
