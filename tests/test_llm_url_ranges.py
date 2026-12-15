@@ -107,7 +107,11 @@ class RangesTest(unittest.TestCase):
         with mock.patch.object(server, "LLM_ALLOWED_NETS", nets("10.0.0.0/24")), \
              mock.patch.object(server, "NODE_IPS", [ipaddress.ip_address("10.0.0.2")]):
             self.accepted("10.0.0.5")
-            # Listing the network permits the node only because the operator chose to: the node is in it.
+            # Allowing the LAN subnet doesn't open the node inside it...
+            self.assertIn("node", self.refused("10.0.0.2"))
+        # ...only an entry for the node's address alone does.
+        with mock.patch.object(server, "LLM_ALLOWED_NETS", nets("10.0.0.0/24", "10.0.0.2/32")), \
+             mock.patch.object(server, "NODE_IPS", [ipaddress.ip_address("10.0.0.2")]):
             self.accepted("10.0.0.2")
         with mock.patch.object(server, "NODE_IPS", [ipaddress.ip_address(PUBLIC)]):
             self.assertIn("node", self.refused(PUBLIC))
@@ -125,6 +129,44 @@ class RangesTest(unittest.TestCase):
             self.refused("10.42.0.7", url="http://llm.home.example.com:8000/v1")
             with mock.patch.object(server, "NODE_IPS", [ipaddress.ip_address("192.168.0.10")]):
                 self.refused("192.168.0.10", url="http://llm.home.example.com:8000/v1")
+
+    def test_operator_llm_on_the_node_needs_its_own_entry(self):
+        node = [ipaddress.ip_address("192.168.0.2")]
+        with mock.patch.object(server, "LLM_URL", "http://node.home.example.com:11434/v1"), \
+             mock.patch.object(server, "NODE_IPS", node):
+            self.refused("192.168.0.2", url="http://node.home.example.com:11434/v1")
+            with mock.patch.object(server, "LLM_ALLOWED_NETS", nets("192.168.0.2/32")):
+                self.accepted("192.168.0.2", url="http://node.home.example.com:11434/v1")
+
+    def test_odd_v6_forms(self):
+        for a in ("fec0::1", "::10.0.0.5", "64:ff9b:1::a9fe:a9fe", "2001::1"):
+            with self.subTest(a=a):
+                self.refused(a)
+        # Local-use NAT64 stays refused even when allowed: its embedded address can't be checked.
+        with mock.patch.object(server, "LLM_ALLOWED_NETS", nets("64:ff9b:1::/48")):
+            self.refused("64:ff9b:1::a9fe:a9fe")
+
+    def test_mapped_public_leaves_home(self):
+        self.assertTrue(self.accepted("::ffff:" + PUBLIC)[0])
+        with mock.patch.object(server, "LLM_ALLOWED_NETS", nets("10.0.0.0/24")):
+            self.assertFalse(self.accepted("::ffff:10.0.0.5")[0])
+
+    def test_startup_report_names_refused_saved_urls(self):
+        saved = {"alice": {"base_url": "http://lan-llm.example.com/v1", "api_key": "sk-secret"},
+                 "bob": {"base_url": "https://api.example.com/v1"}, "carol": {}}
+        lines = []
+        answers = {"lan-llm.example.com": "192.168.0.10", "api.example.com": PUBLIC}
+
+        def gai(host, *a, **k):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (answers[host], 80))]
+        with mock.patch.object(server, "_load_settings", lambda: saved), \
+             mock.patch.object(server.socket, "getaddrinfo", gai), \
+             mock.patch.object(server, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+            server.report_refused_saved_urls()
+        notes = [line for line in lines if line.startswith("NOTE")]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("alice", notes[0])
+        self.assertNotIn("sk-secret", "".join(lines))
 
     def test_settings_save_refuses_private_url(self):
         with resolving_to("192.168.0.10"), mock.patch.object(server, "_save_settings", lambda d: None), \
@@ -154,6 +196,20 @@ class EnvTest(unittest.TestCase):
                               % os.path.join(REPO_ROOT, "investigator", "server.py")],
                              env=env, capture_output=True, text=True, check=True).stdout
         self.assertIn("['192.168.0.0/24', 'fd00::/8'] ['10.0.0.2', 'fd00::2']", out)
+
+    def test_bad_env_entries_are_skipped_not_fatal(self):
+        import subprocess
+        import sys
+        import tempfile
+        env = dict(os.environ, LLM_ALLOWED_NETS="192.168.0.5/24,nonsense", NODE_IP="bogus,10.0.0.2",
+                   STATIC_DIR=tempfile.mkdtemp())
+        out = subprocess.run([sys.executable, "-c",
+                              "import importlib.util as u;s=u.spec_from_file_location('m',%r);"
+                              "m=u.module_from_spec(s);s.loader.exec_module(m);"
+                              "print([str(n) for n in m.LLM_ALLOWED_NETS], [str(a) for a in m.NODE_IPS], len(m._BAD_ENV))"
+                              % os.path.join(REPO_ROOT, "investigator", "server.py")],
+                             env=env, capture_output=True, text=True, check=True).stdout
+        self.assertIn("['192.168.0.0/24'] ['10.0.0.2'] 2", out)
 
 
 if __name__ == "__main__":

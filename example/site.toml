@@ -57,7 +57,7 @@ llm_blocked_nets = ["10.42.0.0/16", "10.43.0.0/16"]
 # A user-entered LLM URL must otherwise resolve to a public address: private and CGNAT addresses, and the
 # node's own, are refused so the settings box can't reach your LAN or the node. List the networks (or
 # single /32 addresses) of LLM servers users may enter here. The presets below and LLM_URL may be private
-# without this.
+# without this. The node stays refused inside an allowed subnet; an LLM on the node needs its own /32 here.
 llm_allowed_nets = []
 # Extra one-click presets in the Investigator's AI settings (Ollama, llama.cpp and OpenRouter are built in).
 llm_presets = []

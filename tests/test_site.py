@@ -204,6 +204,13 @@ class TestNoSiteValuesInGenericCode(unittest.TestCase):
                 out[prefix] = r"(?<![\d.])" + re.escape(prefix) + r"(?!\d)"
             if n["name"].lower() not in self.GENERIC_NAMES and len(n["name"]) >= 4:
                 out[n["name"]] = r"(?<![A-Za-z0-9])" + re.escape(n["name"]) + r"(?![A-Za-z0-9])"
+        for c in s["llm_allowed_nets"]:
+            # Usually the real address of the site's LLM server.
+            n = ipaddress.ip_network(c)
+            if n.version == 4:
+                prefix = str(n.network_address).rsplit(".", 1)[0]
+                if prefix not in self.GENERIC_NETS:
+                    out[prefix] = r"(?<![\d.])" + re.escape(prefix) + r"(?!\d)"
         if s["router_name"].lower() not in self.GENERIC_NAMES:
             out[s["router_name"]] = r"\b" + re.escape(s["router_name"]) + r"\b"
         # The owner's GitHub org/repos aren't in site.toml but identify them just as well.

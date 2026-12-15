@@ -463,8 +463,13 @@ Read this before exposing the Investigator to anyone.
   or your LAN: loopback, link-local, `LLM_BLOCKED_NETS` (default: k3s's pod and service ranges) and the
   pod's and the API service's own /16s are always refused, and so are private (RFC 1918, ULA), CGNAT
   and other non-public addresses and the node's own address (`NODE_IP`, set from `status.hostIP`),
-  unless `llm_allowed_nets` in `site.toml` (`LLM_ALLOWED_NETS`) lists them. The site's `llm_presets`
-  and `LLM_URL` may be on the LAN without it (same scheme, host and port only). IPv4 addresses inside
+  unless `llm_allowed_nets` in `site.toml` (`LLM_ALLOWED_NETS`) lists them. The node stays refused
+  inside an allowed subnet: only an entry for its address alone (`/32`, `/128`) allows it, which an
+  LLM running on the node itself needs, presets and `LLM_URL` included. `NODE_IP` comes from
+  `status.hostIPs`; patch it in your overlay to add the node's other addresses (a second interface, a
+  public IP the pod can hairpin to). The site's `llm_presets` and `LLM_URL` may be on the LAN without
+  an allow-list entry (same scheme, host and port only, and they follow that name's DNS, so it must
+  be a name you control). IPv4 addresses inside
   IPv6 ones (mapped, NAT64, 6to4, Teredo) are checked too, every resolved address must pass, and the
   call connects only to the addresses that were checked. Set `LLM_BLOCKED_NETS` to your cluster's pod
   and service CIDRs if they aren't k3s's; setting it also turns off the automatic /16s, which you need
@@ -495,6 +500,11 @@ holds about 2.5 minutes of records in memory), while Investigator-only changes r
 Investigator. Changing `site.toml` also restarts ingest and the Investigator; changing the ClickHouse
 config or users restarts ClickHouse. The flow worker listens on a hostPort, so it drops flow exports
 while it restarts.
+
+Since `llm_allowed_nets` was added, a user's saved LLM URL that resolves to a private (LAN) address
+is refused unless it's one of your `llm_presets` (same scheme, host and port) or `llm_allowed_nets`
+covers it; an LLM on the node itself needs the node's address as a `/32` entry. The Investigator logs
+`NOTE: <user>'s saved LLM URL is refused now` at start for each one, including `AGENT_LLM_USER`'s.
 
 The schema is applied by a Job (`netsight-schema`) that Argo CD recreates on every sync. With Flux or
 `kubectl apply -k`, delete that Job before applying a change to `schema.sql` or `site.sql` (Flux: set
