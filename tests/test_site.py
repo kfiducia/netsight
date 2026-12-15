@@ -110,6 +110,13 @@ class TestRender(unittest.TestCase):
                            capture_output=True, text=True, env=env)
         self.assertEqual(r.stdout.strip(), "2", r.stderr)
 
+    def test_llm_allowed_nets(self):
+        self.assertIn("LLM_ALLOWED_NETS=\n", rs.render_env(load_text(MINIMAL)))
+        s = load_text(MINIMAL + '[investigator]\nllm_allowed_nets = ["192.0.2.10/32", "2001:db8::/64"]\n')
+        self.assertIn("LLM_ALLOWED_NETS=192.0.2.10/32,2001:db8::/64\n", rs.render_env(s))
+        with self.assertRaisesRegex(rs.SiteError, "llm_allowed_nets"):
+            load_text(MINIMAL + '[investigator]\nllm_allowed_nets = ["192.0.2.10/24"]\n')
+
     def test_router_defaults(self):
         s = load_text("""
             networks = [{ name = "A", ipv4 = "10.0.0.0/24" }, { name = "VIP", ipv4 = "10.9.9.9/32" }]
@@ -197,6 +204,13 @@ class TestNoSiteValuesInGenericCode(unittest.TestCase):
                 out[prefix] = r"(?<![\d.])" + re.escape(prefix) + r"(?!\d)"
             if n["name"].lower() not in self.GENERIC_NAMES and len(n["name"]) >= 4:
                 out[n["name"]] = r"(?<![A-Za-z0-9])" + re.escape(n["name"]) + r"(?![A-Za-z0-9])"
+        for c in s["llm_allowed_nets"]:
+            # Usually the real address of the site's LLM server.
+            n = ipaddress.ip_network(c)
+            if n.version == 4:
+                prefix = str(n.network_address).rsplit(".", 1)[0]
+                if prefix not in self.GENERIC_NETS:
+                    out[prefix] = r"(?<![\d.])" + re.escape(prefix) + r"(?!\d)"
         if s["router_name"].lower() not in self.GENERIC_NAMES:
             out[s["router_name"]] = r"\b" + re.escape(s["router_name"]) + r"\b"
         # The owner's GitHub org/repos aren't in site.toml but identify them just as well.

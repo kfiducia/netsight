@@ -113,6 +113,41 @@ if os.environ.get("KUBERNETES_SERVICE_HOST") and not os.environ.get("LLM_BLOCKED
     for _n in _cluster_nets():
         if _n not in LLM_BLOCKED_NETS:
             LLM_BLOCKED_NETS.append(_n)
+# A user-entered LLM URL must also resolve to a public address: private (RFC 1918, ULA), CGNAT, the
+# node's own addresses and other non-global ranges are refused, so the settings box can't reach the
+# node (API server, kubelet) or LAN services. LLM_ALLOWED_NETS lists networks a user's LLM URL may still
+# use (a LAN LLM). The operator's own LLM_URL and preset URLs may resolve to private addresses without
+# it. Loopback, link-local, multicast, unspecified and LLM_BLOCKED_NETS stay refused whatever this says.
+# Unparseable entries are skipped (and logged at start): they can only make the check stricter.
+LLM_ALLOWED_NETS, _BAD_ENV = [], []
+for _n in os.environ.get("LLM_ALLOWED_NETS", "").split(","):
+    try:
+        if _n.strip():
+            LLM_ALLOWED_NETS.append(ipaddress.ip_network(_n.strip(), strict=False))
+            if str(LLM_ALLOWED_NETS[-1]) != _n.strip() and "/" in _n:
+                # 10.0.0.2/24 means all of 10.0.0.0/24: say so, in case one host was meant.
+                _BAD_ENV.append(f"LLM_ALLOWED_NETS entry {_n.strip()!r}, read as {LLM_ALLOWED_NETS[-1]}")
+    except ValueError:
+        _BAD_ENV.append(f"ignored LLM_ALLOWED_NETS entry {_n.strip()!r}: not a network")
+# The node's own addresses (downward API status.hostIPs, comma-separated; an overlay may add others, e.g.
+# a second interface or a public address). For users' URLs they are refused even inside LLM_ALLOWED_NETS,
+# unless that lists the address alone (a /32 or /128): allowing a LAN subnet must not quietly open the
+# node's kubelet and API server. The operator's LLM_URL and presets may use them (scheme, host and port).
+NODE_IPS = []
+for _a in os.environ.get("NODE_IP", "").split(","):
+    try:
+        if _a.strip():
+            NODE_IPS.append(ipaddress.ip_address(_a.strip()))
+    except ValueError:
+        _BAD_ENV.append(f"ignored NODE_IP entry {_a.strip()!r}: not an address")
+# Not public, though some Python versions call them global: CGNAT (RFC 6598) and deprecated site-local IPv6.
+_NOT_PUBLIC_NETS = [ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fec0::/10")]
+# NAT64's well-known prefix is is_reserved in Python 3.12 (so refused before this matters); unwrapped
+# anyway so a Python that stops calling it reserved still checks the IPv4 address inside.
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+# Always refused, like loopback: local-use NAT64 (RFC 8215), whose embedded IPv4 address can't be read
+# without knowing the site's prefix length.
+_ALWAYS_REFUSED_NETS = [ipaddress.ip_network("64:ff9b:1::/48")]
 # Site settings (site.toml -> site.env -> the netsight-site ConfigMap). The UI reads them from GET /api.
 GRAFANA_URL = os.environ.get("NETSIGHT_GRAFANA_URL", "").rstrip("/")
 try:
@@ -1898,13 +1933,60 @@ def check_llm_url(url):
     return resolve_llm_url(url)[0]
 
 
+def _operator_llm_origins():
+    """Origins the operator configured (LLM_URL and the site's presets): these may be on the LAN."""
+    return {_origin(u) for u in [LLM_URL] + [p["url"] for p in LLM_PRESETS] if u}
+
+
+def _embedded_v4(a):
+    """IPv4 addresses an IPv6 address carries and a gateway would connect to (NAT64, 6to4, Teredo)."""
+    out = []
+    if a.version != 6:
+        return out
+    if a in _NAT64_NET:
+        out.append(ipaddress.IPv4Address(int(a) & 0xFFFFFFFF))
+    if a.sixtofour:
+        out.append(a.sixtofour)
+    if a.teredo:
+        out.append(a.teredo[1])
+    return out
+
+
+def llm_address_refusal(a, operator=False):
+    """Why a user's LLM URL may not connect to address `a`, or None if it may.
+
+    Always refused: loopback, link-local (cloud metadata), multicast, unspecified, reserved and
+    LLM_BLOCKED_NETS (the cluster). The node's own addresses (NODE_IPS): refused unless LLM_ALLOWED_NETS
+    lists that address alone. Anything that isn't a public address (RFC 1918, CGNAT, ULA, documentation,
+    benchmarking): refused unless LLM_ALLOWED_NETS covers it. IPv4 addresses carried inside IPv6 ones
+    (mapped, NAT64, 6to4, Teredo) are checked too. `operator` (the URL is the operator's LLM_URL or a
+    site preset, same scheme, host and port) waives the private-address and node rules only."""
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    for x in [a] + _embedded_v4(a):
+        if (x.is_loopback or x.is_link_local or x.is_multicast or x.is_unspecified or x.is_reserved
+                or any(x in n for n in _ALWAYS_REFUSED_NETS if n.version == x.version)):
+            return "a loopback, link-local or reserved address"
+        if any(x in n for n in LLM_BLOCKED_NETS if n.version == x.version):
+            return "an address inside the cluster"
+        if (x in NODE_IPS and not operator
+                and not any(n.num_addresses == 1 and x in n for n in LLM_ALLOWED_NETS if n.version == x.version)):
+            return "the node's own address"
+        allowed = any(x in n for n in LLM_ALLOWED_NETS if n.version == x.version)
+        public = x.is_global and not any(x in n for n in _NOT_PUBLIC_NETS if n.version == x.version)
+        if not public and not allowed and not operator:
+            return "a private or internal address (the operator can allow it with llm_allowed_nets)"
+    return None
+
+
 def resolve_llm_url(url):
     """Validate a user-entered base URL. Returns (leaves_home, address to connect to).
 
-    Resolves the host and refuses anything in the cluster's own ranges, loopback, link-local
-    (cloud metadata) etc. Checked on save AND before every call, and llm_chat connects to exactly
-    the address checked here (pinned), so DNS that changes in between (rebinding) can't redirect the
-    call inward. Redirects are refused, so the remote can't bounce us inward either.
+    Resolves the host and refuses every address llm_address_refusal refuses: the cluster, the node,
+    loopback, link-local (cloud metadata), and private/LAN addresses unless LLM_ALLOWED_NETS allows
+    them. Checked on save AND before every call, and llm_chat connects to exactly the address checked
+    here (pinned), so DNS that changes in between (rebinding) can't redirect the call inward.
+    Redirects are refused, so the remote can't bounce us inward either.
     """
     u = urllib.parse.urlsplit(url)
     if u.scheme not in ("http", "https") or not u.hostname:
@@ -1920,15 +2002,19 @@ def resolve_llm_url(url):
     except (socket.gaierror, ValueError) as e:
         log("llm resolve failed:", host, repr(e))
         raise BadRequest(f"can't resolve LLM host {host!r}")
+    operator = _origin(url) in _operator_llm_origins()
     leaves_home = False
     for info in infos:
         a = ipaddress.ip_address(info[4][0].split("%")[0])
-        if a.version == 6 and a.ipv4_mapped:
-            a = a.ipv4_mapped
-        if (a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified or a.is_reserved
-                or any(a in n for n in LLM_BLOCKED_NETS)):
-            raise BadRequest(f"LLM host {host} resolves to {a}, which is inside the cluster or reserved")
-        leaves_home = leaves_home or a.is_global
+        why = llm_address_refusal(a, operator)
+        if why:
+            # The address and the reason go to the log only: in the answer they'd tell a user what internal
+            # names exist and where they point.
+            log("llm url refused:", host, str(a), why)
+            raise BadRequest(f"LLM host {host} resolves to an address Netsight doesn't connect to (inside the "
+                             "cluster, the node, private or reserved; private LAN addresses need the operator's "
+                             "llm_allowed_nets, and the investigator log says which)")
+        leaves_home = leaves_home or ((a.version == 6 and a.ipv4_mapped) or a).is_global
     # Every resolved address passed; connect only to these (in order, as create_connection would), never
     # to a fresh lookup.
     addrs = []
@@ -1936,6 +2022,28 @@ def resolve_llm_url(url):
         if info[4][0] not in addrs:
             addrs.append(info[4][0])
     return leaves_home, addrs
+
+
+def report_refused_saved_urls():
+    """Log users whose saved LLM URL the address rules now refuse (e.g. a LAN LLM after an upgrade), so
+    the operator can add it to llm_allowed_nets or llm_presets. Host names only, never keys."""
+    try:
+        with _settings_lock:
+            data = _load_settings()
+    except (OSError, ValueError) as e:
+        log("saved LLM URL check skipped:", repr(e))
+        return
+    for uid, s in sorted(data.items()):
+        url = s.get("base_url", "") if isinstance(s, dict) else ""
+        if not url:
+            continue
+        try:
+            resolve_llm_url(url)
+        except BadRequest as e:
+            if str(e).startswith("can't resolve"):
+                log(f"NOTE: couldn't check {uid}'s saved LLM URL at start: {e}")
+            else:
+                log(f"NOTE: {uid}'s saved LLM URL is refused now ({e}); allow it with llm_allowed_nets or add it to llm_presets")
 
 
 def _connect_first(addrs, port, timeout):
@@ -3251,7 +3359,14 @@ def versioned_shell(html):
 
 def main():
     log(f"netsight-investigator on :{PORT} (ch={CH} user={CH_USER}, loki={LOKI})")
-    log("LLM URLs may never reach:", ", ".join(str(n) for n in LLM_BLOCKED_NETS), "+ loopback/link-local/reserved")
+    log("LLM URLs may never reach:", ", ".join(str(n) for n in LLM_BLOCKED_NETS), "+ loopback/link-local/reserved;",
+        "private addresses and the node only within:", ", ".join(str(n) for n in LLM_ALLOWED_NETS) or "(none)")
+    for bad in _BAD_ENV:
+        log(f"WARNING: {bad}")
+    if not NODE_IPS and os.environ.get("KUBERNETES_SERVICE_HOST"):
+        log("NOTE: NODE_IP is unset, so the node's address is refused only if it is private (set it from status.hostIPs)")
+    # In the background: a slow resolver must not hold up the server.
+    threading.Thread(target=report_refused_saved_urls, daemon=True).start()
     if not REQUIRE_USER:
         log("WARNING: REQUIRE_USER=0: no sign-in at all; everyone shares one identity and its saved API key")
     elif not AUTH_PROXY_SECRET:

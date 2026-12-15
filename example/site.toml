@@ -54,6 +54,12 @@ sinkhole_answers = ["0.0.0.0", "::"]
 # A user-entered LLM URL may never resolve into these. Put your Kubernetes pod and service CIDRs here
 # (k3s defaults shown) so the settings box can't be used to reach ClickHouse and friends.
 llm_blocked_nets = ["10.42.0.0/16", "10.43.0.0/16"]
+# A user-entered LLM URL must otherwise resolve to a public address: private and CGNAT addresses, and the
+# node's own, are refused so the settings box can't reach your LAN or the node. List the networks (or
+# single /32 addresses) of LLM servers users may enter here. The presets below and LLM_URL may be private
+# (or on the node) without this. The node stays refused inside an allowed subnet; only its own /32 opens
+# it to users, on every port (kubelet, API server), so put an LLM on the node in a preset instead.
+llm_allowed_nets = []
 # Extra one-click presets in the Investigator's AI settings (Ollama, llama.cpp and OpenRouter are built in).
 llm_presets = []
 
