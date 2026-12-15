@@ -74,7 +74,7 @@ part of this repo; any flow exporter and any of the DNS sources above work inste
 | Path | What it is |
 |---|---|
 | `kustomization.yaml`, `*.yaml`, `*.xml` | The base: ClickHouse, workers, Investigator, RITA, NetworkPolicies, and storage claims (cluster default StorageClass). |
-| `example/` | A complete overlay to copy: `site.toml` (**everything specific to one network**: subnets/VLANs, IPv6 prefix IDs, DNS sinkhole answers, local domains, router name, device names, URLs, ingest sources, threat intel, LLM presets) and the `site.sql` + `site.env` that `scripts/render_site.py` generates from it. |
+| `example/` | A complete overlay to copy: `site.toml` (**everything specific to one network**: subnets/VLANs, IPv6 prefix IDs, DNS sinkhole answers, local domains, router name, device names, names and notes for addresses with no MAC, URLs, ingest sources, threat intel, LLM presets) and the `site.sql` + `site.env` that `scripts/render_site.py` generates from it. |
 | `scripts/` | `render_site.py` (site.toml → site.sql + site.env), `vendor-base.sh` (copy this base into an overlay). |
 | `schema.sql` | ClickHouse database (generic; runs after `site.sql`): raw tables, materialized views, rollups (`flows_1h`, `dns_1d`, `device_1d`), dictionaries (VLAN, ASN, device names, DNS answers, threat intel), and the `conn` view. |
 | `ingest.py`, `dns_parsers.py` | The ingest worker: each `[[ingest]]` source in `site.toml` (Loki stream, tailed log file, re-read snapshot file, or AdGuard Home / Pi-hole v6 HTTP API) through a parser (Zeek DNS, net_hostmap, AdGuard Home, Pi-hole/dnsmasq, dnsmasq DHCP leases, Snort AppID, Zeek TLS/SSH/x509) into `dns_raw` / `hostmap_raw` and the AppID and crypto tables. DNS rows without a MAC get one from the leases/hostmap data. |
@@ -370,6 +370,14 @@ the page shows every step: the tool, its arguments, any SQL, and the rows the mo
   which ClickHouse always runs read-only, as the Investigator's `investigator` user (SELECT on netsight
   only, no `url()`/`file()`/`remote()`, capped time and memory). The Investigator also refuses anything but
   one `SELECT`, and table functions that reach outside the database.
+- **Addresses with no MAC** (a VPN tunnel's far end, a cloud relay that forwards internet traffic in, a
+  load balancer's VIP) show as `ip:<address>` and are easy for the model to misread. Name them in
+  `site.toml` `[addresses]`, with an optional one-line `note` (300 characters at most) saying what the
+  address really is, e.g. `"203.0.113.20" = { name = "cloud-relay", note = "forwards internet traffic on
+  tcp/8080 to the nas, masqueraded" }`. The name labels that address everywhere (it wins over
+  `router_name`), and the name and note ride along, as `site_notes`, with any tool result or question
+  that mentions the address, marked as your own configuration rather than data from the network. With a
+  cloud LLM the notes are sent to it like the rest of the results.
 - **Text in your traffic can try to steer the model.** A DNS name or hostname is written by whoever owns
   it. The model is told to treat them as data, but it can still be misled into a wrong answer; that's
   what the steps under each answer are for. A wrong answer is the worst case: nothing it can call
@@ -495,7 +503,8 @@ Read this before exposing the Investigator to anyone.
 ## Upgrading
 
 Pull a newer `main`, then in your overlay re-run `vendor-base.sh` (or move the pinned commit) and
-`render_site.py`, since new settings may appear in `example/site.toml`. Review the `kubectl kustomize`
+`render_site.py`, since new settings may appear in `example/site.toml` and new `netsight_*` functions in
+`site.sql` (an old `site.sql` keeps working, but `[addresses]` names only apply once it's re-rendered). Review the `kubectl kustomize`
 output before committing: a change to `netsight-code` restarts the flow and DNS workers (the flow worker
 holds about 2.5 minutes of records in memory), while Investigator-only changes restart just the
 Investigator. Changing `site.toml` also restarts ingest and the Investigator; changing the ClickHouse

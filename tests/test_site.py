@@ -172,6 +172,77 @@ class TestRender(unittest.TestCase):
                 load_text(text)
 
 
+class TestAddresses(unittest.TestCase):
+    """[addresses]: names (and notes) for addresses with no MAC, by IP."""
+
+    SITE = MINIMAL + textwrap.dedent('''
+        [addresses]
+        "192.168.1.1" = "edge-relay"
+        "::ffff:198.51.100.7" = { name = "cloud-relay", note = "forwards tcp/8080 to the nas, masqueraded" }
+        "2001:DB8:0:0::5" = { name = "v6-peer" }
+        ''')
+
+    def test_load_normalises(self):
+        a = load_text(self.SITE)["addresses"]
+        self.assertEqual(a, {"192.168.1.1": {"name": "edge-relay", "note": ""},
+                             "198.51.100.7": {"name": "cloud-relay", "note": "forwards tcp/8080 to the nas, masqueraded"},
+                             "2001:db8::5": {"name": "v6-peer", "note": ""}})
+        self.assertEqual(load_text(MINIMAL)["addresses"], {})
+
+    def test_render(self):
+        s = load_text(self.SITE)
+        sql, env = rs.render_sql(s), rs.render_env(s)
+        self.assertIn("CAST(['edge-relay', 'cloud-relay', 'v6-peer'], 'Array(String)')", sql)
+        self.assertIn("indexOf(CAST(['ip:192.168.1.1', 'ip:198.51.100.7', 'ip:2001:db8::5'], 'Array(String)'), device_id)", sql)
+        self.assertIn("('::ffff:198.51.100.7', 'cloud-relay', 'forwards tcp/8080 to the nas, masqueraded')", sql)
+        self.assertIn("('2001:db8::5', 'v6-peer', '')", sql)
+        self.assertIn("TRUNCATE TABLE netsight.address_names;", sql)
+        # The listed address is checked before the router (192.168.1.1 is this site's router too).
+        label = sql[sql.index("FUNCTION netsight_device_label"):]
+        self.assertLess(label.index("netsight_address_name(device_id)"), label.index("netsight_is_router(device_id)"))
+        self.assertIn("'ip:192.168.1.1'", sql[sql.index("FUNCTION netsight_is_router"):sql.index("FUNCTION netsight_address_name")])
+        # Defined before the label function that calls it.
+        self.assertLess(sql.index("FUNCTION netsight_address_name"), sql.index("FUNCTION netsight_device_label"))
+        self.assertIn('NETSIGHT_ADDRESSES={"192.168.1.1":{"name":"edge-relay","note":""},', env)
+
+    def test_render_empty(self):
+        sql = rs.render_sql(load_text(MINIMAL))
+        self.assertIn("arrayElement(CAST([], 'Array(String)'), indexOf(CAST([], 'Array(String)'), device_id))", sql)
+        self.assertIn("CREATE TABLE IF NOT EXISTS netsight.address_names", sql)
+        self.assertNotIn("INSERT INTO netsight.address_names", sql)
+        self.assertIn("NETSIGHT_ADDRESSES={}\n", rs.render_env(load_text(MINIMAL)))
+
+    def test_quotes_cannot_break_out(self):
+        s = load_text(MINIMAL + '[addresses]\n"192.0.2.9" = { name = "o\'brien", note = "it\'s a \\\\ relay" }\n')
+        self.assertIn("('::ffff:192.0.2.9', 'o\\'brien', 'it\\'s a \\\\ relay')", rs.render_sql(s))
+
+    def test_rejects(self):
+        bad = {
+            "not an address": '"relay" = "x"',
+            "a network": '"192.0.2.0/24" = "x"',
+            "scoped": '"fe80::1%eth0" = "x"',
+            "duplicate after normalising": '"192.0.2.9" = "a"\n"::FFFF:192.0.2.9" = "b"',
+            "duplicate ipv6 spelling": '"2001:db8::1" = "a"\n"2001:DB8:0::1" = "b"',
+            "empty name": '"192.0.2.9" = " "',
+            "name not a string": '"192.0.2.9" = 5',
+            "table without name": '"192.0.2.9" = { note = "x" }',
+            "unknown key": '"192.0.2.9" = { name = "x", notes = "y" }',
+            "note not a string": '"192.0.2.9" = { name = "x", note = 5 }',
+            "multi-line note": '"192.0.2.9" = { name = "x", note = "a\\nb" }',
+            "control char in note": '"192.0.2.9" = { name = "x", note = "a\\u0007b" }',
+            "control char in name": '"192.0.2.9" = "a\\tb"',
+            "long note": '"192.0.2.9" = { name = "x", note = "' + "n" * 301 + '" }',
+        }
+        for why, body in bad.items():
+            with self.subTest(why), self.assertRaises(rs.SiteError) as cm:
+                load_text(MINIMAL + "[addresses]\n" + body + "\n")
+            self.assertIn("addresses", str(cm.exception))
+        with self.assertRaisesRegex(rs.SiteError, "addresses"):
+            load_text('addresses = ["192.0.2.9"]\n' + MINIMAL)
+        # Exactly 300 characters is fine.
+        load_text(MINIMAL + '[addresses]\n"192.0.2.9" = { name = "x", note = "' + "n" * 300 + '" }\n')
+
+
 @unittest.skipUnless(os.environ.get("NETSIGHT_SITE"), "set NETSIGHT_SITE=<your overlay>/site.toml to check it")
 class TestNoSiteValuesInGenericCode(unittest.TestCase):
     """Everything specific to a deployed network must come from its site.toml, never be written into the base.
@@ -194,6 +265,9 @@ class TestNoSiteValuesInGenericCode(unittest.TestCase):
             if u:
                 host = u.split("//", 1)[1].split("/", 1)[0].split(":", 1)[0]
                 out[host] = re.escape(host)
+        for addr, v in s["addresses"].items():
+            out[addr] = r"(?<![\w.:])" + re.escape(addr) + r"(?![\w:]|\.\d)"
+            out[v["name"]] = r"(?<![A-Za-z0-9])" + re.escape(v["name"]) + r"(?![A-Za-z0-9])"
         for ip in s["sinkholes"]:
             out[ip] = r"(?<![\w.:])" + re.escape(ip) + r"(?![\w:]|\.\d)"
         for n in s["networks"]:

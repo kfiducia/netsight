@@ -14,11 +14,16 @@ CREATE OR REPLACE FUNCTION netsight_dns_resolver AS (ip) -> has([toIPv6('192.168
 CREATE OR REPLACE FUNCTION netsight_dns_listed_resolver AS (ip) -> has([toIPv6('192.168.1.1'), toIPv6('192.168.20.1'), toIPv6('192.168.30.254')], ip);
 -- True for the router's own addresses (devices with no MAC are identified as 'ip:<addr>').
 CREATE OR REPLACE FUNCTION netsight_is_router AS (device_id) -> has(CAST(['ip:192.168.1.1', 'ip:192.168.20.1', 'ip:192.168.30.254'], 'Array(String)'), device_id);
--- Friendly label for a device id: router name, else hand-set/DHCP/DNS name, else the id itself.
+-- Name of an 'ip:<addr>' device id listed in site.toml [addresses]; '' for any other id.
+CREATE OR REPLACE FUNCTION netsight_address_name AS (device_id) ->
+    arrayElement(CAST([], 'Array(String)'), indexOf(CAST([], 'Array(String)'), device_id));
+-- Friendly label for a device id: listed address name, else router name, else hand-set/DHCP/DNS name,
+-- else the id itself.
 CREATE OR REPLACE FUNCTION netsight_device_label AS (device_id, fallback_host) ->
+    if(netsight_address_name(device_id) != '', netsight_address_name(device_id),
     if(netsight_is_router(device_id), 'router',
        netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(device_id),
-           if(fallback_host != '', fallback_host, device_id))));
+           if(fallback_host != '', fallback_host, device_id)))));
 
 -- Subnet -> VLAN (IPv4). IPv6 /64s are learned from the prefix IDs below (schema.sql vlan_dict).
 CREATE TABLE IF NOT EXISTS netsight.vlan_subnets
@@ -58,3 +63,15 @@ CREATE TABLE IF NOT EXISTS netsight.device_names_manual
 ENGINE = MergeTree ORDER BY mac;
 
 TRUNCATE TABLE netsight.device_names_manual;
+
+-- Hand-set names and notes for addresses with no MAC (site.toml [addresses]). IPv4 as IPv4-mapped IPv6,
+-- like every other address column.
+CREATE TABLE IF NOT EXISTS netsight.address_names
+(
+    ip   IPv6,
+    name String,
+    note String
+)
+ENGINE = MergeTree ORDER BY ip;
+
+TRUNCATE TABLE netsight.address_names;

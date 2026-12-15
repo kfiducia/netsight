@@ -2,11 +2,15 @@
 -- Changing an existing table/MV needs an explicit ALTER (CREATE ... IF NOT EXISTS won't touch it).
 --
 -- Generic: nothing here is specific to one network. site.sql (rendered from site.toml by
--- scripts/render_site.py) runs first: it seeds vlan_subnets, vlan_v6_ids and device_names_manual and
--- defines the netsight_* functions used below (netsight_short_host, netsight_dns_blocked,
--- netsight_is_router, netsight_device_label).
+-- scripts/render_site.py) runs first: it seeds vlan_subnets, vlan_v6_ids, device_names_manual and
+-- address_names and defines the netsight_* functions used below (netsight_short_host, netsight_dns_blocked,
+-- netsight_is_router, netsight_address_name, netsight_device_label).
 
 CREATE DATABASE IF NOT EXISTS netsight;
+
+-- Stand-in for a site.sql rendered before netsight_address_name existed: no listed addresses. A current
+-- site.sql has already defined the real one (CREATE OR REPLACE), which this leaves alone.
+CREATE FUNCTION IF NOT EXISTS netsight_address_name AS (device_id) -> '';
 
 -- ── Reference data ────────────────────────────────────────────────────────────────────────
 
@@ -797,13 +801,15 @@ GROUP BY day, vlan, mac, host, server, server_vlan, version, cipher, curve;
 -- One row per flow record, normalised to "local device <-> remote" so every investigation query
 -- sees the same columns. Internet records (in/out) put the home device on the local side; internal
 -- (inter-VLAN) records put the sender on the local side and the receiving device as the remote
--- (rdevice = its MAC, rname = its friendly name). Names come from the live dictionaries.
+-- (rdevice = its MAC, rname = its friendly name). Names come from the live dictionaries; an address listed
+-- in site.toml [addresses] (a local side with no MAC, 'ip:<addr>') is named from there.
 CREATE OR REPLACE VIEW netsight.conn AS
 SELECT
     ts, ts_end, direction,
     if(direction = 'in', dst_mac, src_mac) AS mac,
+    if(netsight_address_name(if(direction = 'in', dst_mac, src_mac)) != '', netsight_address_name(if(direction = 'in', dst_mac, src_mac)),
     netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(if(direction = 'in', dst_mac, src_mac)),
-        if(if(direction = 'in', dst_host, src_host) != '', if(direction = 'in', dst_host, src_host), if(direction = 'in', dst_mac, src_mac)))) AS device,
+        if(if(direction = 'in', dst_host, src_host) != '', if(direction = 'in', dst_host, src_host), if(direction = 'in', dst_mac, src_mac))))) AS device,
     if(direction = 'in', dst_vlan, src_vlan) AS vlan,
     replaceOne(toString(if(direction = 'in', dst_ip, src_ip)), '::ffff:', '') AS local_ip,
     if(direction = 'in', dst_port, src_port) AS local_port,
@@ -826,7 +832,8 @@ UNION ALL
 SELECT
     ts, ts_end, direction,
     src_mac AS mac,
-    netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(src_mac), if(src_host != '', src_host, src_mac))) AS device,
+    if(netsight_address_name(src_mac) != '', netsight_address_name(src_mac),
+    netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(src_mac), if(src_host != '', src_host, src_mac)))) AS device,
     src_vlan AS vlan,
     replaceOne(toString(src_ip), '::ffff:', '') AS local_ip,
     src_port AS local_port,

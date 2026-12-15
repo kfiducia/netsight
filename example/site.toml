@@ -50,6 +50,14 @@ sinkhole_answers = ["0.0.0.0", "::"]
 [devices]
 # "aa:bb:cc:dd:ee:ff" = "nas"
 
+# Names (and an optional note) for addresses with no MAC on your networks, such as a VPN tunnel's far end,
+# a cloud relay or a load balancer's VIP; they'd otherwise show as "ip:<address>". Key: one IPv4 or IPv6
+# address, quoted. A listed address wins over router_name. The note (one line, up to 300 characters) is shown
+# to the Investigator's AI next to that address as your own description, so say what the address really does.
+[addresses]
+# "198.51.100.7" = "vpn-peer"
+# "203.0.113.20" = { name = "cloud-relay", note = "VPS relay: forwards internet traffic on tcp/8080 to the nas, masqueraded (the real source is hidden)" }
+
 [investigator]
 # A user-entered LLM URL may never resolve into these. Put your Kubernetes pod and service CIDRs here
 # (k3s defaults shown) so the settings box can't be used to reach ClickHouse and friends.
