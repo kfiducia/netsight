@@ -503,8 +503,8 @@ Read this before exposing the Investigator to anyone.
 ## Upgrading
 
 Pull a newer `main`, then in your overlay re-run `vendor-base.sh` (or move the pinned commit) and
-`render_site.py`, since new settings may appear in `example/site.toml` and `schema.sql` may call
-`netsight_*` functions only a freshly rendered `site.sql` defines (the netsight-schema Job fails until it is). Review the `kubectl kustomize`
+`render_site.py`, since new settings may appear in `example/site.toml` and new `netsight_*` functions in
+`site.sql` (an old `site.sql` keeps working, but `[addresses]` names only apply once it's re-rendered). Review the `kubectl kustomize`
 output before committing: a change to `netsight-code` restarts the flow and DNS workers (the flow worker
 holds about 2.5 minutes of records in memory), while Investigator-only changes restart just the
 Investigator. Changing `site.toml` also restarts ingest and the Investigator; changing the ClickHouse

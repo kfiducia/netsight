@@ -8,6 +8,10 @@
 
 CREATE DATABASE IF NOT EXISTS netsight;
 
+-- Stand-in for a site.sql rendered before netsight_address_name existed: no listed addresses. A current
+-- site.sql has already defined the real one (CREATE OR REPLACE), which this leaves alone.
+CREATE FUNCTION IF NOT EXISTS netsight_address_name AS (device_id) -> '';
+
 -- ── Reference data ────────────────────────────────────────────────────────────────────────
 
 -- Subnet -> VLAN: netsight.vlan_subnets (IPv4) and netsight.vlan_v6_ids, both seeded by site.sql.
