@@ -2663,15 +2663,16 @@ SQL (the sql tool): ClickHouse, read-only, one SELECT, at most 200 rows. Tables 
 - x509_raw (TLS 1.2 and older only; read with FINAL): fingerprint (= tls_raw.cert_fp), subject, issuer, key_type, key_length, sig_alg, not_after, is_ca."""
 
 
-def ask_tools():
-    return [t for name, (_, t) in ASK_TOOLS.items() if ASK_SQL or name != "sql"]
+def ask_tools(sql=None):
+    sql = ASK_SQL if sql is None else sql
+    return [t for name, (_, t) in ASK_TOOLS.items() if sql or name != "sql"]
 
 
 def ask_system(ctx):
     off = ctx["tz"]
     text = ASK_SYSTEM.format(now=_local(ctx["now"], off), off="%s%02d:%02d" % ("+" if off >= 0 else "-", abs(off) // 60, abs(off) % 60),
-                             sql_pref="; use sql only for what they can't answer" if ASK_SQL else "")
-    return text + (ASK_SQL_HELP.format(tz=off) if ASK_SQL else "")
+                             sql_pref="; use sql only for what they can't answer" if ctx.get("sql", ASK_SQL) else "")
+    return text + (ASK_SQL_HELP.format(tz=off) if ctx.get("sql", ASK_SQL) else "")
 
 
 def _ask_pack(result):
@@ -2706,7 +2707,7 @@ def ask_run_tool(call, ctx, steps):
         if not isinstance(args, dict):
             raise BadRequest("arguments must be a JSON object")
         step["args"] = args
-        if name not in ASK_TOOLS or (name == "sql" and not ASK_SQL):
+        if name not in ASK_TOOLS or (name == "sql" and not ctx.get("sql", ASK_SQL)):
             raise BadRequest(f"no tool named {name[:40]!r}")
         result = ASK_TOOLS[name][0](args, ctx)
         content = _ask_pack(result)
@@ -2844,16 +2845,16 @@ def api_ask(user, body):
             _ask_busy.discard(uid)
 
 
-def _ask(cfg, remote, question, history, tz, user, view=None):
+def _ask(cfg, remote, question, history, tz, user, view=None, sql=None):
     t0 = time.monotonic()
     deadline = t0 + ASK_TIMEOUT_S
-    ctx = {"now": int(time.time()), "tz": tz}
+    ctx = {"now": int(time.time()), "tz": tz, "sql": ASK_SQL if sql is None else sql}
     messages: list[dict] = [{"role": "system", "content": ask_system(ctx)}]
     for h in history:
         messages += [{"role": "user", "content": h["q"]}, {"role": "assistant", "content": h["a"]}]
     messages.append({"role": "user", "content": question + ask_view(view, tz, ctx["now"])})
     steps, tokens, model, answer, turns = [], 0, cfg["model"], "", 0
-    tools = ask_tools()
+    tools = ask_tools(ctx["sql"])
     for turn in range(ASK_MAX_STEPS + 1):
         left = deadline - time.monotonic()
         last = turn == ASK_MAX_STEPS or left < ASK_FINAL_RESERVE_S
@@ -2910,6 +2911,9 @@ if AGENT_API_TOKEN and len(AGENT_API_TOKEN) < 32:
     AGENT_API_TOKEN = ""
 AGENT_LLM_USER = os.environ.get("AGENT_LLM_USER", "")
 AGENT_MAX_BODY = 32768
+# The free-form SQL tool, off for agent requests by default: their text comes from the network, and the fixed
+# queries are enough to investigate an alert. AGENT_SQL=1 offers it (only if ASK_SQL is on too).
+AGENT_SQL = os.environ.get("AGENT_SQL", "0") == "1"
 AGENT_ASSESSMENTS = ("likely_benign", "suspicious", "malicious", "unknown")
 _agent_busy = threading.Lock()
 
@@ -2933,6 +2937,15 @@ def _agent_data(v, limit):
     s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, default=str, separators=(",", ":"))
     s = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", s).replace("<", "\\u003c").replace(">", "\\u003e")
     return s.encode("utf-8", "replace").decode("utf-8")[:limit]
+
+
+def _cut(s, n):
+    """s cut to n characters, never inside a backslash-u escape."""
+    if len(s) <= n:
+        return s
+    s = s[:n]
+    i = s.rfind("\\u", max(0, n - 6))
+    return s[:i] if i >= 0 and len(s) - i < 6 else s
 
 
 def agent_authorized(header):
@@ -2996,24 +3009,37 @@ def api_agent_investigate(body):
     if not cfg:
         raise BadRequest("No LLM configured for agent requests: set AGENT_LLM_USER (a user with saved AI settings) "
                          "or LLM_URL and LLM_MODEL.")
-    remote = check_llm_url(cfg["base_url"])
+    try:
+        remote = check_llm_url(cfg["base_url"])
+    except BadRequest as e:   # names the LLM host and its address: for the log, not the caller
+        log("agent investigate: LLM refused", str(e))
+        raise BadRequest("investigation unavailable: see the investigator log")
     if not _agent_busy.acquire(blocking=False):
         raise Busy("an agent investigation is already running: try again when it finishes")
     try:
-        brief = AGENT_BRIEF.format(alert=_agent_data(alert, 6000), context=_agent_data(context, 8000))
-        out = _ask(cfg, remote, brief, [], 0, "_agent")
+        a_full, c_full = _agent_data(alert, 10**6), _agent_data(context, 10**6)
+        truncated = len(a_full) > 6000 or len(c_full) > 8000
+        brief = AGENT_BRIEF.format(alert=_cut(a_full, 6000), context=_cut(c_full, 8000))
+        out = _ask(cfg, remote, brief, [], 0, "(agent)", sql=AGENT_SQL and ASK_SQL)
+    except Busy:
+        raise
+    except BadRequest as e:   # the LLM's or provider's error text stays in the log
+        log("agent investigate failed", str(e))
+        raise BadRequest("investigation unavailable: see the investigator log")
     finally:
         _agent_busy.release()
     parsed = _agent_parse(out["answer"])
     # Tool names, row counts and whether a call failed. Not the rows, and not the model-written arguments or the
     # database's error text, which can carry row data (an error raised from a value) to the caller.
-    steps = [dict({k: st[k] for k in ("tool", "row_count") if k in st}, failed="error" in st)
+    # The tool name is the model's text too: kept only when it is a real tool.
+    steps = [{"tool": st["tool"] if st.get("tool") in ASK_TOOLS else "unknown",
+              **({"row_count": st["row_count"]} if isinstance(st.get("row_count"), int) else {}), "failed": "error" in st}
              for st in out["steps"] if isinstance(st, dict)]
     result = parsed or {"assessment": "unknown", "summary": out["answer"].strip()[:1500], "evidence": [],
                         "exposure": None, "next_steps": []}
     return dict(result, steps=steps, model=out["model"], remote=out["remote"], ms=out["ms"], turns=out["turns"],
                 structured=parsed is not None,
-                truncated=len(_agent_data(alert, 10**6)) > 6000 or len(_agent_data(context, 10**6)) > 8000)
+                truncated=truncated)
 
 
 ROUTES = {"/api/summary": api_summary, "/api/series": api_series, "/api/sankey": api_sankey,
@@ -3132,6 +3158,7 @@ class Handler(BaseHTTPRequestHandler):
         if not AGENT_API_TOKEN:
             return self.send(404, {"error": "no such endpoint"})
         if not agent_authorized(self.headers.get("Authorization")):
+            log("agent API: bad or missing token from", self.client_address[0])
             return self.send(401, {"error": "bad or missing agent token"})
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
             return self.send(415, {"error": "send application/json"})

@@ -158,6 +158,25 @@ class AgentApi(unittest.TestCase):
             self.assertEqual(c.getresponse().status, 400)
             c.close()
 
+    def test_no_sql_by_default_and_names_checked(self):
+        script = Script({"content": None, "tool_calls": [call("secret-host.example", {}), call("sql", {"query": "SELECT 1"}, "c2")]},
+                        {"content": json.dumps(CONCLUSION)})
+        with mock.patch.object(server, "agent_llm_config", lambda: CFG), \
+             mock.patch.object(server, "check_llm_url", lambda url: False), \
+             mock.patch.object(server, "llm_complete", script), mock.patch.object(server, "ASK_SQL", True):
+            out = server.api_agent_investigate({"alert": ALERT})
+        self.assertNotIn("sql", [t["function"]["name"] for t in script.requests[0]["tools"]])
+        self.assertEqual(out["steps"], [{"tool": "unknown", "failed": True}, {"tool": "sql", "failed": True}])
+
+    def test_llm_errors_stay_in_the_log(self):
+        def refuse(url):
+            raise server.BadRequest("LLM host llm.example resolves to 192.0.2.5, inside the cluster")
+        with mock.patch.object(server, "agent_llm_config", lambda: CFG), mock.patch.object(server, "check_llm_url", refuse):
+            with self.assertRaises(server.BadRequest) as e:
+                server.api_agent_investigate({"alert": ALERT})
+        self.assertNotIn("192.0.2.5", str(e.exception))
+        self.assertEqual(server._cut("ab\\u003c", 4), "ab")
+
     def test_parse(self):
         self.assertIsNone(server._agent_parse("no json"))
         self.assertEqual(server._agent_parse('{"assessment":"weird","summary":"s"}')["assessment"], "unknown")

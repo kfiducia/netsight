@@ -390,13 +390,15 @@ be reachable from where it came from, and whether the destination runs what the 
   `Authorization: Bearer <token>`. The auth proxy's user header doesn't open this path, and the token
   doesn't open the rest of the API. With no token set, the endpoint answers 404.
 - **Which model:** `AGENT_LLM_USER`'s saved AI settings, else the deployment default `LLM_URL`/`LLM_MODEL`
-  (never settings saved with no user name).
+  (never settings saved with no user name). Only the fixed queries are offered, not the free-form SQL tool:
+  `AGENT_SQL=1` adds it (when `ASK_SQL` is on). Errors from the LLM go to the investigator log; the caller
+  gets "investigation unavailable". Generate the token with `openssl rand -hex 32`.
   The same tool-calling requirement as Ask applies. One investigation runs at a time (a second gets 503).
 - **Request:** `{"alert": {…the alert's fields…}, "context": "what the caller already knows"}` (32 KB at
   most). Both are wrapped as data in the brief, never as instructions. Allow `ASK_TIMEOUT_S` (240 s) plus a
   margin before timing out.
 - **Response:** `{assessment: likely_benign|suspicious|malicious|unknown, summary, evidence[], exposure,
-  next_steps[], steps[], structured, truncated}`. `steps` lists each tool the model ran, its row count and
+  next_steps[], steps[], structured, truncated, model, remote}`. `steps` lists each tool the model ran, its row count and
   whether it failed: not the rows, the arguments or error text. `structured: false` means the model didn't
   answer in the asked-for form, and `summary` holds its raw text. `truncated` means the alert or context was
   cut to fit the brief.
