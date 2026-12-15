@@ -8,13 +8,14 @@
 site.toml lives in your overlay (example/ is one), next to the files it renders, not in this repo.
 
 site.sql   runs before schema.sql (netsight-schema Job). Seeds the reference tables (networks, IPv6
-           prefix IDs, hand-set device names) and defines the netsight_* SQL functions that the
+           prefix IDs, hand-set device and address names) and defines the netsight_* SQL functions that the
            schema, Investigator and dashboards call instead of hard-coding site values:
              netsight_short_host(name)        strip the local DNS suffixes
              netsight_dns_blocked(answers)    did the blocker answer this lookup with a sinkhole?
              netsight_dns_resolver(ip)        is this a DNS server devices are meant to use?
              netsight_is_router(device_id)    is this 'ip:<addr>' one of the router's own addresses?
-             netsight_device_label(id, host)  friendly name, or router_name for the router
+             netsight_address_name(id)        name of an 'ip:<addr>' id listed in [addresses], else ''
+             netsight_device_label(id, host)  friendly name: a listed address's, router_name, or the device's
 site.env   KEY=VALUE settings for the workers and the Investigator (ConfigMap netsight-site, envFrom).
 
 Stdlib only (tomllib, Python 3.11+).
@@ -139,6 +140,8 @@ def load(path):
             raise SiteError(f"devices: name for {mac} must be a non-empty string")
         devices[m] = dname.strip()
 
+    addresses = load_addresses(raw.get("addresses", {}))
+
     blocked = []
     for c in _list(inv, "llm_blocked_nets"):
         try:
@@ -170,10 +173,61 @@ def load(path):
 
     return {"router_name": router_name, "local_domains": domains, "sinkholes": sinkholes,
             "resolvers": resolvers, "resolver_iids": iids,
-            "networks": networks, "devices": devices, "llm_blocked_nets": blocked,
+            "networks": networks, "devices": devices, "addresses": addresses, "llm_blocked_nets": blocked,
             "llm_allowed_nets": allowed,
             "llm_presets": presets, "ingest": load_ingest(raw.get("ingest", [])),
             "intel": load_intel(raw.get("intel", {})), **urls}
+
+
+NOTE_MAX = 300
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def address_id(a):
+    """An address as netsight spells it in an 'ip:<addr>' device id (schema.sql: the address with ClickHouse's
+    '::ffff:' prefix removed): IPv4 dotted, IPv6 in compressed lowercase form."""
+    return str(a)
+
+
+def load_addresses(table):
+    """[addresses]: IP address -> "name" or { name = "...", note = "..." }, for addresses with no MAC on the
+    LAN (a tunnel's far end, a relay, a VIP). Returns {normalised address: {"name", "note"}}."""
+    if not isinstance(table, dict):
+        raise SiteError('addresses: use a table like [addresses] "192.0.2.10" = "relay"')
+    out = {}
+    for key, v in table.items():
+        try:
+            if "%" in key:   # a scoped address (fe80::1%eth0) never appears in flow records
+                raise ValueError("scope id")
+            ip = ipaddress.ip_address(key.strip())
+        except ValueError:
+            raise SiteError(f"addresses: {key!r} is not an IP address (one address, no /prefix)")
+        if ip.version == 6 and ip.ipv4_mapped:   # ::ffff:192.0.2.1 is stored and shown as 192.0.2.1
+            ip = ip.ipv4_mapped
+        addr = address_id(ip)
+        if isinstance(v, str):
+            name, note = v, ""
+        elif isinstance(v, dict):
+            extra = set(v) - {"name", "note"}
+            if extra:
+                raise SiteError(f"addresses: {key}: unknown keys {sorted(extra)} (use name and note)")
+            name, note = v.get("name"), v.get("note", "")
+        else:
+            raise SiteError(f'addresses: {key} must be a name, or {{ name = "...", note = "..." }}')
+        if not isinstance(name, str) or not name.strip():
+            raise SiteError(f"addresses: name for {key} must be a non-empty string")
+        if CONTROL_RE.search(name):
+            raise SiteError(f"addresses: name for {key} can't contain control characters")
+        if not isinstance(note, str):
+            raise SiteError(f"addresses: note for {key} must be a string")
+        if CONTROL_RE.search(note):
+            raise SiteError(f"addresses: note for {key} must be one line, without control characters")
+        if len(note.strip()) > NOTE_MAX:
+            raise SiteError(f"addresses: note for {key} is {len(note.strip())} characters; keep it to {NOTE_MAX}")
+        if addr in out:
+            raise SiteError(f"addresses: {addr} is listed twice ({key!r} is the same address)")
+        out[addr] = {"name": name.strip(), "note": note.strip()}
+    return out
 
 
 INGEST_KEYS = {"name", "source", "parser", "path", "selector", "interval", "tz", "hold", "lag",
@@ -264,6 +318,8 @@ def render_sql(s):
     else:
         short = "name"
     routers = ["ip:" + n["router"] for n in s["networks"]]
+    addr_ids = ["ip:" + a for a in s["addresses"]]
+    addr_names = [v["name"] for v in s["addresses"].values()]
     out += [
         "-- Device name without the local DNS suffix.",
         f"CREATE OR REPLACE FUNCTION netsight_short_host AS (name) -> {short};",
@@ -276,11 +332,16 @@ def render_sql(s):
         f"CREATE OR REPLACE FUNCTION netsight_dns_listed_resolver AS (ip) -> {dns_resolver_sql(s, lenient=False)};",
         "-- True for the router's own addresses (devices with no MAC are identified as 'ip:<addr>').",
         f"CREATE OR REPLACE FUNCTION netsight_is_router AS (device_id) -> has({sql_str_array(routers)}, device_id);",
-        "-- Friendly label for a device id: router name, else hand-set/DHCP/DNS name, else the id itself.",
+        "-- Name of an 'ip:<addr>' device id listed in site.toml [addresses]; '' for any other id.",
+        "CREATE OR REPLACE FUNCTION netsight_address_name AS (device_id) ->",
+        f"    arrayElement({sql_str_array(addr_names)}, indexOf({sql_str_array(addr_ids)}, device_id));",
+        "-- Friendly label for a device id: listed address name, else router name, else hand-set/DHCP/DNS name,",
+        "-- else the id itself.",
         "CREATE OR REPLACE FUNCTION netsight_device_label AS (device_id, fallback_host) ->",
+        "    if(netsight_address_name(device_id) != '', netsight_address_name(device_id),",
         f"    if(netsight_is_router(device_id), {sql_str(s['router_name'])},",
         "       netsight_short_host(dictGetOrDefault('netsight.mac_name', 'host', tuple(device_id),",
-        "           if(fallback_host != '', fallback_host, device_id))));",
+        "           if(fallback_host != '', fallback_host, device_id)))));",
         "",
     ]
 
@@ -332,6 +393,24 @@ def render_sql(s):
     if s["devices"]:
         out += ["INSERT INTO netsight.device_names_manual VALUES",
                 rows([(sql_str(m), sql_str(n)) for m, n in s["devices"].items()]) + ";"]
+    out += [
+        "",
+        "-- Hand-set names and notes for addresses with no MAC (site.toml [addresses]). IPv4 as IPv4-mapped IPv6,",
+        "-- like every other address column.",
+        "CREATE TABLE IF NOT EXISTS netsight.address_names",
+        "(",
+        "    ip   IPv6,",
+        "    name String,",
+        "    note String",
+        ")",
+        "ENGINE = MergeTree ORDER BY ip;",
+        "",
+        "TRUNCATE TABLE netsight.address_names;",
+    ]
+    if s["addresses"]:
+        v6 = lambda a: str(ipaddress.ip_address(a)) if ":" in a else "::ffff:" + a  # noqa: E731
+        out += ["INSERT INTO netsight.address_names VALUES",
+                rows([(sql_str(v6(a)), sql_str(v["name"]), sql_str(v["note"])) for a, v in s["addresses"].items()]) + ";"]
     return "\n".join(out) + "\n"
 
 
@@ -348,6 +427,8 @@ def render_env(s):
         "NETSIGHT_LLM_PRESETS": json.dumps(s["llm_presets"], separators=(",", ":")),
         "NETSIGHT_INGEST": json.dumps(s["ingest"], separators=(",", ":")),
         "NETSIGHT_INTEL": json.dumps(s["intel"], separators=(",", ":")),
+        # [addresses], for the Investigator: names and the owner's notes the LLM sees next to those addresses.
+        "NETSIGHT_ADDRESSES": json.dumps(s["addresses"], separators=(",", ":")),
     }
     for k, v in env.items():
         if "\n" in v:
