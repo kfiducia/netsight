@@ -93,6 +93,7 @@ admins (kubectl exec/port-forward to ClickHouse is full database access, per the
 | Network text to the LLM | Fenced as data (`api_explain`, `server.py:2310-2314`; `AGENT_BRIEF` and `_agent_data`, `server.py:2920-2939`); tools are read-only |
 | Workers to ClickHouse | `writer` user limited to `netsight.*` plus function/dictionary rights (`users.xml:37-48`); credentials sent only to `CH_URL` as headers (`chauth.py:21-27`) |
 | Pods to ClickHouse | `clickhouse-ingress` admits netsight pods and Grafana (`base.yaml:16-31`); `rita-clickhouse-ingress` (`rita.yaml:86-96`); `default` user only from localhost (`users.xml:31-36`); start refused on empty passwords (`clickhouse.yaml:40-47`, `rita.yaml:49-57`) |
+| Pods to RITA's ClickHouse | `rita-clickhouse-ingress` admits any pod in the namespace (`rita.yaml:95`); `rita` has `GRANT ALL ON *.*` from any address, `investigator` has `SELECT ON *.*` with profile `rita_reader` (`readonly=2`, only `max_execution_time` constrained) and shares the main database's investigator password Secret (`rita/rita-users.xml`); the Investigator only sends fixed SQL there (`api_rita`, `server.py:1417-1430`) |
 | Static files | Path resolved and confined to `STATIC_DIR`/`VENDOR_DIR` (`server.py:3201-3215`); also behind `authenticate` |
 | Supply chain at pod start | goflow2 binary pinned by sha256 (`workers.yaml:72-90`) |
 
@@ -111,17 +112,22 @@ admins (kubectl exec/port-forward to ClickHouse is full database access, per the
 5. Nothing the Investigator runs for a user or the model writes to ClickHouse or calls a table function
    that reaches outside the database; `grafana` and `investigator` cannot raise `max_execution_time`
    past 300 s, `max_memory_usage` or `max_concurrent_queries_for_user` (`users.xml:17-28`). `readonly=2`
-   lets them change other settings.
+   lets them change other settings. These limits hold for the main database only: on RITA's
+   ClickHouse, `investigator` can change every setting but `max_execution_time` (`rita/rita-users.xml`).
 6. A user-entered LLM URL never connects to loopback, link-local, multicast, unspecified, reserved or
    `LLM_BLOCKED_NETS` addresses, including via DNS rebinding or redirects (`tests/test_llm_pinning.py`).
    LAN addresses are allowed for a LAN LLM. Known exceptions today: the README says the in-app check is
-   what keeps users away from the node's IP, but it doesn't refuse it (open question 9).
+   what keeps users away from the node's IP, but it doesn't refuse it (open question 9). On a dual-stack
+   cluster (whether any install is one is unverified), the automatic blocks and the default
+   `LLM_BLOCKED_NETS` are IPv4 only (`server.py:85-86`, `98`, `102`), ULA `fc00::/7` isn't reserved
+   and NAT64 `64:ff9b::/96` isn't unwrapped; the egress policy's `0.0.0.0/0` rule is IPv4 only too.
 7. A saved API key is only ever sent to the origin it was saved for, and never returned to a browser
    except as a hint of its last 4 characters (`server.py:2025-2026`, `2038`).
 8. Network-derived text, and text one user enters for others (label names and network names, whose
    patterns allow `<`, `>` and quotes, `server.py:1512-1514`), is never rendered as HTML or script
-   without escaping, in the Investigator or in generated dashboards. Believed to hold, not traced through every render path; encoded by
-   `tests/test_security.py`.
+   without escaping, in the Investigator or in generated dashboards. Believed to hold, not traced
+   through every render path. `tests/test_security.py` covers the generated dashboard tooltips only;
+   the Investigator's rendering (`esc()` before `innerHTML` in `app.js`) is untested.
 9. Error responses don't carry ClickHouse, Loki or LLM error bodies or stack traces to the client
    (`Handler.run`, `server.py:3113-3125`; `ch`, `server.py:234-237`), except the first line of a
    ClickHouse error for the model's own SQL (`server.py:2541-2547`). Known exceptions today (Low): an
@@ -131,7 +137,9 @@ admins (kubectl exec/port-forward to ClickHouse is full database access, per the
    (`server.py:3026-3028`). Also, `resolve_llm_url`'s errors say what a hostname resolves to, a DNS
    oracle for internal names (`server.py:1922`, `1930`).
 10. Features that send data off the network are off by default (`INTEL_PROVIDER` falls back to `none`,
-    `server.py:123-130`; agent API off; no default LLM).
+    `server.py:123-130`; `render_site.py` defaults `[intel]` to `none`, `scripts/render_site.py:221`;
+    the example overlay picks `lists`, which stays on the network, `example/site.toml:68`; agent API
+    off; no default LLM).
 11. All pods run non-root with all capabilities dropped and no service-account token. Known exceptions
     today: the Investigator's `own-data` init container runs as root with `CHOWN`, `DAC_OVERRIDE` and
     `FOWNER` (`investigator.yaml:43-54`). Related: the CSP allows `style-src 'unsafe-inline'`
@@ -142,6 +150,8 @@ Tests that encode these: `tests/test_auth.py`, `tests/test_agent_api.py`, `tests
 `tests/test_labels.py`.
 
 ## Reportable Findings and Severity Context
+
+The severity lists below are the author's guidance derived from the code, not an owner decision.
 
 A finding is real when an attacker in the "attacker-controlled inputs" list gains something they did
 not already have. The most realistic remote attacker is someone who controls a domain name or other
@@ -191,13 +201,15 @@ Only what the owner has documented:
   (`server.py:3257-3259`).
 - `ask_sql_text`'s table-function deny-list is not exhaustive by design; the ClickHouse grants are the
   control. With `CH_USER=default` (demo only) that control is absent.
-- Load is bounded globally, not per user: `CH_MAX_CONCURRENT`/`LLM_MAX_CONCURRENT` semaphores
+- Proposed, pending owner (conflicts with the Medium "unbounded request handling" line): load is
+  bounded globally, not per user: `CH_MAX_CONCURRENT`/`LLM_MAX_CONCURRENT` semaphores
   (`server.py:75-76`), one Ask per user and one agent investigation at a time.
 - Ingest API sources can be set to skip TLS verification (`verify_tls = false`, silently) or send a
   password over plain HTTP (logged as a warning) (`ingest.py:382-388`); redirects are never followed
   (`ingest.py:383-384`).
-- The flow collector has no exporter allow-list: `flow2ch.py` stores whatever goflow2 decodes.
-- "What is it?" answers are cached by LLM URL, model and item, with no user or API-key part
+- The flow collector has no exporter allow-list: `flow2ch.py` stores whatever goflow2 decodes
+  (whether that is accepted: open question 1).
+- Proposed, pending owner: "What is it?" answers are cached by LLM URL, model and item, with no user or API-key part
   (`_explain_cache` key, `server.py:2304`): users with the same URL and model share answers.
 
 ## Open questions for the owner
