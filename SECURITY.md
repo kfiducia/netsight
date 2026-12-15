@@ -83,11 +83,11 @@ admins (kubectl exec/port-forward to ClickHouse is full database access, per the
 | Network to Investigator | `investigator-ingress` admits only the proxy's namespace (`investigator.yaml:110-121`); CNI must enforce it |
 | Proxy to Investigator (identity) | `Handler.authenticate` (`investigator/server.py:3076-3091`): optional `AUTH_PROXY_SECRET` in `X-Netsight-Proxy-Secret` (constant-time), single `AUTH_USER_HEADER` value, `AUTH_USER_PATTERN`, `REQUIRE_USER` |
 | Browser to state-changing POST | `do_POST` (`server.py:3137-3142`): `Sec-Fetch-Site` must be same-origin/none, `Content-Type: application/json`; body size caps (`server.py:3143-3153`) |
-| Agent caller to agent API | `agent_post` / `agent_authorized` (`server.py:3156-3176`, `2951-2960`): off unless `AGENT_API_TOKEN` (32+ chars, `server.py:2908-2911`); bearer compared constant-time; response omits rows, tool arguments and DB errors (`server.py:3031-3042`) |
+| Agent caller to agent API | `agent_post` / `agent_authorized` (`server.py:3156-3176`, `2951-2960`): off unless `AGENT_API_TOKEN` (32+ chars, `server.py:2908-2911`); bearer compared constant-time; response omits rows, tool arguments and DB errors (`server.py:3031-3042`). The token is still read access to Netsight through the model's answer (README "Agent API"): `summary`/`evidence` are the model's own text, and the caller's alert/context steers it |
 | Signed-in user to shared labels/network names | `_require_label_editor` (`server.py:1618-1620`) when `LABEL_EDITORS` is set |
 | User input to SQL | Typed ClickHouse query parameters (`Q.p`, `server.py:284-291`; `ch`, `server.py:218-239`); filter keys allow-listed (`FILTERS`, `server.py:142-169`) |
-| Model-written SQL (Ask) | HTTP GET so ClickHouse runs it read-only, row/time caps (`ch_readonly`, `server.py:2529-2555`); `investigator` user grants (`users.xml:58-66`). `ask_sql_text` (`server.py:2509-2526`) is for clear errors only, per its comment (`server.py:2501-2503`) |
-| User-entered LLM URL to cluster (SSRF) | `resolve_llm_url` (`server.py:1901-1938`): refuses loopback, link-local, reserved, `LLM_BLOCKED_NETS` and pod/API /16s (`server.py:85-115`); connection pinned to checked addresses, no redirects or proxies, size and time caps (`_pinned_post`, `server.py:1978-2012`); second wall `investigator-egress` (`investigator.yaml:127-149`) |
+| Model-written SQL (Ask) | HTTP GET so ClickHouse runs it read-only, row/time caps (`ch_readonly`, `server.py:2529-2555`); `investigator` user grants (`users.xml:58-66`). `ask_sql_text` (`server.py:2509-2526`) is for clear errors only, per its docstring and comment (`server.py:2510-2511`, `2501-2503`) |
+| User-entered LLM URL to cluster (SSRF) | `resolve_llm_url` (`server.py:1901-1938`): refuses loopback, link-local, multicast, unspecified, reserved and `LLM_BLOCKED_NETS` (`server.py:1928-1930`, `85-86`), plus /16s around the API service and pod address when `LLM_BLOCKED_NETS` is unset (`_cluster_nets`, `server.py:89-115`; no manifest sets `POD_IP`). Private/LAN addresses and the node's IP are not refused; connection pinned to checked addresses, no redirects or proxies, size and time caps (`_pinned_post`, `server.py:1978-2012`); second wall `investigator-egress` allows `0.0.0.0/0` except the k3s pod/service /16s (`investigator.yaml:146-149`) |
 | Saved API key to other hosts | Key kept only when the origin is unchanged (`api_settings_save`, `server.py:2061-2067`); never returned, only a hint (`server.py:2029-2039`); scrubbed from errors (`server.py:2096-2097`) |
 | Network text to the browser | `esc()` before `innerHTML` (`investigator/app.js:88`); CSP without inline script, `frame-ancestors 'none'` (`server.py:3066-3069`), nosniff and other headers on every response (`server.py:3096-3111`); vendored ECharts pinned by SRI (`investigator/index.html:11`) |
 | Network text to the LLM | Fenced as data (`api_explain`, `server.py:2310-2314`; `AGENT_BRIEF` and `_agent_data`, `server.py:2920-2939`); tools are read-only |
@@ -104,22 +104,33 @@ admins (kubectl exec/port-forward to ClickHouse is full database access, per the
 2. When `AUTH_PROXY_SECRET` is set, no request without it is served on the user-header path.
 3. The agent API is unreachable (404) without a configured token, and the agent token never opens the
    user API, nor the user header the agent API (`server.py:3129-3130`, `3158-3162`).
-4. No value from a request is interpolated into SQL; values travel as typed parameters.
+4. No value from a request is interpolated into SQL; values travel as typed parameters. Believed to hold,
+   not traced through every query; encoded by `tests/test_labels.py` (`test_rule_values_are_parameters_not_sql`).
 5. Nothing the Investigator runs for a user or the model writes to ClickHouse or calls a table function
-   that reaches outside the database; `grafana` and `investigator` cannot raise their limits
-   (`users.xml:17-28`).
-6. A user-entered LLM URL never connects to loopback, link-local, reserved or cluster ranges, including
-   via DNS rebinding or redirects (`tests/test_llm_pinning.py`).
+   that reaches outside the database; `grafana` and `investigator` cannot raise `max_execution_time`
+   past 300 s, `max_memory_usage` or `max_concurrent_queries_for_user` (`users.xml:17-28`). `readonly=2`
+   lets them change other settings.
+6. A user-entered LLM URL never connects to loopback, link-local, multicast, unspecified, reserved or
+   `LLM_BLOCKED_NETS` addresses, including via DNS rebinding or redirects (`tests/test_llm_pinning.py`).
+   LAN addresses and the node's IP are allowed by design (a LAN LLM); neither the app nor the egress
+   policy refuses them.
 7. A saved API key is only ever sent to the origin it was saved for, and never returned to a browser.
 8. Network-derived text is never rendered as HTML or script without escaping, in the Investigator or in
-   generated dashboards (`tests/test_security.py`).
+   generated dashboards. Believed to hold, not traced through every render path; encoded by
+   `tests/test_security.py`.
 9. Error responses don't carry ClickHouse, Loki or LLM error bodies or stack traces to the client
    (`Handler.run`, `server.py:3113-3125`; `ch`, `server.py:234-237`), except the first line of a
-   ClickHouse error for the model's own SQL (`server.py:2541-2547`).
+   ClickHouse error for the model's own SQL (`server.py:2541-2547`). Known exceptions today (Low): an
+   LLM provider's HTTP status and its error message, cut to 240 characters with the key scrubbed, reach
+   the user (`llm_complete`, `server.py:2108-2125`; `Handler.run`, `3119-3120`), a small status/message
+   oracle toward LAN hosts a user can point the LLM URL at. The agent API keeps these in the log
+   (`server.py:3026-3028`).
 10. Features that send data off the network are off by default (`INTEL_PROVIDER` falls back to `none`,
     `server.py:123-130`; agent API off; no default LLM).
-11. All pods run non-root with all capabilities dropped and no service-account token; the only root
-    step is the Investigator's `own-data` init container (`investigator.yaml:43-54`).
+11. All pods run non-root with all capabilities dropped and no service-account token. Known exceptions
+    today: the Investigator's `own-data` init container runs as root with `CHOWN`, `DAC_OVERRIDE` and
+    `FOWNER` (`investigator.yaml:43-54`). Related: the CSP allows `style-src 'unsafe-inline'`
+    (`server.py:3067`).
 
 Tests that encode these: `tests/test_auth.py`, `tests/test_agent_api.py`, `tests/test_llm_pinning.py`,
 `tests/test_ask.py` (`SqlTest`), `tests/test_chauth.py`, `tests/test_security.py`,
@@ -138,16 +149,15 @@ text a device's traffic carries: they never sign in, but their text reaches the 
   into the cluster or node; code execution in a worker from flow, DNS or log data; a saved API key
   sent to a host other than its own.
 - **Medium:** CSRF on a POST route; a non-editor changing labels or network names when
-  `LABEL_EDITORS` is set; the agent API returning rows, tool arguments or DB error text; one user
+  `LABEL_EDITORS` is set; the agent API returning rows, tool arguments or DB error text beyond what the
+  model writes into its answer (the answer itself is read access by design); one user
   reading or changing another user's LLM settings; unbounded request or response handling that can
   exhaust the pod.
-- **Low:** information in logs readable only by cluster admins; issues needing a non-default,
-  documented-as-unsafe setting.
+- **Low (proposed, pending owner):** information in logs readable only by cluster admins; issues
+  needing a non-default, documented-as-unsafe setting.
 
 Context that lowers severity: a deployment where the CNI doesn't enforce NetworkPolicy and no
-`AUTH_PROXY_SECRET` is set is a documented misconfiguration (README "Security"). Every signed-in user
-already sees all traffic data: there is no per-user data isolation, so "user A can query data user B
-also sees" is not a finding.
+`AUTH_PROXY_SECRET` is set is a documented misconfiguration (README "Security").
 
 ## Out of Scope, Exclusions, and Accepted Risk
 
@@ -164,8 +174,9 @@ Only what the owner has documented:
 - API keys stored in plain text in `settings.json` (mode 0600) on the Investigator volume, so volume
   backups contain them (README "Security"; `server.py:1875-1882`).
 - `LABEL_EDITORS` unset lets every signed-in user edit shared labels (README "Security").
-- The node's own IP (kubelet, API server) is outside the egress policy's exceptions; the in-app LLM URL
-  check is the control there (README "Security").
+- The node's own IP (kubelet, API server) is outside the egress policy's exceptions (README
+  "Security"). The README calls the in-app LLM URL check the control there, but that check doesn't
+  refuse the node's IP or other LAN addresses (see invariant 6 and open question 9).
 - Whoever can sign in as `AGENT_LLM_USER` can repoint agent requests at another model (README "Agent
   API").
 - `kubectl exec`/`port-forward` RBAC on the ClickHouse pod equals full database access (README
@@ -180,8 +191,9 @@ Only what the owner has documented:
   control. With `CH_USER=default` (demo only) that control is absent.
 - Load is bounded globally, not per user: `CH_MAX_CONCURRENT`/`LLM_MAX_CONCURRENT` semaphores
   (`server.py:75-76`), one Ask per user and one agent investigation at a time.
-- Ingest API sources can be set to skip TLS verification or send a password over plain HTTP (operator
-  choice, logged as a warning, `ingest.py:382-388`); redirects are never followed (`ingest.py:383-384`).
+- Ingest API sources can be set to skip TLS verification (`verify_tls = false`, silently) or send a
+  password over plain HTTP (logged as a warning) (`ingest.py:382-388`); redirects are never followed
+  (`ingest.py:383-384`).
 - The flow collector has no exporter allow-list: `flow2ch.py` stores whatever goflow2 decodes.
 
 ## Open questions for the owner
@@ -194,13 +206,18 @@ Only what the owner has documented:
 3. `investigator.yaml:1-8` says the Investigator trusts `X-authentik-username` and that the
    `investigator` ClickHouse user is password-less from any pod; `users.xml:58-66` and
    `server.py:65` say otherwise (password required; header configurable). Stale comment to fix?
-4. The `rita-hourly` export only reads `netsight` but runs as `writer` (`rita.yaml:132-133`). Intended,
-   or should it use a read-only user?
+4. The `rita-hourly` export only reads `netsight` but runs as `writer`, because an hour's export can
+   outlast the readers' time cap (`rita.yaml:131-133`). Worth a dedicated read-only user with a longer
+   cap instead?
 5. RITA's ClickHouse is pinned to `24.1.6` (`rita.yaml:48`) while the main one runs 26.8 LTS. Is the
    older release still supported upstream, and are its CVEs in scope?
 6. Workers, ClickHouse and RITA have no egress NetworkPolicy, and the `flows` pod's metrics port 8080 has
    no ingress policy. Accepted, or to be tightened?
 7. Is more than one signed-in user a supported setup in which user-vs-user issues (another user's LLM
    settings, label editing) should be rated as above, or is a single trusted household assumed?
+   Proposed, pending owner: every signed-in user sees all traffic data (no per-user isolation), so
+   "user A can query data user B also sees" would not be a finding.
 8. Is any install's auth proxy expected to face the internet? Unknown; it changes how reachable an
    authentication bypass is.
+9. Should the LLM URL check refuse the node's IP (and optionally private ranges unless allowed), or is a
+   signed-in user reaching LAN/node HTTP services through it accepted risk?
