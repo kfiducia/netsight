@@ -75,6 +75,8 @@ spec:
             - {name: STATIC_DIR, value: /app/static}
             - {name: VENDOR_DIR, value: /app/vendor}
             - {name: SETTINGS_FILE, value: /data/settings.json}
+            # The node's address: a user-entered LLM URL may not reach it (kubelet, API server).
+            - {name: NODE_IP, valueFrom: {fieldRef: {fieldPath: status.hostIP}}}
             # Optional fallback LLM for users who haven't saved their own (local model, no key):
             # - {name: LLM_URL, value: "http://<host>:11434/v1"}
             # - {name: LLM_MODEL, value: "llama3.1:8b"}

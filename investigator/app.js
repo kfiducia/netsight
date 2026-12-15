@@ -1146,7 +1146,7 @@ async function openSettings() {
       <div id="llm-status" class="small"></div>
     </form>
     ${s.source === "default" ? '<p class="dim small">Currently using the deployment default (LLM_URL). Saving here overrides it for you.</p>' : ""}
-    <p class="dim small">The URL must be the API base (ending in <code>/v1</code> for Ollama and llama.cpp); the app calls <code>{base}/chat/completions</code>. Addresses inside the cluster are refused.</p>`;
+    <p class="dim small">The URL must be the API base (ending in <code>/v1</code> for Ollama and llama.cpp); the app calls <code>{base}/chat/completions</code>. Addresses inside the cluster, the node and private (LAN) addresses are refused unless your site allows them (<code>llm_allowed_nets</code>); the site's presets always work.</p>`;
   const f = document.getElementById("llmform"), status = document.getElementById("llm-status");
   const note = (remote) => (document.getElementById("remote-note").innerHTML = remote
     ? '<p class="warn">This is a cloud API. Each “What is it?” sends that item\'s hostnames, IPs, device names and traffic volumes to it, and each Ask sends your question and the results of every query the model runs (device names, hostnames, DNS lookups, traffic).</p>' : "");

@@ -145,6 +145,12 @@ def load(path):
             blocked.append(str(ipaddress.ip_network(c, strict=True)))
         except ValueError:
             raise SiteError(f"investigator.llm_blocked_nets: {c!r} is not a network")
+    allowed = []
+    for c in _list(inv, "llm_allowed_nets"):
+        try:
+            allowed.append(str(ipaddress.ip_network(c, strict=True)))
+        except ValueError:
+            raise SiteError(f"investigator.llm_allowed_nets: {c!r} is not a network")
     presets = []
     for p in inv.get("llm_presets", []):
         if not isinstance(p, dict) or not all(isinstance(p.get(k), str) and p.get(k) for k in ("label", "url", "model")):
@@ -165,6 +171,7 @@ def load(path):
     return {"router_name": router_name, "local_domains": domains, "sinkholes": sinkholes,
             "resolvers": resolvers, "resolver_iids": iids,
             "networks": networks, "devices": devices, "llm_blocked_nets": blocked,
+            "llm_allowed_nets": allowed,
             "llm_presets": presets, "ingest": load_ingest(raw.get("ingest", [])),
             "intel": load_intel(raw.get("intel", {})), **urls}
 
@@ -336,6 +343,8 @@ def render_env(s):
         "NETSIGHT_GRAFANA_URL": s["grafana_url"],
         # Empty = the Investigator's built-in default (k3s pod/service CIDRs), never "block nothing".
         "LLM_BLOCKED_NETS": ",".join(s["llm_blocked_nets"]),
+        # Empty = users' LLM URLs must be public addresses (the site's presets may still be private).
+        "LLM_ALLOWED_NETS": ",".join(s["llm_allowed_nets"]),
         "NETSIGHT_LLM_PRESETS": json.dumps(s["llm_presets"], separators=(",", ":")),
         "NETSIGHT_INGEST": json.dumps(s["ingest"], separators=(",", ":")),
         "NETSIGHT_INTEL": json.dumps(s["intel"], separators=(",", ":")),

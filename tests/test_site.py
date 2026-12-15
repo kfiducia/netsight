@@ -110,6 +110,13 @@ class TestRender(unittest.TestCase):
                            capture_output=True, text=True, env=env)
         self.assertEqual(r.stdout.strip(), "2", r.stderr)
 
+    def test_llm_allowed_nets(self):
+        self.assertIn("LLM_ALLOWED_NETS=\n", rs.render_env(load_text(MINIMAL)))
+        s = load_text(MINIMAL + '[investigator]\nllm_allowed_nets = ["192.0.2.10/32", "2001:db8::/64"]\n')
+        self.assertIn("LLM_ALLOWED_NETS=192.0.2.10/32,2001:db8::/64\n", rs.render_env(s))
+        with self.assertRaisesRegex(rs.SiteError, "llm_allowed_nets"):
+            load_text(MINIMAL + '[investigator]\nllm_allowed_nets = ["192.0.2.10/24"]\n')
+
     def test_router_defaults(self):
         s = load_text("""
             networks = [{ name = "A", ipv4 = "10.0.0.0/24" }, { name = "VIP", ipv4 = "10.9.9.9/32" }]

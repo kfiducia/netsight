@@ -459,12 +459,16 @@ Read this before exposing the Investigator to anyone.
   network names. Default: every signed-in user.
 - **AI settings.** Each user's API key is stored in plain text in `settings.json` (mode 0600) on the
   Investigator's volume, so volume backups contain it. A saved key is only ever sent to the server it was
-  saved for: changing the URL's host drops it. User-entered AI URLs can't reach the cluster: loopback,
-  link-local, `LLM_BLOCKED_NETS` (default: k3s's pod and service ranges) and the pod's and the API
-  service's own /16s are refused, and the call connects only to the addresses that were checked. Set
-  `LLM_BLOCKED_NETS` to your cluster's pod and service CIDRs if they aren't k3s's; setting it also
-  turns off the automatic /16s, which you need if your pod network overlaps your LAN (e.g. Calico's
-  192.168.0.0/16) and your LLM is on the LAN.
+  saved for: changing the URL's host drops it. User-entered AI URLs can't reach the cluster, the node
+  or your LAN: loopback, link-local, `LLM_BLOCKED_NETS` (default: k3s's pod and service ranges) and the
+  pod's and the API service's own /16s are always refused, and so are private (RFC 1918, ULA), CGNAT
+  and other non-public addresses and the node's own address (`NODE_IP`, set from `status.hostIP`),
+  unless `llm_allowed_nets` in `site.toml` (`LLM_ALLOWED_NETS`) lists them. The site's `llm_presets`
+  and `LLM_URL` may be on the LAN without it (same scheme, host and port only). IPv4 addresses inside
+  IPv6 ones (mapped, NAT64, 6to4, Teredo) are checked too, every resolved address must pass, and the
+  call connects only to the addresses that were checked. Set `LLM_BLOCKED_NETS` to your cluster's pod
+  and service CIDRs if they aren't k3s's; setting it also turns off the automatic /16s, which you need
+  if your pod network overlaps your LAN (e.g. Calico's 192.168.0.0/16) and your LLM is on the LAN.
 - **ClickHouse** users have passwords (the Secret above); `default` has none but only answers inside
   the ClickHouse pod (the dictionaries and `kubectl exec ... clickhouse-client` use it; so does
   `kubectl port-forward`, so treat those RBAC rights as full database access). `grafana` and
@@ -478,8 +482,9 @@ Read this before exposing the Investigator to anyone.
 - **The Investigator's egress** is limited by NetworkPolicy to cluster DNS, its ClickHouse servers, the
   `monitoring` namespace (Loki) and anything outside the cluster's pod/service CIDRs (`10.42.0.0/16`,
   `10.43.0.0/16` for k3s; patch `investigator-egress` in your overlay for other clusters). That wall is
-  against other pods: the node's own IP (kubelet, API server) is outside those ranges and stays
-  reachable, so the in-app LLM URL check is what keeps a user away from it.
+  against other pods: the node's own IP (kubelet, API server) and your LAN are outside those ranges and
+  stay reachable by the pod, so the in-app LLM URL check (private addresses and `NODE_IP` refused) is
+  what keeps a user away from them.
 
 ## Upgrading
 
