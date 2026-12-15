@@ -84,7 +84,7 @@ class AgentApi(unittest.TestCase):
                         {"content": "```json\n" + json.dumps(CONCLUSION) + "\n```"})
         rows = {"by": "ip", "filter": "ip", "rows": [{"key": "198.51.100.7", "down": 1, "up": 2, "first": 1, "last": 2}]}
         with mock.patch.object(server, "AGENT_API_TOKEN", TOKEN), \
-             mock.patch.object(server, "llm_config", lambda user: CFG), \
+             mock.patch.object(server, "agent_llm_config", lambda: CFG), \
              mock.patch.object(server, "check_llm_url", lambda url: False), \
              mock.patch.object(server, "llm_complete", script), \
              mock.patch.object(server, "api_group", lambda qs: rows):
@@ -93,9 +93,9 @@ class AgentApi(unittest.TestCase):
         self.assertEqual(out["assessment"], "suspicious")
         self.assertEqual(out["exposure"], CONCLUSION["exposure"])
         self.assertTrue(out["structured"])
-        self.assertEqual(out["steps"], [{"tool": "top", "args": {"by": "ip", "since": "4d"}, "row_count": 1}]
-                         if "row_count" in out["steps"][0] else [{"tool": "top", "args": {"by": "ip", "since": "4d"}}])
-        self.assertNotIn("rows", json.dumps(out["steps"]), "tool rows never leave")
+        self.assertEqual([{k: v for k, v in s.items() if k != "row_count"} for s in out["steps"]], [{"tool": "top", "failed": False}])
+        self.assertNotIn("198.51.100.7", json.dumps(out["steps"]), "no rows, arguments or error text in steps")
+        self.assertFalse(out["truncated"])
         # The brief carries the alert and context as data: a value can't close the block it sits in.
         brief = script.requests[0]["messages"][-1]["content"]
         self.assertIn("<alert>", brief)
@@ -106,7 +106,7 @@ class AgentApi(unittest.TestCase):
     def test_unstructured_answer_and_bad_input(self):
         script = Script({"content": "I could not tell."})
         with mock.patch.object(server, "AGENT_API_TOKEN", TOKEN), \
-             mock.patch.object(server, "llm_config", lambda user: CFG), \
+             mock.patch.object(server, "agent_llm_config", lambda: CFG), \
              mock.patch.object(server, "check_llm_url", lambda url: False), \
              mock.patch.object(server, "llm_complete", script):
             status, out = self.post({"alert": ALERT}, f"Bearer {TOKEN}")
@@ -116,7 +116,7 @@ class AgentApi(unittest.TestCase):
             self.assertEqual(self.post({"alert": ALERT, "pad": "x" * 40000}, f"Bearer {TOKEN}")[0], 413)
 
     def test_one_at_a_time(self):
-        with mock.patch.object(server, "llm_config", lambda user: CFG), \
+        with mock.patch.object(server, "agent_llm_config", lambda: CFG), \
              mock.patch.object(server, "check_llm_url", lambda url: False):
             server._agent_busy.acquire()
             try:
@@ -124,6 +124,39 @@ class AgentApi(unittest.TestCase):
                     server.api_agent_investigate({"alert": ALERT})
             finally:
                 server._agent_busy.release()
+
+    def test_steps_carry_no_error_text(self):
+        # A database error can quote a value (an error raised from a row): only "failed" goes back.
+        script = Script({"content": None, "tool_calls": [call("top", {"by": "ip"})]}, {"content": json.dumps(CONCLUSION)})
+        def boom(qs):
+            raise server.BadRequest("query failed: secret-host.example")
+        with mock.patch.object(server, "agent_llm_config", lambda: CFG), \
+             mock.patch.object(server, "check_llm_url", lambda url: False), \
+             mock.patch.object(server, "llm_complete", script), mock.patch.object(server, "api_group", boom):
+            out = server.api_agent_investigate({"alert": ALERT, "context": "x" * 9000})
+        self.assertEqual(out["steps"], [{"tool": "top", "failed": True}])
+        self.assertNotIn("secret-host", json.dumps(out["steps"]))
+        self.assertTrue(out["truncated"])
+
+    def test_model_choice(self):
+        # AGENT_LLM_USER unset: the deployment default only, never settings saved with no user name.
+        seen = []
+        with mock.patch.object(server, "AGENT_LLM_USER", ""), mock.patch.object(server, "LLM_URL", ""), \
+             mock.patch.object(server, "LLM_MODEL", ""), mock.patch.object(server, "llm_config", lambda u: seen.append(u) or CFG):
+            with self.assertRaises(server.BadRequest):
+                server.api_agent_investigate({"alert": ALERT})
+        self.assertEqual(seen, [], "no saved settings consulted")
+
+    def test_bearer_scheme_and_nesting(self):
+        with mock.patch.object(server, "AGENT_API_TOKEN", TOKEN):
+            self.assertTrue(server.agent_authorized(f"bearer {TOKEN}"))
+            self.assertFalse(server.agent_authorized(f"Basic {TOKEN}"))
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            data = b"[" * 20000
+            c.request("POST", "/api/agent/investigate", body=data, headers={"Content-Type": "application/json",
+                      "Content-Length": str(len(data)), "Authorization": f"Bearer {TOKEN}"})
+            self.assertEqual(c.getresponse().status, 400)
+            c.close()
 
     def test_parse(self):
         self.assertIsNone(server._agent_parse("no json"))

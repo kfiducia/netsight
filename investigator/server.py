@@ -2905,6 +2905,9 @@ def _ask(cfg, remote, question, history, tz, user, view=None):
 # The alert and context in the request come from the network (hostnames, URLs, payload names), so they are
 # wrapped as data and the brief says so; nothing the model can call changes anything (same tools as Ask).
 AGENT_API_TOKEN = os.environ.get("AGENT_API_TOKEN", "")
+if AGENT_API_TOKEN and len(AGENT_API_TOKEN) < 32:
+    log("AGENT_API_TOKEN is shorter than 32 characters: the agent API stays off")
+    AGENT_API_TOKEN = ""
 AGENT_LLM_USER = os.environ.get("AGENT_LLM_USER", "")
 AGENT_MAX_BODY = 32768
 AGENT_ASSESSMENTS = ("likely_benign", "suspicious", "malicious", "unknown")
@@ -2936,10 +2939,22 @@ def agent_authorized(header):
     """True when the request carries the configured agent token. Always False when AGENT_API_TOKEN is unset."""
     if not AGENT_API_TOKEN:
         return False
-    prefix = "Bearer "
-    if not isinstance(header, str) or not header.startswith(prefix):
+    if not isinstance(header, str):
         return False
-    return secrets.compare_digest(header[len(prefix):].strip().encode(), AGENT_API_TOKEN.encode())
+    scheme, _, token = header.strip().partition(" ")
+    if scheme.lower() != "bearer":   # the scheme is case-insensitive (RFC 7235)
+        return False
+    return secrets.compare_digest(token.strip().encode(), AGENT_API_TOKEN.encode())
+
+
+def agent_llm_config():
+    """AGENT_LLM_USER's saved settings, else the deployment default. Never the settings saved under no user name
+    (llm_config(None) reads those first)."""
+    if AGENT_LLM_USER:
+        return llm_config(AGENT_LLM_USER)
+    if LLM_URL and LLM_MODEL:
+        return {"base_url": LLM_URL, "model": LLM_MODEL, "api_key": "", "source": "default"}
+    return None
 
 
 def _agent_parse(answer):
@@ -2977,7 +2992,7 @@ def api_agent_investigate(body):
     context = body.get("context", "")
     if not isinstance(context, str):
         raise BadRequest("context must be text")
-    cfg = llm_config(AGENT_LLM_USER or None)
+    cfg = agent_llm_config()
     if not cfg:
         raise BadRequest("No LLM configured for agent requests: set AGENT_LLM_USER (a user with saved AI settings) "
                          "or LLM_URL and LLM_MODEL.")
@@ -2990,12 +3005,15 @@ def api_agent_investigate(body):
     finally:
         _agent_busy.release()
     parsed = _agent_parse(out["answer"])
-    # Tool names and arguments only: the rows stay here.
-    steps = [{k: st[k] for k in ("tool", "args", "row_count", "error") if k in st} for st in out["steps"] if isinstance(st, dict)]
+    # Tool names, row counts and whether a call failed. Not the rows, and not the model-written arguments or the
+    # database's error text, which can carry row data (an error raised from a value) to the caller.
+    steps = [dict({k: st[k] for k in ("tool", "row_count") if k in st}, failed="error" in st)
+             for st in out["steps"] if isinstance(st, dict)]
     result = parsed or {"assessment": "unknown", "summary": out["answer"].strip()[:1500], "evidence": [],
                         "exposure": None, "next_steps": []}
     return dict(result, steps=steps, model=out["model"], remote=out["remote"], ms=out["ms"], turns=out["turns"],
-                structured=parsed is not None)
+                structured=parsed is not None,
+                truncated=len(_agent_data(alert, 10**6)) > 6000 or len(_agent_data(context, 10**6)) > 8000)
 
 
 ROUTES = {"/api/summary": api_summary, "/api/series": api_series, "/api/sankey": api_sankey,
@@ -3126,7 +3144,7 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}")
             if not isinstance(body, dict):
                 raise ValueError
-        except ValueError:
+        except (ValueError, RecursionError):   # RecursionError: a deeply nested body
             return self.send(400, {"error": "bad JSON body"})
         return self.run("_agent", url.path, api_agent_investigate, body)
 

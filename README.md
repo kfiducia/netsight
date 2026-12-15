@@ -384,21 +384,28 @@ such as an alert console or a SOAR agent, ask Netsight to investigate one alert.
 loop with an investigation brief: what each address really is (a device, a router, or a tunnel, relay or NAT
 address hiding the sender), the traffic between the two ends, whether the path the traffic arrived on should
 be reachable from where it came from, and whether the destination runs what the alert targets.
-- **Turning it on:** set `AGENT_API_TOKEN` (from a Secret; any long random string) on the Investigator, and
+- **Turning it on:** set `AGENT_API_TOKEN` (from a Secret; a random string of at least 32 characters, or the
+  endpoint stays off) on the Investigator, and
   admit the caller in the `investigator-ingress` NetworkPolicy (patch it in your overlay). The caller sends
   `Authorization: Bearer <token>`. The auth proxy's user header doesn't open this path, and the token
   doesn't open the rest of the API. With no token set, the endpoint answers 404.
-- **Which model:** `AGENT_LLM_USER`'s saved AI settings, else the deployment default `LLM_URL`/`LLM_MODEL`.
+- **Which model:** `AGENT_LLM_USER`'s saved AI settings, else the deployment default `LLM_URL`/`LLM_MODEL`
+  (never settings saved with no user name).
   The same tool-calling requirement as Ask applies. One investigation runs at a time (a second gets 503).
 - **Request:** `{"alert": {…the alert's fields…}, "context": "what the caller already knows"}` (32 KB at
   most). Both are wrapped as data in the brief, never as instructions. Allow `ASK_TIMEOUT_S` (240 s) plus a
   margin before timing out.
 - **Response:** `{assessment: likely_benign|suspicious|malicious|unknown, summary, evidence[], exposure,
-  next_steps[], steps[], structured}`. `steps` lists each tool the model ran, its arguments and row count,
-  **never the rows**: the caller learns what Netsight concluded, not the traffic records behind it.
-  `structured: false` means the model didn't answer in the asked-for form, and `summary` holds its raw text.
-- **What leaves the network:** to the caller, the conclusion (which can quote addresses, names and counts
-  the model saw). To the LLM, as with Ask: nothing if it's on your network.
+  next_steps[], steps[], structured, truncated}`. `steps` lists each tool the model ran, its row count and
+  whether it failed: not the rows, the arguments or error text. `structured: false` means the model didn't
+  answer in the asked-for form, and `summary` holds its raw text. `truncated` means the alert or context was
+  cut to fit the brief.
+- **What leaves the network:** to the caller, the conclusion. It's written by the model, which can read
+  anything Ask can, so it can quote addresses, names, lookups and counts. Text in the alert can try to
+  steer what it quotes, just as text in your traffic can steer Ask. Treat the token as read access to
+  Netsight, and don't post conclusions anywhere outsiders read. To the LLM, as with Ask: nothing if it's on
+  your network. The `lookup` tool looks addresses up with your `[intel]` provider (cytr.io unless you chose
+  `lists` or `none`), as the "What is it?" panel does.
 
 ## Trying it with demo data
 
@@ -439,8 +446,9 @@ Read this before exposing the Investigator to anyone.
     refuses requests that carry the header twice.
   - User names must match `AUTH_USER_PATTERN` (default: letters, digits and `. _ @ + -`, up to 128
     characters). Widen it if your logins contain spaces or non-ASCII letters.
-- **The agent API** (`AGENT_API_TOKEN`) is a second way in, by bearer token instead of the proxy. Keep the
-  token in a Secret, admit only the caller in NetworkPolicy, and leave it unset if nothing calls it.
+- **The agent API** (`AGENT_API_TOKEN`) is a second way in, by bearer token instead of the proxy, with read
+  access to everything Ask can see (through the model's answer). Keep the token in a Secret, admit only the
+  caller in NetworkPolicy, and leave it unset if nothing calls it.
 - **`LABEL_EDITORS`** (comma-separated user names) limits who can change the shared traffic labels and
   network names. Default: every signed-in user.
 - **AI settings.** Each user's API key is stored in plain text in `settings.json` (mode 0600) on the
