@@ -78,6 +78,10 @@ spec:
             # Optional fallback LLM for users who haven't saved their own (local model, no key):
             # - {name: LLM_URL, value: "http://<host>:11434/v1"}
             # - {name: LLM_MODEL, value: "llama3.1:8b"}
+            # Optional agent API (POST /api/agent/investigate, see the README): a security tool on your network asks
+            # Netsight to investigate an alert. Off unless the token is set; also admit the caller in investigator-ingress.
+            # - {name: AGENT_API_TOKEN, valueFrom: {secretKeyRef: {name: netsight-agent-api, key: token}}}
+            # - {name: AGENT_LLM_USER, value: "<a user whose saved AI settings agent requests use>"}
           ports: [{containerPort: 8080}]
           readinessProbe:
             httpGet: {path: /healthz, port: 8080}
