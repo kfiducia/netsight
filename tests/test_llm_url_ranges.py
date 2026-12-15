@@ -31,16 +31,20 @@ class RangesTest(unittest.TestCase):
                    mock.patch.object(server, "NODE_IPS", []),
                    mock.patch.object(server, "LLM_URL", ""),
                    mock.patch.object(server, "LLM_PRESETS", []),
-                   mock.patch.object(server, "log", lambda *a: None)]
+                   mock.patch.object(server, "log", lambda *a: self.logs.append(" ".join(map(str, a))))]
+        self.logs = []
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
 
     def refused(self, *addrs, url="https://llm.example.com/v1"):
+        """Asserts the URL is refused; returns the logged reason (the user only sees a generic message)."""
+        self.logs.clear()
         with resolving_to(*addrs):
             with self.assertRaises(server.BadRequest) as cm:
                 server.resolve_llm_url(url)
-        return str(cm.exception)
+        self.last_error = str(cm.exception)
+        return " ".join(self.logs)
 
     def accepted(self, *addrs, url="https://llm.example.com/v1"):
         with resolving_to(*addrs):
@@ -86,9 +90,31 @@ class RangesTest(unittest.TestCase):
         """DNS rebinding: one public and one private answer is refused, not filtered."""
         self.refused(PUBLIC, "192.168.0.10")
 
-    def test_error_does_not_reveal_the_address(self):
-        msg = self.refused("172.16.0.5")
-        self.assertNotIn("172.16.0.5", msg)
+    def test_error_reveals_neither_address_nor_reason(self):
+        answers = {}
+        for a in ("172.16.0.5", "10.43.0.1", "127.0.0.1"):
+            self.refused(a)
+            self.assertNotIn(a, self.last_error)
+            answers[a] = self.last_error
+        self.assertEqual(len(set(answers.values())), 1, "one message for every refusal reason")
+        with mock.patch.object(server, "NODE_IPS", [ipaddress.ip_address(PUBLIC)]):
+            self.refused(PUBLIC)
+            self.assertEqual(self.last_error, answers["127.0.0.1"])
+
+    def test_node_and_cluster_inside_ipv6_forms(self):
+        with mock.patch.object(server, "NODE_IPS", [ipaddress.ip_address(PUBLIC)]):
+            self.assertIn("node", self.refused("::ffff:" + PUBLIC))
+            self.refused("2002:5db8:d822::1")   # 6to4 of the node (the 6to4 range itself isn't public either)
+        with mock.patch.object(server, "LLM_PRESETS", [{"label": "lan", "url": "https://llm.example.com/v1", "model": "m"}]):
+            # The operator waiver never opens the cluster, in any form.
+            self.assertIn("cluster", self.refused("::ffff:10.43.0.1"))
+            self.assertIn("cluster", self.refused("2002:a2b:1::1"))   # 6to4 of a cluster IP
+            with mock.patch.object(server, "NODE_IPS", [ipaddress.ip_address("10.0.0.2")]):
+                self.accepted("::ffff:10.0.0.2")   # the operator's own URL may be on the node
+
+    def test_manifest_sets_node_ip(self):
+        with open(os.path.join(REPO_ROOT, "investigator.yaml")) as fh:
+            self.assertIn("{name: NODE_IP, valueFrom: {fieldRef: {fieldPath: status.hostIPs}}}", fh.read())
 
     def test_allow_list_permits_lan_llm(self):
         with mock.patch.object(server, "LLM_ALLOWED_NETS", nets("192.168.0.0/24")):

@@ -2008,9 +2008,12 @@ def resolve_llm_url(url):
         a = ipaddress.ip_address(info[4][0].split("%")[0])
         why = llm_address_refusal(a, operator)
         if why:
-            # The address goes to the log only: in the answer it would tell a user what internal names resolve to.
+            # The address and the reason go to the log only: in the answer they'd tell a user what internal
+            # names exist and where they point.
             log("llm url refused:", host, str(a), why)
-            raise BadRequest(f"LLM host {host} resolves to {why}, which Netsight doesn't connect to")
+            raise BadRequest(f"LLM host {host} resolves to an address Netsight doesn't connect to (inside the "
+                             "cluster, the node, private or reserved; private LAN addresses need the operator's "
+                             "llm_allowed_nets, and the investigator log says which)")
         leaves_home = leaves_home or ((a.version == 6 and a.ipv4_mapped) or a).is_global
     # Every resolved address passed; connect only to these (in order, as create_connection would), never
     # to a fresh lookup.
