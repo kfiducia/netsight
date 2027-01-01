@@ -21,7 +21,7 @@ configMapGenerator:
   - name: netsight-schema
     files: [schema.sql]
   - name: netsight-code
-    files: [ingest.py, dns_parsers.py, flow2ch.py, asn_load.py, intel_sync.py, chauth.py]
+    files: [ingest.py, dns_parsers.py, flow2ch.py, asn_load.py, intel_sync.py, chauth.py, download.py]
   - name: netsight-investigator-code
     files: [investigator/server.py]
   - name: netsight-investigator-static

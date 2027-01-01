@@ -15,6 +15,7 @@ import time
 import urllib.parse
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, REPO_ROOT)  # ingest.py imports dns_parsers by name, as on the pod
@@ -343,6 +344,16 @@ class TestSnapshotSource(Captured):
         self.assertEqual([(t, len(rs)) for t, rs in self.inserts], [("netsight.hostmap_raw", 1)])
 
 
+    def test_odd_line_is_skipped(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "hosts.json")
+            with open(path, "w") as fh:
+                for ip in ("192.0.2.300", "192.0.2.5"):
+                    fh.write(json.dumps({"ts": time.time(), "ip": ip, "mac": "02:00:00:00:00:01"}) + "\n")
+            ingest.SnapshotSource({"name": "h", "source": "snapshot", "parser": "net_hostmap", "path": path}).step()
+        self.assertEqual([[r["ip"] for r in rs] for _, rs in self.inserts], [["::ffff:192.0.2.5"]])
+
+
 class TestMacFill(Captured):
     def test_only_ip_only_parsers_are_filled(self):
         ingest.insert(dp.ZeekDNS("z"), [dp.dns_row(1765049401, "10.0.0.2", "a.example", "A", "NOERROR", [], "z")])
@@ -381,6 +392,54 @@ class TestLokiSource(Captured):
         self.assertAlmostEqual(src.pos, calls[1][1] / 1e9, places=3)     # partial page: whole window done
         self.assertEqual(sum(len(rs) for _, rs in self.inserts), ingest.PAGE + 1)
         self.assertTrue(all(r["client_mac"] == "aa:bb:cc:dd:ee:01" for _, rs in self.inserts for r in rs))
+
+
+    def test_odd_line_does_not_hold_up_the_rest(self):
+        good = json.loads(GOLDEN["dns"][0][0])
+        now = time.time()
+        lines = [json.dumps({**good, "ts": now - 60, **change}) for change in
+                 ({}, {"id.orig_h": "192.0.2.300"}, {"id.resp_h": "dns"}, {"ts": now + 30 * 86400}, {"trans_id": 70000}, {})]
+        body = json.dumps({"data": {"result": [{"values": [[str(int((now - 60) * 1e9)), line] for line in lines]}]}})
+        self.cursor_ms = int((now - 3600) * 1000)
+        src = ingest.LokiSource({"name": "netsight_dns", "source": "loki", "parser": "zeek_dns"})
+        with mock.patch.object(ingest, "http", lambda *a, **kw: body.encode()):
+            src.step()
+        self.assertEqual([len(rs) for _, rs in self.inserts], [2])
+
+
+class TestRowValues(unittest.TestCase):
+    """Every parser hands ClickHouse an address and a time it can store, or skips the line."""
+
+    def test_as_v6(self):
+        self.assertEqual([dp.as_v6(a) for a in ("", "192.0.2.1", "2001:db8::1", "fe80::1%eth0")],
+                         ["::", "::ffff:192.0.2.1", "2001:db8::1", "fe80::1"])
+        for bad in ("192.0.2.300", "192.0.2", "nas", "x:y"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                dp.as_v6(bad)
+
+    def test_row_times(self):
+        now = time.time()
+        line = {"uid": "C1", "id.orig_h": "192.0.2.1", "id.resp_h": "192.0.2.2", "id.resp_p": 443, "fingerprint": "f",
+                "ip": "192.0.2.1", "mac": "02:00:00:00:00:01", "src": "192.0.2.1", "dst": "192.0.2.2", "app": "X"}
+        for name in ("zeek_dns", "zeek_ssl", "zeek_ssh", "zeek_x509", "zeek_smb", "net_hostmap", "snort_appid",
+                     "snort_appstats"):
+            parser = dp.PARSERS[name]("s")
+            self.assertEqual(len(parser.feed(json.dumps(dict(line, ts=now + 60)))), 1)
+            for ts in (now + 30 * 86400, -5, float("nan")):
+                with self.subTest(parser=name, ts=ts), self.assertRaises(ValueError):
+                    parser.feed(json.dumps(dict(line, ts=ts)))
+
+    def test_dnsmasq_client(self):
+        p = dp.Dnsmasq("s")
+        rows = feed_all(p, ["Dec  6 19:30:01 dnsmasq[1]: query[A] a.example from 192.0.2.1\n",
+                            "Dec  6 19:30:01 dnsmasq[1]: query[A] b.example from nas\n",
+                            "Dec  6 19:30:09 dnsmasq[1]: query[A] c.example from 192.0.2.1\n"])
+        self.assertEqual([r["query"] for r in rows], ["a.example", "c.example"])
+
+    def test_resume_ignores_rows_ahead_of_now(self):
+        for table, sql in ingest.CURSORS.items():
+            with self.subTest(table):
+                self.assertIn("ts <= now()", sql)
 
 
 class TestConfig(unittest.TestCase):

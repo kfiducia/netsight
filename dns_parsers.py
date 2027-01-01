@@ -34,13 +34,23 @@ QTYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT",
 
 
 def as_v6(ip):
+    """An address as ClickHouse's IPv6 type takes it ('' -> ::). ValueError if it isn't one."""
     if not ip:
         return "::"
+    ip = ip.split("%")[0]   # fe80::1%eth0: the column has no room for the zone
+    ipaddress.ip_address(ip)
     return ip if ":" in ip else "::ffff:" + ip
 
 
 def ts_str(epoch):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(epoch)) + f".{int((epoch % 1) * 1000):03d}"
+
+
+def row_ts(epoch):
+    """ts_str() for a record's own time. ValueError unless it is a real time, at most a day ahead of now."""
+    if not 0 < epoch < time.time() + 86400:
+        raise ValueError(f"ts {epoch} out of range")
+    return ts_str(epoch)
 
 
 def synth_uid(*parts):
@@ -52,7 +62,7 @@ def dns_row(ts, client_ip, query, qtype, rcode, answers, sensor, *, uid=None, tr
             client_host="", server_ip="", proto="udp", rejected=False, rtt=0.0):
     query = (query or "").lower().rstrip(".")
     return {
-        "ts": ts_str(ts), "uid": uid or synth_uid(sensor, f"{ts:.3f}", client_ip, query, qtype),
+        "ts": row_ts(ts), "uid": uid or synth_uid(sensor, f"{ts:.3f}", client_ip, query, qtype),
         "trans_id": int(trans_id), "client_ip": as_v6(client_ip), "client_mac": (client_mac or "").lower(),
         "client_host": client_host or "", "server_ip": as_v6(server_ip), "proto": proto, "query": query,
         "qtype": qtype, "rcode": rcode, "answers": [str(a) for a in answers], "rejected": bool(rejected),
@@ -95,9 +105,9 @@ class ZeekDNS(Parser):
         # exact even for rotating IPv6 privacy addresses; the forwarder's hostmap MAC is the fallback.
         mac = d.get("orig_l2_addr") or d.get("id.orig_h_mac") or ""
         return [{
-            "ts": ts_str(float(d.get("ts", 0))),
+            "ts": row_ts(float(d.get("ts", 0))),
             "uid": d.get("uid", ""),
-            "trans_id": int(d.get("trans_id") or 0),
+            "trans_id": _u(d.get("trans_id"), 65535),
             "client_ip": as_v6(d.get("id.orig_h", "")),
             "client_mac": mac.lower(),
             "client_host": d.get("id.orig_h_host") or "",
@@ -114,10 +124,7 @@ class ZeekDNS(Parser):
 
 
 def _zeek_ts(d):
-    ts = float(d.get("ts") or 0)
-    if not 0 < ts < 4e9:
-        raise ValueError(f"ts {ts} out of range")
-    return ts_str(ts)
+    return row_ts(float(d.get("ts") or 0))
 
 
 def _zeek_client(d):
@@ -291,7 +298,7 @@ class NetHostmap(Parser):
         d = json.loads(line)
         if not d.get("ip") or not d.get("mac"):
             return []
-        return [{"ts": ts_str(float(d.get("ts", 0)))[:19], "ip": as_v6(d["ip"]), "mac": d["mac"].lower(),
+        return [{"ts": row_ts(float(d.get("ts", 0)))[:19], "ip": as_v6(d["ip"]), "mac": d["mac"].lower(),
                  "host": d.get("host") or ""}]
 
 
@@ -558,6 +565,8 @@ class Dnsmasq(Parser):
         msg, serial = m.group("msg"), m.group("serial")
         q = QUERY_RE.match(msg)
         if q:
+            if not _is_ip(q.group("client")):
+                return out   # not raised: `out` holds other lookups that just finished
             if serial is not None and serial in self.by_serial:   # serial reused: the old one is over
                 out.append(self._finish(self.by_serial[serial]))
             name = q.group("name").lower()
@@ -662,10 +671,7 @@ class SnortAppId(Parser):
         app = str(d.get("app") or "").strip()
         if not app or not d.get("src") or not d.get("dst"):
             return []
-        ts = _record_time(d)
-        if not 0 < ts < 4e9:
-            raise ValueError(f"ts {ts} out of range")
-        return [{"ts": ts_str(ts), "src_ip": _ip(d["src"]), "dst_ip": _ip(d["dst"]),
+        return [{"ts": row_ts(_record_time(d)), "src_ip": _ip(d["src"]), "dst_ip": _ip(d["dst"]),
                  "src_port": _u(d.get("sport"), 65535), "dst_port": _u(d.get("dport"), 65535),
                  "proto": _proto(d.get("proto")), "app": app[:100], "events": _u(d.get("events") or 1, 2**32 - 1),
                  "sensor": self.sensor}]
@@ -688,10 +694,7 @@ class SnortAppStats(Parser):
             ts, app, tx, rx = d.get("statTime"), d.get("appName"), d.get("txBytes"), d.get("rxBytes")
         if not ts or not app:
             return []
-        ts = float(ts)
-        if not 0 < ts < 4e9:
-            raise ValueError(f"ts {ts} out of range")
-        return [{"ts": ts_str(ts)[:19], "app": str(app)[:100], "tx_bytes": _u(tx, 2**64 - 1),
+        return [{"ts": row_ts(float(ts))[:19], "app": str(app)[:100], "tx_bytes": _u(tx, 2**64 - 1),
                  "rx_bytes": _u(rx, 2**64 - 1), "rec": synth_uid(self.sensor, line), "sensor": self.sensor}]
 
 

@@ -16,8 +16,8 @@ import urllib.parse
 import urllib.request
 
 CH = os.environ.get("CH_URL", "http://clickhouse.netsight.svc.cluster.local:8123")
-import chauth  # noqa: E402  (CH_USER/CH_PASSWORD on every ClickHouse request)
-chauth.install(CH)
+import chauth  # noqa: E402
+CLICKHOUSE = chauth.opener(CH)  # sends CH_USER/CH_PASSWORD; for ClickHouse requests only
 BATCH = int(os.environ.get("BATCH_ROWS", "5000"))
 FLUSH_S = float(os.environ.get("FLUSH_SECONDS", "5"))
 # Hold each flow this long before inserting. ClickHouse names the remote side (remote_name) at insert
@@ -87,7 +87,7 @@ def insert(rows):
     for attempt in range(10):
         try:
             req = urllib.request.Request(f"{CH}/?{q}", data=body, method="POST")
-            urllib.request.urlopen(req, timeout=120).read()
+            CLICKHOUSE.open(req, timeout=120).read()
             return True
         except Exception as e:
             log(f"insert failed (attempt {attempt + 1}, {len(rows)} rows): {e}")

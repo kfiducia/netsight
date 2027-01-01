@@ -16,8 +16,9 @@ import urllib.parse
 import urllib.request
 
 CH = os.environ.get("CH_URL", "http://clickhouse.netsight.svc.cluster.local:8123")
-import chauth  # noqa: E402  (CH_USER/CH_PASSWORD on every ClickHouse request)
-chauth.install(CH)
+import chauth  # noqa: E402
+import download  # noqa: E402
+CLICKHOUSE = chauth.opener(CH)  # sends CH_USER/CH_PASSWORD; for ClickHouse requests only
 SRC = os.environ.get("ASN_URL", "https://iptoasn.com/data/ip2asn-combined.tsv.gz")
 MIN_PREFIXES = int(os.environ.get("MIN_PREFIXES", "200000"))  # sanity floor before swapping in
 
@@ -29,7 +30,7 @@ def log(*a):
 def ch(sql, data=None):
     url = f"{CH}/?" + urllib.parse.urlencode({"query": sql})
     req = urllib.request.Request(url, data=data, method="POST")
-    with urllib.request.urlopen(req, timeout=600) as r:
+    with CLICKHOUSE.open(req, timeout=600) as r:
         return r.read().decode()
 
 
@@ -37,7 +38,7 @@ def main():
     log(f"downloading {SRC}")
     # iptoasn's CDN 403s the default Python-urllib User-Agent.
     req = urllib.request.Request(SRC, headers={"User-Agent": "netsight-asn/1.0 (+homelab daily refresh)"})
-    raw = urllib.request.urlopen(req, timeout=300).read()
+    raw = download.urlopen(req, timeout=300).read()
     rows = []
     with gzip.open(io.BytesIO(raw), "rt", encoding="utf-8", errors="replace") as f:
         for line in f:

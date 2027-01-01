@@ -23,8 +23,9 @@ import urllib.parse
 import urllib.request
 
 CH = os.environ.get("CH_URL", "http://clickhouse.netsight.svc.cluster.local:8123")
-import chauth  # noqa: E402  (CH_USER/CH_PASSWORD on every ClickHouse request)
-chauth.install(CH)
+import chauth  # noqa: E402
+import download  # noqa: E402
+CLICKHOUSE = chauth.opener(CH)  # sends CH_USER/CH_PASSWORD; for ClickHouse requests only
 MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN", "6000"))
 # Small batches + a fast timeout: large cold bulk calls used to crash cytr.io's Worker and stall ~60s. Now
 # over-budget items come back as error "deferred" (skipped below, so they're retried next run instead
@@ -107,13 +108,13 @@ def load_config():
 
 
 def urlopen_ch(req, timeout):
-    """urlopen that rides out a new pod's first moments: k3s admits a fresh pod through the
+    """CLICKHOUSE.open that rides out a new pod's first moments: k3s admits a fresh pod through the
     clickhouse-ingress NetworkPolicy only shortly after it starts, and until then its connections are
     REJECTed ("Connection refused"). That killed the first pod of most runs. Verified 2026-11-20 with
     a probe pod: its first connect is refused, the next one 0.5s later succeeds."""
     for attempt in range(10):
         try:
-            return urllib.request.urlopen(req, timeout=timeout)
+            return CLICKHOUSE.open(req, timeout=timeout)
         except urllib.error.URLError as e:
             if not isinstance(e.reason, ConnectionRefusedError) or attempt == 9:
                 raise
@@ -164,7 +165,7 @@ def cytr_call(base, path, body):
     req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers=UA, method="POST")
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
+            with download.urlopen(req, timeout=TIMEOUT_S) as r:
                 return json.loads(r.read())
         except Exception as e:
             log(f"cytr {path} failed (attempt {attempt + 1}): {e}")
@@ -267,7 +268,7 @@ class Blocklist:
 
 def fetch_list(entry):
     req = urllib.request.Request(entry["url"], headers={"User-Agent": UA["User-Agent"]})
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with download.urlopen(req, timeout=120) as r:
         data = r.read(MAX_LIST_BYTES + 1)
         length = r.headers.get("Content-Length")
     if len(data) > MAX_LIST_BYTES:

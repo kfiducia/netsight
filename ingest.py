@@ -53,8 +53,8 @@ from dns_parsers import PARSERS, ns_rfc3339, rfc3339_ns, ts_str
 
 LOKI = os.environ.get("LOKI_URL", "http://loki-gateway.monitoring.svc.cluster.local")
 CH = os.environ.get("CH_URL", "http://clickhouse.netsight.svc.cluster.local:8123")
-import chauth  # noqa: E402  (CH_USER/CH_PASSWORD on every ClickHouse request)
-chauth.install(CH)
+import chauth  # noqa: E402
+CLICKHOUSE = chauth.opener(CH)  # sends CH_USER/CH_PASSWORD; for ClickHouse requests only
 BACKFILL_HOURS = float(os.environ.get("BACKFILL_HOURS", "1"))
 LAG_S = float(os.environ.get("LAG_SECONDS", "45"))
 PAGE = int(os.environ.get("PAGE_LIMIT", "5000"))
@@ -67,16 +67,18 @@ TABLES = {"dns": "netsight.dns_raw", "hostmap": "netsight.hostmap_raw", "appid":
 # before its cursor. (A Loki source still re-reads a few boundary rows after a restart or a full page, which
 # collapse in the raw table but are counted again by the rollup, as for DNS.)
 EXACT_TABLES = {"dns", "tls", "ssh", "x509", "proto"}
-# Resume cursor per table: epoch ms of the newest row this source stored.
+# Resume cursor per table: epoch ms of the newest row this source stored, leaving out rows dated ahead of now
+# (a device with a wrong clock), which would make the source wait until then.
+STORED = "ts <= now() + INTERVAL 5 MINUTE"
 CURSORS = {
-    "dns": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.dns_raw WHERE sensor = {s:String}",
-    "hostmap": "SELECT toUnixTimestamp(max(ts)) * 1000 FROM netsight.hostmap_raw",
-    "appid": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.appid_raw WHERE sensor = {s:String}",
-    "appstats": "SELECT toUnixTimestamp(max(ts)) * 1000 FROM netsight.appid_stats WHERE sensor = {s:String}",
-    "tls": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.tls_raw WHERE sensor = {s:String}",
-    "ssh": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.ssh_raw WHERE sensor = {s:String}",
-    "x509": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.x509_raw WHERE sensor = {s:String}",
-    "proto": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.proto_crypto_raw WHERE sensor = {s:String}",
+    "dns": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.dns_raw WHERE sensor = {s:String} AND " + STORED,
+    "hostmap": "SELECT toUnixTimestamp(max(ts)) * 1000 FROM netsight.hostmap_raw WHERE " + STORED,
+    "appid": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.appid_raw WHERE sensor = {s:String} AND " + STORED,
+    "appstats": "SELECT toUnixTimestamp(max(ts)) * 1000 FROM netsight.appid_stats WHERE sensor = {s:String} AND " + STORED,
+    "tls": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.tls_raw WHERE sensor = {s:String} AND " + STORED,
+    "ssh": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.ssh_raw WHERE sensor = {s:String} AND " + STORED,
+    "x509": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.x509_raw WHERE sensor = {s:String} AND " + STORED,
+    "proto": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.proto_crypto_raw WHERE sensor = {s:String} AND " + STORED,
 }
 
 
@@ -84,16 +86,16 @@ def log(*a):
     print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), *a, file=sys.stderr, flush=True)
 
 
-def http(url, data=None, timeout=60):
+def http(url, data=None, timeout=60, opener=None):
     req = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with (opener.open if opener else urllib.request.urlopen)(req, timeout=timeout) as r:
         return r.read()
 
 
 def ch_query(sql, params=None):
     q = {"query": sql}
     q.update({f"param_{k}": v for k, v in (params or {}).items()})
-    return http(f"{CH}/?" + urllib.parse.urlencode(q)).decode().strip()
+    return http(f"{CH}/?" + urllib.parse.urlencode(q), opener=CLICKHOUSE).decode().strip()
 
 
 def ch_insert(table, rows):
@@ -105,7 +107,7 @@ def ch_insert(table, rows):
     body = "\n".join(json.dumps(r, separators=(",", ":")) for r in rows).encode()
     for attempt in range(10):
         try:
-            http(f"{CH}/?{q}", data=body, timeout=120)
+            http(f"{CH}/?{q}", data=body, timeout=120, opener=CLICKHOUSE)
             return
         except Exception as e:  # ClickHouse restarting etc. — back off, never drop silently
             log(f"insert {table} failed (attempt {attempt + 1}): {e}")
@@ -163,6 +165,15 @@ class Source:
     def step(self):
         """Do one unit of work; return True if there may be more right away."""
         raise NotImplementedError
+
+    def _parse(self, lines):
+        rows = []
+        for line in lines:
+            try:
+                rows.extend(self.parser.feed(line))
+            except Exception as e:
+                log(f"{self.name}: skip unparseable line: {e}")
+        return rows
 
     def cursor(self):
         """Epoch seconds already stored for this source (None = ClickHouse not reachable yet)."""
@@ -311,15 +322,6 @@ class FileSource(Source):
             log(f"{self.name}: +{n} rows")
         return more
 
-    def _parse(self, lines):
-        rows = []
-        for line in lines:
-            try:
-                rows.extend(self.parser.feed(line))
-            except Exception as e:
-                log(f"{self.name}: skip unparseable line: {e}")
-        return rows
-
     def _new(self, rows):
         """Drop rows already stored. DNS, TLS, SSH, x509: strictly after the cursor, since a re-inserted row
         would collapse in the raw table but be counted twice by its daily rollup. AppID: from the cursor on,
@@ -349,7 +351,7 @@ class SnapshotSource(Source):
         self.next = time.time() + self.interval
         try:
             with open(self.path, encoding="utf-8", errors="replace") as fh:
-                rows = [r for line in fh for r in self.parser.feed(line)]
+                rows = self._parse(fh)
         except OSError as e:
             log(f"{self.name}: can't read {self.path}: {e}")
             return False
