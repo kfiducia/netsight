@@ -34,6 +34,7 @@ IP_BATCH, NAME_BATCH, TIMEOUT_S = 50, 20, 30
 PAUSE_S = float(os.environ.get("PAUSE_SECONDS", "0.3"))
 MAX_CALLS = int(os.environ.get("MAX_CALLS", "600"))   # per run, incl. deferred re-queues
 MAX_LIST_BYTES = int(os.environ.get("MAX_LIST_BYTES", str(16 << 20)))   # fits the pod's 384Mi limit
+MAX_ANSWER_BYTES = 4 << 20   # one cytr batch; the real answers are a few kB
 UA = {"User-Agent": "netsight-intel-sync/1.0", "Content-Type": "application/json"}
 PROVIDERS = ("none", "cytr", "lists")
 VERDICTS = ("malicious", "suspicious")
@@ -165,8 +166,7 @@ def cytr_call(base, path, body):
     req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers=UA, method="POST")
     for attempt in range(3):
         try:
-            with download.urlopen(req, timeout=TIMEOUT_S) as r:
-                return json.loads(r.read())
+            return json.loads(download.read(req, MAX_ANSWER_BYTES, timeout=TIMEOUT_S, total=2 * TIMEOUT_S))
         except Exception as e:
             log(f"cytr {path} failed (attempt {attempt + 1}): {e}")
             time.sleep(2 * (attempt + 1))
@@ -268,13 +268,7 @@ class Blocklist:
 
 def fetch_list(entry):
     req = urllib.request.Request(entry["url"], headers={"User-Agent": UA["User-Agent"]})
-    with download.urlopen(req, timeout=120) as r:
-        data = r.read(MAX_LIST_BYTES + 1)
-        length = r.headers.get("Content-Length")
-    if len(data) > MAX_LIST_BYTES:
-        raise ValueError(f"larger than {MAX_LIST_BYTES} bytes (MAX_LIST_BYTES)")
-    if length and length.isdigit() and int(length) != len(data):
-        raise ValueError(f"truncated download ({len(data)} of {length} bytes)")
+    data = download.read(req, MAX_LIST_BYTES, timeout=60, total=240)   # size: MAX_LIST_BYTES in the environment
     bl = Blocklist(entry["name"], entry.get("verdict", "malicious"))
     for line in data.decode("utf-8", "replace").splitlines():
         bl.add_line(line)

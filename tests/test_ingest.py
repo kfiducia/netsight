@@ -8,13 +8,16 @@ import importlib.util
 import ipaddress
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import unittest
 from datetime import datetime, timezone
+from email.message import Message
 from unittest import mock
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -436,10 +439,124 @@ class TestRowValues(unittest.TestCase):
                             "Dec  6 19:30:09 dnsmasq[1]: query[A] c.example from 192.0.2.1\n"])
         self.assertEqual([r["query"] for r in rows], ["a.example", "c.example"])
 
-    def test_resume_ignores_rows_ahead_of_now(self):
-        for table, sql in ingest.CURSORS.items():
-            with self.subTest(table):
-                self.assertIn("ts <= now()", sql)
+    def test_half_a_surrogate_pair_in_a_name(self):
+        row = dp.dns_row(time.time(), "192.0.2.1", "x\ud800.example", "A", "", [], "s")
+        self.assertEqual(row["query"], "x\ud800.example")
+
+
+class TestResume(Captured):
+    """Restart with a ClickHouse stand-in that applies the resume query's time limit to the stored rows."""
+
+    def setUp(self):
+        super().setUp()
+
+        def fake_query(sql, params=None):
+            n, unit = re.search(r"now\(\) \+ INTERVAL (\d+) (SECOND|MINUTE)", sql).groups()
+            limit = ingest.ms_cut(int((time.time() + int(n) * {"SECOND": 1, "MINUTE": 60}[unit]) * 1000))
+            stored = [r["ts"] for r in self.stored() if r["ts"] <= limit]
+            if not stored:
+                return "0"
+            newest = datetime.strptime(max(stored), "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=timezone.utc)
+            return str(round(newest.timestamp() * 1000))
+        ingest.ch_query = fake_query
+
+    def stored(self):
+        return [r for _, rs in self.inserts for r in rs]
+
+    def line(self, ts, uid):
+        return json.dumps({**json.loads(GOLDEN["dns"][0][0]), "ts": ts, "uid": uid})
+
+    def test_file_with_clock_ahead_is_stored_once(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "dns.log")
+
+            def run():   # one run of the worker
+                src = ingest.FileSource({"name": "z", "source": "file", "parser": "zeek_dns", "path": path})
+                src.step()
+                src.close()
+            with open(path, "w") as fh:   # a sensor set to a time zone three hours ahead
+                fh.writelines(self.line(now + 3 * 3600 + i, f"a{i}") + "\n" for i in range(3))
+            run()
+            run()
+            with open(path, "a") as fh:
+                fh.write(self.line(now + 3 * 3600 + 5, "a5") + "\n")
+            run()
+        self.assertEqual([r["uid"] for r in self.stored()], ["a0", "a1", "a2", "a5"])
+
+    def test_loki_and_api_resume_no_later_than_now(self):
+        now = time.time()
+        self.inserts.append(("t", dp.ZeekDNS("z").feed(self.line(now + 3 * 3600, "a"))))
+        loki = ingest.LokiSource({"name": "z", "source": "loki", "parser": "zeek_dns", "lag": 1})
+        with mock.patch.object(ingest, "http", lambda *a, **kw: b"{}"):
+            loki.step()
+        self.assertLess(loki.pos, time.time())
+        api = ingest.SOURCES["pihole_api"]({"name": "z", "source": "pihole_api", "parser": "pihole_api",
+                                            "url": "http://pihole.example"})
+        api.fetch = lambda lo, hi: []
+        api.step()
+        self.assertLess(api.since, time.time() * 1000)
+
+
+class TestInsert(unittest.TestCase):
+    """ch_insert against a ClickHouse stand-in: it refuses rows with n = "bad", and inserts of over 100 days."""
+
+    def setUp(self):
+        self.stored, self.errors = [], []
+        for p in (mock.patch.object(ingest, "http", self.http), mock.patch.object(ingest.time, "sleep", lambda s: None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def http(self, url, data=None, **kw):
+        if self.errors:
+            e = self.errors.pop(0)
+            if e:
+                raise e
+        rows = [json.loads(line) for line in data.decode("utf-8").split("\n")]
+        if any(r["n"] == "bad" for r in rows):
+            raise self.error(400, 27)
+        if len({r.get("day") for r in rows}) > 100:
+            raise self.error(500, 252)
+        self.stored.extend(rows)
+
+    def error(self, status, code=None):
+        headers = Message()
+        if code:
+            headers["X-ClickHouse-Exception-Code"] = str(code)
+        return urllib.error.HTTPError("http://clickhouse.example", status, "error", headers, None)
+
+    def test_only_the_bad_row_is_skipped(self):
+        rows = [{"n": i} for i in range(20)]
+        rows[7] = rows[13] = {"n": "bad"}
+        ingest.ch_insert("t", rows)
+        self.assertEqual([r["n"] for r in self.stored], [i for i in range(20) if i not in (7, 13)])
+
+    def test_many_days_are_all_stored(self):
+        rows = [{"n": i, "day": i} for i in range(250)]
+        ingest.ch_insert("t", rows)
+        self.assertEqual(self.stored, rows)
+
+    def test_half_a_surrogate_pair(self):
+        ingest.ch_insert("t", [{"n": "a\ud800b"}, {"n": "\U0001f600 \u00e9\n"}])
+        self.assertEqual([r["n"] for r in self.stored], ["a?b", "\U0001f600 \u00e9\n"])
+
+    def test_other_errors_never_skip_a_row(self):
+        for e in (urllib.error.URLError(ConnectionRefusedError()), TimeoutError(), self.error(400), self.error(403, 516),
+                  self.error(401, 194), self.error(404, 60), self.error(500, 241), self.error(503)):
+            with self.subTest(e):
+                self.stored.clear()
+                self.errors = [e] * 10
+                with self.assertRaises(RuntimeError):
+                    ingest.ch_insert("t", [{"n": 1}])
+                self.assertEqual(self.stored, [])
+                self.errors = [e] * 3   # back before it gives up
+                ingest.ch_insert("t", [{"n": 1}])
+                self.assertEqual(self.stored, [{"n": 1}])
+
+    def test_outage_between_the_halves(self):
+        self.errors = [None, None] + [urllib.error.URLError("away")] * 20
+        ingest.ch_insert("t", [{"n": 1}, {"n": 2}, {"n": 3}, {"n": "bad"}])
+        self.assertEqual([r["n"] for r in self.stored], [1, 2, 3])
 
 
 class TestConfig(unittest.TestCase):

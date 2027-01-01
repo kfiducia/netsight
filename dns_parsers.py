@@ -46,16 +46,21 @@ def ts_str(epoch):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(epoch)) + f".{int((epoch % 1) * 1000):03d}"
 
 
+# How far ahead of now a record's time may be. A day, so that a sensor set to the wrong time zone keeps its data.
+# ingest.py's resume cursor uses the same limit: a stored row it left out would be read and counted again.
+MAX_AHEAD_S = 86400
+
+
 def row_ts(epoch):
-    """ts_str() for a record's own time. ValueError unless it is a real time, at most a day ahead of now."""
-    if not 0 < epoch < time.time() + 86400:
+    """ts_str() for a record's own time. ValueError unless it is a real time, at most MAX_AHEAD_S ahead of now."""
+    if not 0 < epoch < time.time() + MAX_AHEAD_S:
         raise ValueError(f"ts {epoch} out of range")
     return ts_str(epoch)
 
 
 def synth_uid(*parts):
     """Stable id for sources without one, so a re-read line collapses in dns_raw (ReplacingMergeTree)."""
-    return "N" + hashlib.blake2b("\x1f".join(map(str, parts)).encode(), digest_size=9).hexdigest()
+    return "N" + hashlib.blake2b("\x1f".join(map(str, parts)).encode("utf-8", "replace"), digest_size=9).hexdigest()
 
 
 def dns_row(ts, client_ip, query, qtype, rcode, answers, sensor, *, uid=None, trans_id=0, client_mac="",
@@ -504,7 +509,7 @@ class Dnsmasq(Parser):
     def _ts(self, text, now=None):
         now = now or datetime.now(self.tz)
         t = datetime.strptime(f"{now.year} {' '.join(text.split())}", "%Y %b %d %H:%M:%S").replace(tzinfo=self.tz)
-        if t > now + timedelta(days=1):  # syslog has no year: December lines read in January
+        if t > now + timedelta(seconds=MAX_AHEAD_S):  # syslog has no year: December lines read in January
             t = t.replace(year=t.year - 1)
         return t.astimezone(timezone.utc).timestamp()
 

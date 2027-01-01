@@ -51,21 +51,22 @@ class WorkersTest(unittest.TestCase):
     """The workers' own functions, in a process with the pod's environment."""
 
     def setUp(self):
-        self.clickhouse, self.site = Site(self), Site(self)
-        self.site.location = self.clickhouse.url + "/?query=SELECT+1"
+        self.site, self.other = Site(self), Site(self)
+        self.site.location = self.other.url + "/list"
 
     def run_worker(self, code):
-        env = {**os.environ, "CH_URL": self.clickhouse.url, "CH_USER": "writer", "CH_PASSWORD": "pw",
+        env = {**os.environ, "CH_URL": self.site.url, "CH_USER": "writer", "CH_PASSWORD": "pw",
                "ASN_URL": self.site.url + "/moved", "PYTHONPATH": REPO_ROOT}
         return subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
 
     def test_clickhouse_requests_are_signed_in(self):
         p = self.run_worker("import intel_sync; intel_sync.ch('SELECT 1')")
         self.assertEqual(p.returncode, 0, p.stderr)
-        headers = {k.lower(): v for k, v in self.clickhouse.requests[0][1].items()}
+        headers = {k.lower(): v for k, v in self.site.requests[0][1].items()}
         self.assertEqual((headers["x-clickhouse-user"], headers["x-clickhouse-key"]), ("writer", "pw"))
 
-    def test_downloads_stay_on_public_addresses(self):
+    def test_workers_use_the_download_helper(self):
+        """Each worker's download goes through download.py: a redirect to a local server isn't followed."""
         url = self.site.url
         for name, code in {
                 "list": f"import intel_sync; intel_sync.fetch_list({{'name': 'l', 'url': '{url}/moved'}})",
@@ -76,7 +77,13 @@ class WorkersTest(unittest.TestCase):
                 self.site.requests.clear()
                 self.run_worker(code)
                 self.assertTrue(self.site.requests)
-                self.assertEqual(self.clickhouse.requests, [])
+                self.assertEqual(self.other.requests, [])
+
+    def test_asn_table_size(self):
+        import gzip
+        big = Site(self, gzip.compress(b"x" * 300_000))
+        p = self.run_worker(f"import asn_load; asn_load.SRC = '{big.url}/t'; asn_load.MAX_UNPACKED = 200_000; asn_load.main()")
+        self.assertIn("bytes unpacked; refusing", p.stderr)
 
 
 class RedirectTest(unittest.TestCase):
@@ -96,15 +103,19 @@ class RedirectTest(unittest.TestCase):
         def connect(address, *a, **kw):
             return real_connect(("127.0.0.1", address[1]), *a, **kw)
         with mock.patch.object(socket, "getaddrinfo", lookup), mock.patch.object(socket, "create_connection", connect):
-            with download.urlopen(self.site.url + "/moved", timeout=5) as r:
-                return r.read()
+            return self.read(self.site.url + "/moved")
+
+    def read(self, url, max_bytes=1000, total=5):
+        return download.read(url, max_bytes, timeout=5, total=total)
 
     def test_public_address_is_followed(self):
-        self.assertEqual(self.fetch("1.1.1.1"), b"moved here")
+        for address in ("1.1.1.1", "2606:4700:4700::1111", "::ffff:1.1.1.1"):
+            with self.subTest(address):
+                self.assertEqual(self.fetch(address), b"moved here")
 
     def test_other_addresses_are_not(self):
         for addresses in (["192.168.0.1"], ["127.0.0.1"], ["169.254.1.1"], ["100.127.0.1"], ["::ffff:10.0.0.1"],
-                          ["fd00::1"], ["1.1.1.1", "10.0.0.1"]):
+                          ["fd00::1"], ["224.0.1.1"], ["ff0e::1"], ["fec0::1"], ["::1.1.1.1"], ["64:ff9b::a00:1"], ["1.1.1.1", "10.0.0.1"]):
             with self.subTest(addresses), self.assertRaisesRegex(urllib.error.URLError, "configure the final URL"):
                 self.fetch(*addresses)
         self.assertEqual(self.mirror.requests, [])
@@ -116,8 +127,15 @@ class RedirectTest(unittest.TestCase):
         e.exception.close()
 
     def test_configured_url_may_be_local(self):
-        with download.urlopen(self.mirror.url + "/list", timeout=5) as r:
-            self.assertEqual(r.read(), b"moved here")
+        self.assertEqual(self.read(self.mirror.url + "/list"), b"moved here")
+
+    def test_limits(self):
+        url = self.mirror.url + "/list"
+        self.assertEqual(self.read(url, max_bytes=10), b"moved here")
+        with self.assertRaisesRegex(ValueError, "larger than 9 bytes"):
+            self.read(url, max_bytes=9)
+        with self.assertRaises(TimeoutError):
+            self.read(url, total=-1)
 
 
 if __name__ == "__main__":

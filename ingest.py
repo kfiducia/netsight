@@ -49,7 +49,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from dns_parsers import PARSERS, ns_rfc3339, rfc3339_ns, ts_str
+from dns_parsers import MAX_AHEAD_S, PARSERS, ns_rfc3339, rfc3339_ns, ts_str
 
 LOKI = os.environ.get("LOKI_URL", "http://loki-gateway.monitoring.svc.cluster.local")
 CH = os.environ.get("CH_URL", "http://clickhouse.netsight.svc.cluster.local:8123")
@@ -67,9 +67,9 @@ TABLES = {"dns": "netsight.dns_raw", "hostmap": "netsight.hostmap_raw", "appid":
 # before its cursor. (A Loki source still re-reads a few boundary rows after a restart or a full page, which
 # collapse in the raw table but are counted again by the rollup, as for DNS.)
 EXACT_TABLES = {"dns", "tls", "ssh", "x509", "proto"}
-# Resume cursor per table: epoch ms of the newest row this source stored, leaving out rows dated ahead of now
-# (a device with a wrong clock), which would make the source wait until then.
-STORED = "ts <= now() + INTERVAL 5 MINUTE"
+# Resume cursor per table: epoch ms of the newest row this source stored. Rows further ahead than the parsers
+# accept (stored before they checked) are left out.
+STORED = f"ts <= now() + INTERVAL {MAX_AHEAD_S} SECOND"
 CURSORS = {
     "dns": "SELECT toUnixTimestamp64Milli(max(ts)) FROM netsight.dns_raw WHERE sensor = {s:String} AND " + STORED,
     "hostmap": "SELECT toUnixTimestamp(max(ts)) * 1000 FROM netsight.hostmap_raw WHERE " + STORED,
@@ -98,18 +98,43 @@ def ch_query(sql, params=None):
     return http(f"{CH}/?" + urllib.parse.urlencode(q), opener=CLICKHOUSE).decode().strip()
 
 
-def ch_insert(table, rows):
+# ClickHouse error codes that are about a value in the data: it couldn't be parsed as the column's type.
+VALUE_ERRORS = {6, 25, 26, 27, 38, 41, 69, 72, 117, 467, 675, 676}
+TOO_MANY_PARTITIONS = 252   # rows of more than 100 different days in one insert
+
+
+def refused_code(e):
+    """ClickHouse's error code if it refused the rows themselves, else None (not reachable, restarting, login,
+    limits, an error from a proxy, ...)."""
+    code = e.headers.get("X-ClickHouse-Exception-Code") if isinstance(e, urllib.error.HTTPError) and e.headers else None
+    code = int(code) if code and code.isdigit() else None
+    return code if code in VALUE_ERRORS or code == TOO_MANY_PARTITIONS else None
+
+
+def ch_insert(table, rows, part=False):
+    """Insert, waiting for ClickHouse if it is away. When it refuses the rows, insert them in halves, down to the
+    row it can't take, which is logged and skipped. (A refused insert stores nothing, so no row goes in twice.)
+    `part`: a half; tries for about an hour, since a retry by the source would repeat the half already stored."""
     q = urllib.parse.urlencode({
         "query": f"INSERT INTO {table} FORMAT JSONEachRow",
         "input_format_skip_unknown_fields": 1,
         "date_time_input_format": "best_effort",
     })
-    body = "\n".join(json.dumps(r, separators=(",", ":")) for r in rows).encode()
-    for attempt in range(10):
+    # "replace": JSON can carry half of a surrogate pair, which UTF-8 and ClickHouse can't.
+    body = "\n".join(json.dumps(r, separators=(",", ":"), ensure_ascii=False) for r in rows).encode("utf-8", "replace")
+    for attempt in range(60 if part else 10):
         try:
             http(f"{CH}/?{q}", data=body, timeout=120, opener=CLICKHOUSE)
             return
         except Exception as e:  # ClickHouse restarting etc. — back off, never drop silently
+            code = refused_code(e)
+            if code and len(rows) > 1:
+                ch_insert(table, rows[:len(rows) // 2], True)
+                ch_insert(table, rows[len(rows) // 2:], True)
+                return
+            if code in VALUE_ERRORS:
+                log(f"insert {table}: skipped a row ClickHouse can't store (code {code}): {str(rows[0])[:500]}")
+                return
             log(f"insert {table} failed (attempt {attempt + 1}): {e}")
             time.sleep(min(60, 2 ** attempt))
     raise RuntimeError(f"insert into {table} failed after retries")
@@ -218,6 +243,8 @@ class LokiSource(Source):
             self.pos = self.cursor()
             if self.pos is None:
                 return False
+            # Rows can be dated ahead. Nothing newer than now - lag was ever read, so that is the latest start.
+            self.pos = min(self.pos, time.time() - self.lag)
             log(f"{self.name}: resuming from {ts_str(self.pos)}")
         start = self.pos
         end = min(time.time() - self.lag, start + MAX_WINDOW_S)
@@ -421,7 +448,7 @@ class ApiSource(Source):
             c = self.cursor()
             if c is None:
                 return False
-            self.since = round(c * 1000)
+            self.since = round(min(c, time.time() - LAG_S) * 1000)   # as LokiSource: rows can be dated ahead
             log(f"{self.name}: resuming after {ms_cut(self.since)}")
         hi = min(int((time.time() - LAG_S) * 1000), self.since + int(self.WINDOW_S * 1000))
         self.next = time.time() + self.interval   # also after a failure (the worker's backoff comes on top)
