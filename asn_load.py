@@ -16,10 +16,14 @@ import urllib.parse
 import urllib.request
 
 CH = os.environ.get("CH_URL", "http://clickhouse.netsight.svc.cluster.local:8123")
-import chauth  # noqa: E402  (CH_USER/CH_PASSWORD on every ClickHouse request)
-chauth.install(CH)
+import chauth  # noqa: E402
+import download  # noqa: E402
+CLICKHOUSE = chauth.opener(CH)  # sends CH_USER/CH_PASSWORD; for ClickHouse requests only
 SRC = os.environ.get("ASN_URL", "https://iptoasn.com/data/ip2asn-combined.tsv.gz")
 MIN_PREFIXES = int(os.environ.get("MIN_PREFIXES", "200000"))  # sanity floor before swapping in
+# The table is about 11 MB, 55 MB unpacked (2026-12).
+MAX_BYTES = int(os.environ.get("ASN_MAX_BYTES", str(64 << 20)))
+MAX_UNPACKED = int(os.environ.get("ASN_MAX_UNPACKED_BYTES", str(256 << 20)))
 
 
 def log(*a):
@@ -29,7 +33,7 @@ def log(*a):
 def ch(sql, data=None):
     url = f"{CH}/?" + urllib.parse.urlencode({"query": sql})
     req = urllib.request.Request(url, data=data, method="POST")
-    with urllib.request.urlopen(req, timeout=600) as r:
+    with CLICKHOUSE.open(req, timeout=600) as r:
         return r.read().decode()
 
 
@@ -37,10 +41,13 @@ def main():
     log(f"downloading {SRC}")
     # iptoasn's CDN 403s the default Python-urllib User-Agent.
     req = urllib.request.Request(SRC, headers={"User-Agent": "netsight-asn/1.0 (+homelab daily refresh)"})
-    raw = urllib.request.urlopen(req, timeout=300).read()
-    rows = []
+    raw = download.read(req, MAX_BYTES, timeout=60, total=600)
+    rows, unpacked = [], 0
     with gzip.open(io.BytesIO(raw), "rt", encoding="utf-8", errors="replace") as f:
-        for line in f:
+        while line := f.readline(65536):   # no line is that long, and one without an end stays small
+            unpacked += len(line)
+            if unpacked > MAX_UNPACKED:
+                raise SystemExit(f"more than {MAX_UNPACKED} bytes unpacked; refusing to load")
             parts = line.rstrip("\n").split("\t")
             if len(parts) < 5 or parts[2] == "0":
                 continue

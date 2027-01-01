@@ -8,13 +8,17 @@ import importlib.util
 import ipaddress
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import unittest
 from datetime import datetime, timezone
+from email.message import Message
+from unittest import mock
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, REPO_ROOT)  # ingest.py imports dns_parsers by name, as on the pod
@@ -343,6 +347,16 @@ class TestSnapshotSource(Captured):
         self.assertEqual([(t, len(rs)) for t, rs in self.inserts], [("netsight.hostmap_raw", 1)])
 
 
+    def test_odd_line_is_skipped(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "hosts.json")
+            with open(path, "w") as fh:
+                for ip in ("192.0.2.300", "192.0.2.5"):
+                    fh.write(json.dumps({"ts": time.time(), "ip": ip, "mac": "02:00:00:00:00:01"}) + "\n")
+            ingest.SnapshotSource({"name": "h", "source": "snapshot", "parser": "net_hostmap", "path": path}).step()
+        self.assertEqual([[r["ip"] for r in rs] for _, rs in self.inserts], [["::ffff:192.0.2.5"]])
+
+
 class TestMacFill(Captured):
     def test_only_ip_only_parsers_are_filled(self):
         ingest.insert(dp.ZeekDNS("z"), [dp.dns_row(1765049401, "10.0.0.2", "a.example", "A", "NOERROR", [], "z")])
@@ -381,6 +395,153 @@ class TestLokiSource(Captured):
         self.assertAlmostEqual(src.pos, calls[1][1] / 1e9, places=3)     # partial page: whole window done
         self.assertEqual(sum(len(rs) for _, rs in self.inserts), ingest.PAGE + 1)
         self.assertTrue(all(r["client_mac"] == "aa:bb:cc:dd:ee:01" for _, rs in self.inserts for r in rs))
+
+
+    def test_odd_line_does_not_hold_up_the_rest(self):
+        good = json.loads(GOLDEN["dns"][0][0])
+        now = time.time()
+        lines = [json.dumps({**good, "ts": now - 60, **change}) for change in
+                 ({}, {"id.orig_h": "192.0.2.300"}, {"id.resp_h": "dns"}, {"ts": now + 30 * 86400}, {"trans_id": 70000}, {})]
+        body = json.dumps({"data": {"result": [{"values": [[str(int((now - 60) * 1e9)), line] for line in lines]}]}})
+        self.cursor_ms = int((now - 3600) * 1000)
+        src = ingest.LokiSource({"name": "netsight_dns", "source": "loki", "parser": "zeek_dns"})
+        with mock.patch.object(ingest, "http", lambda *a, **kw: body.encode()):
+            src.step()
+        self.assertEqual([len(rs) for _, rs in self.inserts], [2])
+
+
+class TestRowValues(unittest.TestCase):
+    """Every parser hands ClickHouse an address and a time it can store, or skips the line."""
+
+    def test_as_v6(self):
+        self.assertEqual([dp.as_v6(a) for a in ("", "192.0.2.1", "2001:db8::1", "fe80::1%eth0")],
+                         ["::", "::ffff:192.0.2.1", "2001:db8::1", "fe80::1"])
+        for bad in ("192.0.2.300", "192.0.2", "nas", "x:y"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                dp.as_v6(bad)
+
+    def test_row_times(self):
+        now = time.time()
+        line = {"uid": "C1", "id.orig_h": "192.0.2.1", "id.resp_h": "192.0.2.2", "id.resp_p": 443, "fingerprint": "f",
+                "ip": "192.0.2.1", "mac": "02:00:00:00:00:01", "src": "192.0.2.1", "dst": "192.0.2.2", "app": "X"}
+        for name in ("zeek_dns", "zeek_ssl", "zeek_ssh", "zeek_x509", "zeek_smb", "net_hostmap", "snort_appid",
+                     "snort_appstats"):
+            parser = dp.PARSERS[name]("s")
+            self.assertEqual(len(parser.feed(json.dumps(dict(line, ts=now + 60)))), 1)
+            for ts in (now + 30 * 86400, -5, float("nan")):
+                with self.subTest(parser=name, ts=ts), self.assertRaises(ValueError):
+                    parser.feed(json.dumps(dict(line, ts=ts)))
+
+    def test_dnsmasq_client(self):
+        p = dp.Dnsmasq("s")
+        rows = feed_all(p, ["Dec  6 19:30:01 dnsmasq[1]: query[A] a.example from 192.0.2.1\n",
+                            "Dec  6 19:30:01 dnsmasq[1]: query[A] b.example from nas\n",
+                            "Dec  6 19:30:09 dnsmasq[1]: query[A] c.example from 192.0.2.1\n"])
+        self.assertEqual([r["query"] for r in rows], ["a.example", "c.example"])
+
+    def test_half_a_surrogate_pair_in_a_name(self):
+        row = dp.dns_row(time.time(), "192.0.2.1", "x\ud800.example", "A", "", [], "s")
+        self.assertEqual(row["query"], "x\ud800.example")
+
+
+class TestResume(Captured):
+    """Restart with a ClickHouse stand-in that applies the resume query's time limit to the stored rows."""
+
+    def setUp(self):
+        super().setUp()
+
+        def fake_query(sql, params=None):
+            n, unit = re.search(r"now\(\) \+ INTERVAL (\d+) (SECOND|MINUTE)", sql).groups()
+            limit = ingest.ms_cut(int((time.time() + int(n) * {"SECOND": 1, "MINUTE": 60}[unit]) * 1000))
+            stored = [r["ts"] for r in self.stored() if r["ts"] <= limit]
+            if not stored:
+                return "0"
+            newest = datetime.strptime(max(stored), "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=timezone.utc)
+            return str(round(newest.timestamp() * 1000))
+        ingest.ch_query = fake_query
+
+    def stored(self):
+        return [r for _, rs in self.inserts for r in rs]
+
+    def line(self, ts, uid):
+        return json.dumps({**json.loads(GOLDEN["dns"][0][0]), "ts": ts, "uid": uid})
+
+    def test_file_with_clock_ahead_is_stored_once(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "dns.log")
+
+            def run():   # one run of the worker
+                src = ingest.FileSource({"name": "z", "source": "file", "parser": "zeek_dns", "path": path})
+                src.step()
+                src.close()
+            with open(path, "w") as fh:   # a sensor set to a time zone three hours ahead
+                fh.writelines(self.line(now + 3 * 3600 + i, f"a{i}") + "\n" for i in range(3))
+            run()
+            with mock.patch.object(ingest, "log") as log:
+                run()
+            self.assertIn("WARNING: the newest stored row is dated", str(log.mock_calls))
+            with open(path, "a") as fh:
+                fh.write(self.line(now + 3 * 3600 + 5, "a5") + "\n")
+            run()
+        self.assertEqual([r["uid"] for r in self.stored()], ["a0", "a1", "a2", "a5"])
+
+    def test_loki_and_api_resume_no_later_than_now(self):
+        now = time.time()
+        self.inserts.append(("t", dp.ZeekDNS("z").feed(self.line(now + 3 * 3600, "a"))))
+        loki = ingest.LokiSource({"name": "z", "source": "loki", "parser": "zeek_dns", "lag": 1})
+        with mock.patch.object(ingest, "http", lambda *a, **kw: b"{}"), mock.patch.object(ingest, "log") as log:
+            loki.step()
+        self.assertIn("may be missing", str(log.mock_calls))
+        self.assertLess(loki.pos, time.time())
+        api = ingest.SOURCES["pihole_api"]({"name": "z", "source": "pihole_api", "parser": "pihole_api",
+                                            "url": "http://pihole.example"})
+        api.fetch = lambda lo, hi: []
+        api.step()
+        self.assertLess(api.since, time.time() * 1000)
+
+
+class TestInsert(unittest.TestCase):
+    """ch_insert against a ClickHouse stand-in that fails as often as `errors` says."""
+
+    def setUp(self):
+        self.requests, self.errors, self.waited = [], [], []
+        for p in (mock.patch.object(ingest, "http", self.http), mock.patch.object(ingest.time, "sleep", self.waited.append)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def http(self, url, data=None, **kw):
+        self.requests.append([json.loads(line) for line in data.decode("utf-8").split("\n")])
+        if self.errors:
+            raise self.errors.pop(0)
+
+    def error(self, status, code=None):
+        headers = Message()
+        if code:
+            headers["X-ClickHouse-Exception-Code"] = str(code)
+        return urllib.error.HTTPError("http://clickhouse.example", status, "error", headers, None)
+
+    def test_half_a_surrogate_pair(self):
+        ingest.ch_insert("t", [{"n": "a\ud800b"}, {"n": "\U0001f600 \u00e9\n"}])
+        self.assertEqual([r["n"] for r in self.requests[0]], ["a?b", "\U0001f600 \u00e9\n"])
+
+    def test_batch_is_kept_whole_on_any_error(self):
+        """Parse errors (a broken dictionary or a changed column gives them too), too many parts, login, outage."""
+        for rows in ([{"n": 1}], [{"n": i} for i in range(64)]):
+            for e in (self.error(400, 27), self.error(400, 676), self.error(500, 252), self.error(403, 516),
+                      self.error(503), urllib.error.URLError(ConnectionRefusedError())):
+                with self.subTest(rows=len(rows), error=e):
+                    self.requests.clear()
+                    self.waited.clear()
+                    self.errors = [e] * 10
+                    with self.assertRaises(RuntimeError):
+                        ingest.ch_insert("t", rows)
+                    self.assertEqual(self.requests, [rows] * 10)
+                    self.assertEqual(len(self.waited), 10)
+                    self.requests.clear()
+                    self.errors = [e] * 3   # back before it gives up
+                    ingest.ch_insert("t", rows)
+                    self.assertEqual(self.requests, [rows] * 4)
 
 
 class TestConfig(unittest.TestCase):

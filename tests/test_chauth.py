@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+import urllib.error
 import urllib.request
 from unittest import mock
 
@@ -15,9 +16,6 @@ import chauth  # noqa: E402
 
 
 class ChauthTest(unittest.TestCase):
-    def tearDown(self):
-        urllib.request.install_opener(None)
-
     def headers_for(self, url):
         handler = chauth._ClickHouseAuth("http://ch.example:8123", "writer", "pw")
         req = urllib.request.Request(url)
@@ -32,16 +30,29 @@ class ChauthTest(unittest.TestCase):
             with self.subTest(url=other):
                 self.assertEqual(self.headers_for(other), {})
 
-    def test_no_env_no_opener(self):
-        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(urllib.request, "install_opener") as io:
-            chauth.install("http://ch.example:8123")
-        io.assert_not_called()
+    def sent(self, env):
+        """The headers and URL of a request through chauth.opener()."""
+        seen = []
 
-    def test_password_never_in_url(self):
-        with mock.patch.dict(os.environ, {"CH_USER": "writer", "CH_PASSWORD": "pw"}):
-            chauth.install("http://ch.example:8123")
-        req = urllib.request.Request("http://ch.example:8123/?query=SELECT+1")
-        self.assertNotIn("pw", req.full_url)
+        class Recorder(urllib.request.HTTPHandler):
+            def http_open(self, req):
+                seen.append(req)
+                raise urllib.error.URLError("recorded")
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(urllib.request, "HTTPHandler", Recorder), \
+                mock.patch.object(urllib.request, "install_opener") as install:
+            with self.assertRaises(urllib.error.URLError):
+                chauth.opener("http://ch.example:8123").open("http://ch.example:8123/?query=SELECT+1")
+        install.assert_not_called()
+        return dict(seen[0].unredirected_hdrs), seen[0].full_url
+
+    def test_no_env_no_credentials(self):
+        headers, _ = self.sent({})
+        self.assertFalse([h for h in headers if h.lower().startswith("x-clickhouse")])
+
+    def test_password_in_header_never_in_url(self):
+        headers, url = self.sent({"CH_USER": "writer", "CH_PASSWORD": "pw"})
+        self.assertEqual(headers["X-clickhouse-key"], "pw")
+        self.assertNotIn("pw", url)
 
 
 @unittest.skipUnless(shutil.which("kubectl"), "kubectl not installed")

@@ -81,6 +81,7 @@ part of this repo; any flow exporter and any of the DNS sources above work inste
 | `flow2ch.py` | goflow2 → ClickHouse. It drops pflow's WAN NAT duplicate records. |
 | `asn_load.py` | Loads the IP→ASN table. |
 | `intel_sync.py` | Checks new remote IPs and DNS names against threat intel (`[intel]` in `site.toml`: blocklists you choose, the cytr.io API, or off) and caches the verdicts. |
+| `chauth.py`, `download.py` | What the workers share: signed-in ClickHouse requests, and downloads from other sites. |
 | `investigator/` | The Investigator web app: stdlib Python server plus vanilla JS and ECharts. Every query is parameterised. |
 | `rita/` | RITA v5 config, plus `rita_feed.py`, which turns Netsight data into Zeek logs for RITA. |
 | `dashboards/build.py` | Generates the Grafana dashboard ConfigMaps for Grafana's sidecar (Overview, Device, Search, Flow map, Crypto): `python3 dashboards/build.py <overlay>/site.toml <out dir>`. |
@@ -346,7 +347,8 @@ dashboard lists what one device negotiated. Things to know when reading it:
 - `provider = "lists"` downloads the plain-text lists you name (`[[intel.lists]]`: FireHOL netsets,
   abuse.ch host files, adblock `||name^` lists) each run and matches them in the cluster, so nothing about
   your traffic leaves the network. A list that fails to download skips that run, rather than marking
-  everything clean.
+  everything clean. Redirects are followed to public addresses only: for a list on your own web server, give
+  its final URL.
 - `provider = "cytr"` sends each new public IPv4 address and DNS name to the cytr.io API. The
   Investigator's drawer also looks up what you open there, from your browser.
 - Switching a provider off keeps already-flagged badges until their rows expire (30 days); run

@@ -23,8 +23,9 @@ import urllib.parse
 import urllib.request
 
 CH = os.environ.get("CH_URL", "http://clickhouse.netsight.svc.cluster.local:8123")
-import chauth  # noqa: E402  (CH_USER/CH_PASSWORD on every ClickHouse request)
-chauth.install(CH)
+import chauth  # noqa: E402
+import download  # noqa: E402
+CLICKHOUSE = chauth.opener(CH)  # sends CH_USER/CH_PASSWORD; for ClickHouse requests only
 MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN", "6000"))
 # Small batches + a fast timeout: large cold bulk calls used to crash cytr.io's Worker and stall ~60s. Now
 # over-budget items come back as error "deferred" (skipped below, so they're retried next run instead
@@ -33,6 +34,7 @@ IP_BATCH, NAME_BATCH, TIMEOUT_S = 50, 20, 30
 PAUSE_S = float(os.environ.get("PAUSE_SECONDS", "0.3"))
 MAX_CALLS = int(os.environ.get("MAX_CALLS", "600"))   # per run, incl. deferred re-queues
 MAX_LIST_BYTES = int(os.environ.get("MAX_LIST_BYTES", str(16 << 20)))   # fits the pod's 384Mi limit
+MAX_ANSWER_BYTES = 4 << 20   # one cytr batch; the real answers are a few kB
 UA = {"User-Agent": "netsight-intel-sync/1.0", "Content-Type": "application/json"}
 PROVIDERS = ("none", "cytr", "lists")
 VERDICTS = ("malicious", "suspicious")
@@ -107,13 +109,13 @@ def load_config():
 
 
 def urlopen_ch(req, timeout):
-    """urlopen that rides out a new pod's first moments: k3s admits a fresh pod through the
+    """CLICKHOUSE.open that rides out a new pod's first moments: k3s admits a fresh pod through the
     clickhouse-ingress NetworkPolicy only shortly after it starts, and until then its connections are
     REJECTed ("Connection refused"). That killed the first pod of most runs. Verified 2026-11-20 with
     a probe pod: its first connect is refused, the next one 0.5s later succeeds."""
     for attempt in range(10):
         try:
-            return urllib.request.urlopen(req, timeout=timeout)
+            return CLICKHOUSE.open(req, timeout=timeout)
         except urllib.error.URLError as e:
             if not isinstance(e.reason, ConnectionRefusedError) or attempt == 9:
                 raise
@@ -164,8 +166,7 @@ def cytr_call(base, path, body):
     req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers=UA, method="POST")
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
-                return json.loads(r.read())
+            return json.loads(download.read(req, MAX_ANSWER_BYTES, timeout=TIMEOUT_S, total=2 * TIMEOUT_S))
         except Exception as e:
             log(f"cytr {path} failed (attempt {attempt + 1}): {e}")
             time.sleep(2 * (attempt + 1))
@@ -267,13 +268,7 @@ class Blocklist:
 
 def fetch_list(entry):
     req = urllib.request.Request(entry["url"], headers={"User-Agent": UA["User-Agent"]})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        data = r.read(MAX_LIST_BYTES + 1)
-        length = r.headers.get("Content-Length")
-    if len(data) > MAX_LIST_BYTES:
-        raise ValueError(f"larger than {MAX_LIST_BYTES} bytes (MAX_LIST_BYTES)")
-    if length and length.isdigit() and int(length) != len(data):
-        raise ValueError(f"truncated download ({len(data)} of {length} bytes)")
+    data = download.read(req, MAX_LIST_BYTES, timeout=60, total=240)   # size: MAX_LIST_BYTES in the environment
     bl = Blocklist(entry["name"], entry.get("verdict", "malicious"))
     for line in data.decode("utf-8", "replace").splitlines():
         bl.add_line(line)
