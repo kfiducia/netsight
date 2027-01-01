@@ -478,7 +478,9 @@ class TestResume(Captured):
             with open(path, "w") as fh:   # a sensor set to a time zone three hours ahead
                 fh.writelines(self.line(now + 3 * 3600 + i, f"a{i}") + "\n" for i in range(3))
             run()
-            run()
+            with mock.patch.object(ingest, "log") as log:
+                run()
+            self.assertIn("WARNING: the newest stored row is dated", str(log.mock_calls))
             with open(path, "a") as fh:
                 fh.write(self.line(now + 3 * 3600 + 5, "a5") + "\n")
             run()
@@ -488,8 +490,9 @@ class TestResume(Captured):
         now = time.time()
         self.inserts.append(("t", dp.ZeekDNS("z").feed(self.line(now + 3 * 3600, "a"))))
         loki = ingest.LokiSource({"name": "z", "source": "loki", "parser": "zeek_dns", "lag": 1})
-        with mock.patch.object(ingest, "http", lambda *a, **kw: b"{}"):
+        with mock.patch.object(ingest, "http", lambda *a, **kw: b"{}"), mock.patch.object(ingest, "log") as log:
             loki.step()
+        self.assertIn("may be missing", str(log.mock_calls))
         self.assertLess(loki.pos, time.time())
         api = ingest.SOURCES["pihole_api"]({"name": "z", "source": "pihole_api", "parser": "pihole_api",
                                             "url": "http://pihole.example"})
@@ -499,25 +502,18 @@ class TestResume(Captured):
 
 
 class TestInsert(unittest.TestCase):
-    """ch_insert against a ClickHouse stand-in: it refuses rows with n = "bad", and inserts of over 100 days."""
+    """ch_insert against a ClickHouse stand-in that fails as often as `errors` says."""
 
     def setUp(self):
-        self.stored, self.errors = [], []
-        for p in (mock.patch.object(ingest, "http", self.http), mock.patch.object(ingest.time, "sleep", lambda s: None)):
+        self.requests, self.errors, self.waited = [], [], []
+        for p in (mock.patch.object(ingest, "http", self.http), mock.patch.object(ingest.time, "sleep", self.waited.append)):
             p.start()
             self.addCleanup(p.stop)
 
     def http(self, url, data=None, **kw):
+        self.requests.append([json.loads(line) for line in data.decode("utf-8").split("\n")])
         if self.errors:
-            e = self.errors.pop(0)
-            if e:
-                raise e
-        rows = [json.loads(line) for line in data.decode("utf-8").split("\n")]
-        if any(r["n"] == "bad" for r in rows):
-            raise self.error(400, 27)
-        if len({r.get("day") for r in rows}) > 100:
-            raise self.error(500, 252)
-        self.stored.extend(rows)
+            raise self.errors.pop(0)
 
     def error(self, status, code=None):
         headers = Message()
@@ -525,38 +521,27 @@ class TestInsert(unittest.TestCase):
             headers["X-ClickHouse-Exception-Code"] = str(code)
         return urllib.error.HTTPError("http://clickhouse.example", status, "error", headers, None)
 
-    def test_only_the_bad_row_is_skipped(self):
-        rows = [{"n": i} for i in range(20)]
-        rows[7] = rows[13] = {"n": "bad"}
-        ingest.ch_insert("t", rows)
-        self.assertEqual([r["n"] for r in self.stored], [i for i in range(20) if i not in (7, 13)])
-
-    def test_many_days_are_all_stored(self):
-        rows = [{"n": i, "day": i} for i in range(250)]
-        ingest.ch_insert("t", rows)
-        self.assertEqual(self.stored, rows)
-
     def test_half_a_surrogate_pair(self):
         ingest.ch_insert("t", [{"n": "a\ud800b"}, {"n": "\U0001f600 \u00e9\n"}])
-        self.assertEqual([r["n"] for r in self.stored], ["a?b", "\U0001f600 \u00e9\n"])
+        self.assertEqual([r["n"] for r in self.requests[0]], ["a?b", "\U0001f600 \u00e9\n"])
 
-    def test_other_errors_never_skip_a_row(self):
-        for e in (urllib.error.URLError(ConnectionRefusedError()), TimeoutError(), self.error(400), self.error(403, 516),
-                  self.error(401, 194), self.error(404, 60), self.error(500, 241), self.error(503)):
-            with self.subTest(e):
-                self.stored.clear()
-                self.errors = [e] * 10
-                with self.assertRaises(RuntimeError):
-                    ingest.ch_insert("t", [{"n": 1}])
-                self.assertEqual(self.stored, [])
-                self.errors = [e] * 3   # back before it gives up
-                ingest.ch_insert("t", [{"n": 1}])
-                self.assertEqual(self.stored, [{"n": 1}])
-
-    def test_outage_between_the_halves(self):
-        self.errors = [None, None] + [urllib.error.URLError("away")] * 20
-        ingest.ch_insert("t", [{"n": 1}, {"n": 2}, {"n": 3}, {"n": "bad"}])
-        self.assertEqual([r["n"] for r in self.stored], [1, 2, 3])
+    def test_batch_is_kept_whole_on_any_error(self):
+        """Parse errors (a broken dictionary or a changed column gives them too), too many parts, login, outage."""
+        for rows in ([{"n": 1}], [{"n": i} for i in range(64)]):
+            for e in (self.error(400, 27), self.error(400, 676), self.error(500, 252), self.error(403, 516),
+                      self.error(503), urllib.error.URLError(ConnectionRefusedError())):
+                with self.subTest(rows=len(rows), error=e):
+                    self.requests.clear()
+                    self.waited.clear()
+                    self.errors = [e] * 10
+                    with self.assertRaises(RuntimeError):
+                        ingest.ch_insert("t", rows)
+                    self.assertEqual(self.requests, [rows] * 10)
+                    self.assertEqual(len(self.waited), 10)
+                    self.requests.clear()
+                    self.errors = [e] * 3   # back before it gives up
+                    ingest.ch_insert("t", rows)
+                    self.assertEqual(self.requests, [rows] * 4)
 
 
 class TestConfig(unittest.TestCase):

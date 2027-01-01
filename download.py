@@ -15,8 +15,8 @@ import time
 import urllib.error
 import urllib.request
 
-# Not for a download either, whatever is_global says: old site-local, IPv4 inside IPv6 (compatible, NAT64, 6to4).
-_NOT_PUBLIC = [ipaddress.ip_network(n) for n in ("fec0::/10", "::/96", "64:ff9b::/96", "64:ff9b:1::/48", "2002::/16")]
+# Not for a download either, whatever is_global says: old site-local, IPv4 inside IPv6 (compatible, translated, NAT64, 6to4).
+_NOT_PUBLIC = [ipaddress.ip_network(n) for n in ("fec0::/10", "::/96", "::ffff:0:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "2002::/16")]
 
 
 def _is_public(addr):

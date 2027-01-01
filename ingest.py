@@ -98,23 +98,9 @@ def ch_query(sql, params=None):
     return http(f"{CH}/?" + urllib.parse.urlencode(q), opener=CLICKHOUSE).decode().strip()
 
 
-# ClickHouse error codes that are about a value in the data: it couldn't be parsed as the column's type.
-VALUE_ERRORS = {6, 25, 26, 27, 38, 41, 69, 72, 117, 467, 675, 676}
-TOO_MANY_PARTITIONS = 252   # rows of more than 100 different days in one insert
-
-
-def refused_code(e):
-    """ClickHouse's error code if it refused the rows themselves, else None (not reachable, restarting, login,
-    limits, an error from a proxy, ...)."""
-    code = e.headers.get("X-ClickHouse-Exception-Code") if isinstance(e, urllib.error.HTTPError) and e.headers else None
-    code = int(code) if code and code.isdigit() else None
-    return code if code in VALUE_ERRORS or code == TOO_MANY_PARTITIONS else None
-
-
-def ch_insert(table, rows, part=False):
-    """Insert, waiting for ClickHouse if it is away. When it refuses the rows, insert them in halves, down to the
-    row it can't take, which is logged and skipped. (A refused insert stores nothing, so no row goes in twice.)
-    `part`: a half; tries for about an hour, since a retry by the source would repeat the half already stored."""
+def ch_insert(table, rows):
+    """Insert the batch as a whole, or raise with nothing skipped: the source then keeps it and tries again. An
+    error code can't tell a bad row from a fault in ClickHouse's own setup (a dictionary, a column type)."""
     q = urllib.parse.urlencode({
         "query": f"INSERT INTO {table} FORMAT JSONEachRow",
         "input_format_skip_unknown_fields": 1,
@@ -122,19 +108,11 @@ def ch_insert(table, rows, part=False):
     })
     # "replace": JSON can carry half of a surrogate pair, which UTF-8 and ClickHouse can't.
     body = "\n".join(json.dumps(r, separators=(",", ":"), ensure_ascii=False) for r in rows).encode("utf-8", "replace")
-    for attempt in range(60 if part else 10):
+    for attempt in range(10):
         try:
             http(f"{CH}/?{q}", data=body, timeout=120, opener=CLICKHOUSE)
             return
         except Exception as e:  # ClickHouse restarting etc. — back off, never drop silently
-            code = refused_code(e)
-            if code and len(rows) > 1:
-                ch_insert(table, rows[:len(rows) // 2], True)
-                ch_insert(table, rows[len(rows) // 2:], True)
-                return
-            if code in VALUE_ERRORS:
-                log(f"insert {table}: skipped a row ClickHouse can't store (code {code}): {str(rows[0])[:500]}")
-                return
             log(f"insert {table} failed (attempt {attempt + 1}): {e}")
             time.sleep(min(60, 2 ** attempt))
     raise RuntimeError(f"insert into {table} failed after retries")
@@ -209,6 +187,16 @@ class Source:
             return None
         return time.time() - BACKFILL_HOURS * 3600 if ms <= 0 else ms / 1000.0
 
+    def not_ahead(self, cursor, lag):
+        """Where to resume a source that is read by time: a cursor dated ahead of now would make it wait, so
+        start at now - lag (nothing newer was ever read)."""
+        now = time.time()
+        if cursor <= now:
+            return cursor
+        log(f"{self.name}: WARNING: the newest stored row is dated {ts_str(cursor)}, ahead of now; resuming from "
+            f"{ts_str(now - lag)}, so entries that arrived while this was stopped may be missing")
+        return now - lag
+
 
 class LokiSource(Source):
     """Same contract as the old loki2ch: forward pages over [cursor, now - LAG)."""
@@ -243,8 +231,7 @@ class LokiSource(Source):
             self.pos = self.cursor()
             if self.pos is None:
                 return False
-            # Rows can be dated ahead. Nothing newer than now - lag was ever read, so that is the latest start.
-            self.pos = min(self.pos, time.time() - self.lag)
+            self.pos = self.not_ahead(self.pos, self.lag)
             log(f"{self.name}: resuming from {ts_str(self.pos)}")
         start = self.pos
         end = min(time.time() - self.lag, start + MAX_WINDOW_S)
@@ -316,6 +303,9 @@ class FileSource(Source):
             if self.since is None:
                 return False
             self.since = round(self.since * 1000) / 1000  # whole ms, as stored
+            if self.since > time.time():
+                log(f"{self.name}: WARNING: the newest stored row is dated {ts_str(self.since)}, ahead of now; lines "
+                    "dated before that are skipped as already stored. Check the clock and time zone of the log's device")
         if self.unsent:
             self._send([])
         if self.fh is None and not self._open():
@@ -448,7 +438,7 @@ class ApiSource(Source):
             c = self.cursor()
             if c is None:
                 return False
-            self.since = round(min(c, time.time() - LAG_S) * 1000)   # as LokiSource: rows can be dated ahead
+            self.since = round(self.not_ahead(c, LAG_S) * 1000)
             log(f"{self.name}: resuming after {ms_cut(self.since)}")
         hi = min(int((time.time() - LAG_S) * 1000), self.since + int(self.WINDOW_S * 1000))
         self.next = time.time() + self.interval   # also after a failure (the worker's backoff comes on top)

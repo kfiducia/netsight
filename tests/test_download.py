@@ -115,7 +115,7 @@ class RedirectTest(unittest.TestCase):
 
     def test_other_addresses_are_not(self):
         for addresses in (["192.168.0.1"], ["127.0.0.1"], ["169.254.1.1"], ["100.127.0.1"], ["::ffff:10.0.0.1"],
-                          ["fd00::1"], ["224.0.1.1"], ["ff0e::1"], ["fec0::1"], ["::1.1.1.1"], ["64:ff9b::a00:1"], ["1.1.1.1", "10.0.0.1"]):
+                          ["fd00::1"], ["224.0.1.1"], ["ff0e::1"], ["fec0::1"], ["::1.1.1.1"], ["::ffff:0:1.1.1.1"], ["64:ff9b::a00:1"], ["1.1.1.1", "10.0.0.1"]):
             with self.subTest(addresses), self.assertRaisesRegex(urllib.error.URLError, "configure the final URL"):
                 self.fetch(*addresses)
         self.assertEqual(self.mirror.requests, [])
